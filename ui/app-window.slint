@@ -16,6 +16,8 @@ export struct ShelfFileItem {
 component AlbumArtwork inherits Rectangle {
     in property <int> track-index: 0;
     in property <bool> mini: false;
+    in property <image> artwork;
+    in property <bool> has-artwork: false;
 
     clip: true;
     background: track-index == 0 ? @linear-gradient(135deg, #0F172A 0%, #1E1B4B 48%, #0C4A6E 100%)
@@ -24,63 +26,75 @@ component AlbumArtwork inherits Rectangle {
     border-width: 1px;
     border-color: #FFFFFF1F;
 
-    Rectangle {
-        x: parent.width * 0.12;
-        y: parent.height * 0.14;
-        width: parent.width * 0.62;
-        height: parent.height * 0.62;
-        border-radius: self.width / 2;
-        background: track-index == 0 ? @radial-gradient(circle, #38BDF8AA 0%, #38BDF800 72%)
-            : track-index == 1 ? @radial-gradient(circle, #A78BFAAA 0%, #A78BFA00 72%)
-            : @radial-gradient(circle, #2DD4BFAA 0%, #2DD4BF00 72%);
+    if root.has-artwork : Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.artwork;
+        image-fit: cover;
     }
 
-    Rectangle {
-        x: parent.width * 0.34;
-        y: parent.height * 0.32;
-        width: parent.width * 0.58;
-        height: parent.height * 0.58;
-        border-radius: self.width / 2;
-        background: track-index == 0 ? @radial-gradient(circle, #818CF8B8 0%, #818CF800 72%)
-            : track-index == 1 ? @radial-gradient(circle, #F472B6A0 0%, #F472B600 72%)
-            : @radial-gradient(circle, #38BDF899 0%, #38BDF800 72%);
-    }
+    if !root.has-artwork : Rectangle {
+        width: parent.width;
+        height: parent.height;
 
-    Rectangle {
-        x: parent.width * 0.42;
-        y: parent.height * 0.56;
-        width: parent.width * 0.44;
-        height: parent.height * 0.44;
-        border-radius: self.width / 2;
-        background: @radial-gradient(circle, #F59E0B70 0%, #F59E0B00 72%);
-    }
+        Rectangle {
+            x: parent.width * 0.12;
+            y: parent.height * 0.14;
+            width: parent.width * 0.62;
+            height: parent.height * 0.62;
+            border-radius: self.width / 2;
+            background: track-index == 0 ? @radial-gradient(circle, #38BDF8AA 0%, #38BDF800 72%)
+                : track-index == 1 ? @radial-gradient(circle, #A78BFAAA 0%, #A78BFA00 72%)
+                : @radial-gradient(circle, #2DD4BFAA 0%, #2DD4BF00 72%);
+        }
 
-    Path {
-        width: parent.width * 0.56;
-        height: parent.height * 0.56;
-        x: parent.width * 0.22;
-        y: parent.height * 0.22;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 100;
-        viewbox-height: 100;
-        commands: "M 50 10 L 88 78 L 12 78 Z";
-        fill: @linear-gradient(160deg, #FFFFFF44 0%, #7DD3FC26 55%, #818CF838 100%);
-        stroke: #FFFFFF66;
-        stroke-width: mini ? 2px : 1.5px;
-    }
+        Rectangle {
+            x: parent.width * 0.34;
+            y: parent.height * 0.32;
+            width: parent.width * 0.58;
+            height: parent.height * 0.58;
+            border-radius: self.width / 2;
+            background: track-index == 0 ? @radial-gradient(circle, #818CF8B8 0%, #818CF800 72%)
+                : track-index == 1 ? @radial-gradient(circle, #F472B6A0 0%, #F472B600 72%)
+                : @radial-gradient(circle, #38BDF899 0%, #38BDF800 72%);
+        }
 
-    Path {
-        width: parent.width * 0.56;
-        height: parent.height * 0.56;
-        x: parent.width * 0.22;
-        y: parent.height * 0.22;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 100;
-        viewbox-height: 100;
-        commands: "M 50 10 L 50 78 L 88 78 Z";
-        fill: #FFFFFF1A;
+        Rectangle {
+            x: parent.width * 0.42;
+            y: parent.height * 0.56;
+            width: parent.width * 0.44;
+            height: parent.height * 0.44;
+            border-radius: self.width / 2;
+            background: @radial-gradient(circle, #F59E0B70 0%, #F59E0B00 72%);
+        }
+
+        Path {
+            width: parent.width * 0.56;
+            height: parent.height * 0.56;
+            x: parent.width * 0.22;
+            y: parent.height * 0.22;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: "M 50 10 L 88 78 L 12 78 Z";
+            fill: @linear-gradient(160deg, #FFFFFF44 0%, #7DD3FC26 55%, #818CF838 100%);
+            stroke: #FFFFFF66;
+            stroke-width: mini ? 2px : 1.5px;
+        }
+
+        Path {
+            width: parent.width * 0.56;
+            height: parent.height * 0.56;
+            x: parent.width * 0.22;
+            y: parent.height * 0.22;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: "M 50 10 L 50 78 L 88 78 Z";
+            fill: #FFFFFF1A;
+        }
     }
 }
 
@@ -152,15 +166,18 @@ export component AppWindow inherits Window {
     in-out property <bool> is-dragging: false;
     in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats
 
-    // Media tab mock state
-    in-out property <bool> is-playing: true;
+    // Media tab live state (GSMTC)
+    in-out property <bool> has-media-session: false;
+    in-out property <bool> is-playing: false;
     in-out property <int> track-index: 0;
-    in-out property <string> track-title: "Prism Echoes";
-    in-out property <string> track-artist: "Kaelen Voss";
-    in-out property <string> elapsed-time: "1:42";
-    in-out property <string> total-time: "3:58";
-    in-out property <int> track-total-secs: 238;
-    in-out property <float> progress-pct: 0.43;
+    in-out property <string> track-title: "Nothing Playing";
+    in-out property <string> track-artist: "Start Spotify or YouTube";
+    in-out property <string> elapsed-time: "0:00";
+    in-out property <string> total-time: "0:00";
+    in-out property <int> track-total-secs: 0;
+    in-out property <float> progress-pct: 0.0;
+    in-out property <image> track-artwork;
+    in-out property <bool> has-artwork: false;
 
     // Animated waveform bar heights (driven by Rust timer only when playing & collapsed & visible)
     in-out property <float> wave-h0: 6.0;
@@ -323,7 +340,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Left: mini album art placeholder (22x22, radius 6px)
+            // Left: mini album art (22x22, radius 6px)
             AlbumArtwork {
                 x: 7px;
                 y: 7px;
@@ -331,6 +348,8 @@ export component AppWindow inherits Window {
                 height: 22px;
                 border-radius: 6px;
                 track-index: root.track-index;
+                artwork: root.track-artwork;
+                has-artwork: root.has-artwork;
                 mini: true;
                 drop-shadow-blur: 8px;
                 drop-shadow-color: #38BDF83D;
@@ -584,6 +603,8 @@ export component AppWindow inherits Window {
                                 height: 176px;
                                 border-radius: 18px;
                                 track-index: root.track-index;
+                                artwork: root.track-artwork;
+                                has-artwork: root.has-artwork;
                                 mini: false;
                                 drop-shadow-blur: 22px;
                                 drop-shadow-offset-y: 8px;
@@ -593,22 +614,26 @@ export component AppWindow inherits Window {
 
                         // Right: Track Meta -> Spacer -> Progress Block -> Controls (clean vertical stack)
                         VerticalLayout {
+                            width: 312px;
                             horizontal-stretch: 1;
                             alignment: center;
                             spacing: 0px;
 
                             // a) Top block: Song title + Artist name directly underneath (4px gap)
                             VerticalLayout {
+                                width: 312px;
                                 alignment: start;
                                 spacing: 4px;
                                 Text {
+                                    width: 312px;
                                     text: root.track-title;
                                     font-size: 19px;
                                     font-weight: 600;
-                                    color: #FFFFFF;
+                                    color: root.has-media-session ? #FFFFFF : #FFFFFFB8;
                                     overflow: elide;
                                 }
                                 Text {
+                                    width: 312px;
                                     text: root.track-artist;
                                     font-size: 13.5px;
                                     font-weight: 400;
@@ -624,27 +649,32 @@ export component AppWindow inherits Window {
 
                             // c) Progress block: reactive bar + timestamp row directly underneath
                             VerticalLayout {
+                                width: 312px;
                                 alignment: start;
                                 spacing: 6px;
 
                                 prog-ta := TouchArea {
-                                    property <bool> is-active: self.has-hover || self.pressed;
+                                    property <bool> scrubbing: false;
+                                    property <bool> is-active: root.has-media-session && root.track-total-secs > 0 && (self.has-hover || self.pressed || self.scrubbing);
                                     property <float> hover-ratio: clamp(self.mouse-x / max(self.width, 1px), 0.0, 1.0);
+                                    property <float> display-pct: self.scrubbing ? self.hover-ratio : root.progress-pct;
                                     property <int> hover-secs: Math.round(hover-ratio * root.track-total-secs);
                                     property <int> hover-mins: Math.floor(hover-secs / 60);
                                     property <int> hover-rem: Math.mod(hover-secs, 60);
                                     property <string> hover-time-str:
-                                        (hover-mins < 10 ? "0" : "") + hover-mins + ":" + (hover-rem < 10 ? "0" : "") + hover-rem;
+                                        hover-mins + ":" + (hover-rem < 10 ? "0" : "") + hover-rem;
 
-                                    enabled: root.is-expanded;
+                                    enabled: root.is-expanded && root.has-media-session && root.track-total-secs > 0;
                                     height: 20px;
                                     mouse-cursor: pointer;
-                                    clicked => {
-                                        root.seek-progress(clamp(self.mouse-x / max(self.width, 1px), 0.02, 0.99));
-                                    }
-                                    moved => {
-                                        if (self.pressed) {
-                                            root.seek-progress(clamp(self.mouse-x / max(self.width, 1px), 0.02, 0.99));
+                                    pointer-event(ev) => {
+                                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                            self.scrubbing = true;
+                                        } else if (self.scrubbing && (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)) {
+                                            self.scrubbing = false;
+                                            if (ev.kind == PointerEventKind.up) {
+                                                root.seek-progress(clamp(self.mouse-x / max(self.width, 1px), 0.0, 0.995));
+                                            }
                                         }
                                     }
 
@@ -695,7 +725,7 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             x: 0px;
                                             y: 0px;
-                                            width: parent.width * root.progress-pct;
+                                            width: parent.width * prog-ta.display-pct;
                                             height: parent.height;
                                             border-radius: parent.border-radius;
                                             background: @linear-gradient(90deg, #38BDF8 0%, #60A5FA 52%, #818CF8 100%);
@@ -715,7 +745,7 @@ export component AppWindow inherits Window {
                                         // Glowing circular thumb ONLY at the actual current progress position
                                         Rectangle {
                                             property <length> thumb-size: prog-ta.is-active ? 14px : 0px;
-                                            x: clamp(parent.width * root.progress-pct, 7px, parent.width - 7px) - self.width / 2;
+                                            x: clamp(parent.width * prog-ta.display-pct, 7px, parent.width - 7px) - self.width / 2;
                                             y: (parent.height - self.height) / 2;
                                             width: thumb-size;
                                             height: thumb-size;
@@ -733,7 +763,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: space-between;
                                     Text {
-                                        text: root.elapsed-time;
+                                        text: prog-ta.scrubbing ? prog-ta.hover-time-str : root.elapsed-time;
                                         font-size: 11.5px;
                                         font-weight: 500;
                                         color: #FFFFFF78;
@@ -755,6 +785,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 alignment: center;
                                 spacing: 22px;
+                                opacity: root.has-media-session ? 1.0 : 0.45;
 
                                 // Previous
                                 Rectangle {
@@ -770,7 +801,7 @@ export component AppWindow inherits Window {
                                         animate width, height, background { duration: 140ms; easing: ease-out; }
                                     }
                                     prev-ta := TouchArea {
-                                        enabled: root.is-expanded;
+                                        enabled: root.is-expanded && root.has-media-session;
                                         mouse-cursor: pointer;
                                         clicked => { root.prev-track(); }
                                     }
@@ -812,7 +843,7 @@ export component AppWindow inherits Window {
                                     }
 
                                     play-ta := TouchArea {
-                                        enabled: root.is-expanded;
+                                        enabled: root.is-expanded && root.has-media-session;
                                         mouse-cursor: pointer;
                                         clicked => { root.toggle-play(); }
                                     }
@@ -847,7 +878,7 @@ export component AppWindow inherits Window {
                                         animate width, height, background { duration: 140ms; easing: ease-out; }
                                     }
                                     next-ta := TouchArea {
-                                        enabled: root.is-expanded;
+                                        enabled: root.is-expanded && root.has-media-session;
                                         mouse-cursor: pointer;
                                         clicked => { root.next-track(); }
                                     }

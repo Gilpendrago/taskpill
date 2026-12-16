@@ -13,6 +13,13 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+windows = { version = "0.62", features = [
+    "Media_Control",
+    "Storage_Streams",
+    "Foundation",
+    "Win32_System_Com",
+] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [build-dependencies]
 slint-build = "1.19.1"

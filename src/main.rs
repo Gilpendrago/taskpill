@@ -1,63 +1,181 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod media;
 mod tray;
 mod win32;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use media::{MediaCommand, MediaUpdate};
+use slint::{
+    Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
+};
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::window::WindowLevel;
 use tray_icon::menu::MenuEvent;
 
 slint::include_modules!();
 
-struct MockTrack {
-    title: &'static str,
-    artist: &'static str,
-    total_secs: u32,
-    pct: f32,
+const TICKS_PER_SEC: i64 = 10_000_000;
+
+#[derive(Clone, Copy)]
+struct TimelineAnchor {
+    has_session: bool,
+    is_playing: bool,
+    start_100ns: i64,
+    end_100ns: i64,
+    pos_100ns: i64,
+    updated_at: Instant,
 }
 
-const MOCK_TRACKS: [MockTrack; 3] = [
-    MockTrack {
-        title: "Prism Echoes",
-        artist: "Kaelen Voss",
-        total_secs: 238, // 3:58
-        pct: 0.43,
-    },
-    MockTrack {
-        title: "Midnight Glass",
-        artist: "Sora & Lune",
-        total_secs: 204, // 3:24
-        pct: 0.26,
-    },
-    MockTrack {
-        title: "Obsidian Drift",
-        artist: "Kaelen Voss",
-        total_secs: 252, // 4:12
-        pct: 0.55,
-    },
-];
+impl Default for TimelineAnchor {
+    fn default() -> Self {
+        Self {
+            has_session: false,
+            is_playing: false,
+            start_100ns: 0,
+            end_100ns: 0,
+            pos_100ns: 0,
+            updated_at: Instant::now(),
+        }
+    }
+}
+
+struct MediaUiContext {
+    weak: slint::Weak<AppWindow>,
+    wave_timer: Rc<Timer>,
+    wave_phase: Rc<Cell<f32>>,
+    timeline_timer: Rc<Timer>,
+    timeline_anchor: Rc<RefCell<TimelineAnchor>>,
+}
+
+thread_local! {
+    static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
+}
 
 fn format_mm_ss(secs: u32) -> SharedString {
-    let m = secs / 60;
-    let s = secs % 60;
-    SharedString::from(format!("{m}:{s:02}"))
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        SharedString::from(format!("{h}:{m:02}:{s:02}"))
+    } else {
+        let m = secs / 60;
+        let s = secs % 60;
+        SharedString::from(format!("{m}:{s:02}"))
+    }
 }
 
-fn apply_track(app: &AppWindow, idx: usize) {
-    let t = &MOCK_TRACKS[idx % MOCK_TRACKS.len()];
-    let elapsed_secs = ((t.total_secs as f32) * t.pct).round() as u32;
-    app.set_track_index(idx as i32);
-    app.set_track_title(SharedString::from(t.title));
-    app.set_track_artist(SharedString::from(t.artist));
-    app.set_track_total_secs(t.total_secs as i32);
-    app.set_progress_pct(t.pct);
+fn apply_timeline_to_app(app: &AppWindow, anchor: &TimelineAnchor) {
+    if !anchor.has_session {
+        app.set_track_total_secs(0);
+        app.set_progress_pct(0.0);
+        app.set_elapsed_time(SharedString::from("0:00"));
+        app.set_total_time(SharedString::from("0:00"));
+        return;
+    }
+
+    let cur_pos = if anchor.is_playing {
+        let dt_ticks = (Instant::now() - anchor.updated_at).as_nanos() as i64 / 100;
+        anchor.pos_100ns.saturating_add(dt_ticks)
+    } else {
+        anchor.pos_100ns
+    };
+
+    let duration_100ns = (anchor.end_100ns - anchor.start_100ns).max(0);
+    let rel_100ns = if duration_100ns > 0 {
+        (cur_pos - anchor.start_100ns).clamp(0, duration_100ns)
+    } else {
+        (cur_pos - anchor.start_100ns).max(0)
+    };
+
+    let elapsed_secs = (rel_100ns / TICKS_PER_SEC) as u32;
+    let total_secs = (duration_100ns / TICKS_PER_SEC) as u32;
+    let pct = if duration_100ns > 0 {
+        (rel_100ns as f32 / duration_100ns as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    app.set_track_total_secs(total_secs as i32);
+    app.set_progress_pct(pct);
     app.set_elapsed_time(format_mm_ss(elapsed_secs));
-    app.set_total_time(format_mm_ss(t.total_secs));
+    app.set_total_time(format_mm_ss(total_secs));
+}
+
+fn sync_timeline_timer(
+    app: &AppWindow,
+    timeline_timer: &Timer,
+    timeline_anchor: &Rc<RefCell<TimelineAnchor>>,
+    restart_phase: bool,
+) {
+    let anchor = *timeline_anchor.borrow();
+    let should_tick = anchor.has_session && anchor.is_playing && anchor.end_100ns > anchor.start_100ns;
+    if should_tick {
+        if restart_phase || !timeline_timer.running() {
+            let weak = app.as_weak();
+            let anchor_rc = timeline_anchor.clone();
+            timeline_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let anchor = *anchor_rc.borrow();
+                if !anchor.has_session || !anchor.is_playing {
+                    return;
+                }
+                apply_timeline_to_app(&app, &anchor);
+            });
+        }
+    } else if timeline_timer.running() {
+        timeline_timer.stop();
+    }
+}
+
+fn apply_media_update(update: MediaUpdate) {
+    MEDIA_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+
+        app.set_has_media_session(update.has_session);
+        app.set_is_playing(update.is_playing);
+        app.set_track_title(SharedString::from(update.title));
+        app.set_track_artist(SharedString::from(update.artist));
+
+        if update.artwork_changed {
+            if let Some(art) = update.artwork {
+                let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                    &art.rgba,
+                    art.width,
+                    art.height,
+                );
+                app.set_track_artwork(slint::Image::from_rgba8(buf));
+                app.set_has_artwork(true);
+            } else {
+                app.set_track_artwork(slint::Image::default());
+                app.set_has_artwork(false);
+            }
+        }
+
+        let anchor = TimelineAnchor {
+            has_session: update.has_session,
+            is_playing: update.is_playing,
+            start_100ns: update.start_100ns,
+            end_100ns: update.end_100ns,
+            pos_100ns: update.position_100ns,
+            updated_at: Instant::now(),
+        };
+        *ctx.timeline_anchor.borrow_mut() = anchor;
+        apply_timeline_to_app(&app, &anchor);
+        sync_timeline_timer(&app, &ctx.timeline_timer, &ctx.timeline_anchor, true);
+        sync_wave_timer(&app, &ctx.wave_timer, &ctx.wave_phase);
+    });
 }
 
 fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32>>) {
@@ -155,7 +273,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ]));
     app.set_clipboard_items(ModelRc::from(clipboard_model.clone()));
-    apply_track(&app, 0);
 
     // Show constant-size 580x330 window; winit creates the HWND once the event
     // loop starts, so we lazily configure WS_EX_TOOLWINDOW + top-center placement.
@@ -173,6 +290,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wave_timer = Rc::new(Timer::default());
     let wave_phase = Rc::new(Cell::new(0.0_f32));
     sync_wave_timer(&app, &wave_timer, &wave_phase);
+
+    // Live GSMTC media backend + 1-second timeline progression timer
+    let timeline_timer = Rc::new(Timer::default());
+    let timeline_anchor = Rc::new(RefCell::new(TimelineAnchor::default()));
+    MEDIA_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(MediaUiContext {
+            weak: app.as_weak(),
+            wave_timer: wave_timer.clone(),
+            wave_phase: wave_phase.clone(),
+            timeline_timer: timeline_timer.clone(),
+            timeline_anchor: timeline_anchor.clone(),
+        });
+    });
+
+    let media_cmd_tx = media::spawn_media_backend(|update| {
+        let _ = slint::invoke_from_event_loop(move || {
+            apply_media_update(update);
+        });
+    });
 
     {
         let weak = app.as_weak();
@@ -322,49 +458,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Media tab mock callbacks
+    // Media tab live GSMTC callbacks
     {
-        let weak = app.as_weak();
-        let wave_timer = wave_timer.clone();
-        let wave_phase = wave_phase.clone();
+        let tx = media_cmd_tx.clone();
         app.on_toggle_play(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_is_playing(!app.get_is_playing());
-                sync_wave_timer(&app, &wave_timer, &wave_phase);
-            }
+            let _ = tx.send(MediaCommand::TogglePlayPause);
         });
     }
     {
-        let weak = app.as_weak();
+        let tx = media_cmd_tx.clone();
         app.on_prev_track(move || {
-            if let Some(app) = weak.upgrade() {
-                let len = MOCK_TRACKS.len() as i32;
-                let next = (app.get_track_index() - 1 + len) % len;
-                apply_track(&app, next as usize);
-            }
+            let _ = tx.send(MediaCommand::Previous);
         });
     }
     {
-        let weak = app.as_weak();
+        let tx = media_cmd_tx.clone();
         app.on_next_track(move || {
-            if let Some(app) = weak.upgrade() {
-                let len = MOCK_TRACKS.len() as i32;
-                let next = (app.get_track_index() + 1) % len;
-                apply_track(&app, next as usize);
-            }
+            let _ = tx.send(MediaCommand::Next);
         });
     }
     {
         let weak = app.as_weak();
+        let tx = media_cmd_tx.clone();
+        let timeline_anchor = timeline_anchor.clone();
         app.on_seek_progress(move |pct| {
-            if let Some(app) = weak.upgrade() {
-                let idx = (app.get_track_index() as usize) % MOCK_TRACKS.len();
-                let total = MOCK_TRACKS[idx].total_secs;
-                let clamped = pct.clamp(0.02, 0.99);
-                let elapsed = ((total as f32) * clamped).round() as u32;
-                app.set_progress_pct(clamped);
-                app.set_elapsed_time(format_mm_ss(elapsed));
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut anchor = *timeline_anchor.borrow();
+            if !anchor.has_session || anchor.end_100ns <= anchor.start_100ns {
+                return;
             }
+            let duration = anchor.end_100ns - anchor.start_100ns;
+            let clamped = pct.clamp(0.0, 0.995);
+            let target_100ns =
+                anchor.start_100ns + ((duration as f64) * (clamped as f64)).round() as i64;
+
+            anchor.pos_100ns = target_100ns;
+            anchor.updated_at = Instant::now();
+            *timeline_anchor.borrow_mut() = anchor;
+            apply_timeline_to_app(&app, &anchor);
+            let _ = tx.send(MediaCommand::Seek(target_100ns));
         });
     }
 
@@ -546,5 +680,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     app.run()?;
+    MEDIA_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    drop(media_cmd_tx);
     Ok(())
 }
