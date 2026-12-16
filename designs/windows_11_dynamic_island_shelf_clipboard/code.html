@@ -1,0 +1,827 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Windows 11 Dynamic Island — Shelf &amp; Clipboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 920px;
+      height: 680px;
+      overflow: hidden;
+      font-family: 'Inter', 'Segoe UI Variable', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #07080B;
+      color: #FFFFFF;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      user-select: none;
+    }
+
+    .artboard {
+      position: relative;
+      width: 920px;
+      height: 680px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 34px;
+      overflow: hidden;
+    }
+
+    /* Dark minimalist Windows 11 wallpaper */
+    .wallpaper {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      filter: brightness(0.85) contrast(1.04);
+      z-index: 0;
+    }
+
+    .wallpaper-vignette {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(circle at 50% 45%, rgba(16, 20, 30, 0.12) 0%, rgba(5, 6, 9, 0.6) 100%);
+      z-index: 1;
+      pointer-events: none;
+    }
+
+    .stage-item {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .state-label {
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: rgba(255, 255, 255, 0.34);
+    }
+
+    /* =========================================
+       SHARED EXPANDED PANEL (460 x 250 px)
+       ========================================= */
+    .expanded-panel {
+      position: relative;
+      width: 460px;
+      height: 250px;
+      border-radius: 24px;
+      background: rgba(11, 11, 15, 0.95);
+      backdrop-filter: blur(28px) saturate(160%);
+      -webkit-backdrop-filter: blur(28px) saturate(160%);
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow:
+        0 0 0 1px rgba(255, 255, 255, 0.055),
+        0 28px 64px -12px rgba(0, 0, 0, 0.78),
+        0 12px 28px -8px rgba(0, 0, 0, 0.55);
+      padding: 13px 18px 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .panel-ambient-glow {
+      position: absolute;
+      right: -30px;
+      bottom: -30px;
+      width: 220px;
+      height: 220px;
+      border-radius: 50%;
+      background: radial-gradient(
+        circle at 50% 50%,
+        rgba(56, 189, 248, 0.10) 0%,
+        rgba(129, 140, 248, 0.07) 45%,
+        transparent 75%
+      );
+      filter: blur(22px);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* Compact Top Icon Tab Bar */
+    .tab-bar {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 3px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 12px;
+      align-self: center;
+      flex-shrink: 0;
+    }
+
+    .tab-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 11px;
+      border: none;
+      border-radius: 9px;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.48);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      transition: color 0.18s ease, background-color 0.18s ease;
+    }
+
+    .tab-btn svg {
+      width: 13px;
+      height: 13px;
+      stroke-width: 1.8;
+      flex-shrink: 0;
+    }
+
+    .tab-btn:hover {
+      color: rgba(255, 255, 255, 0.78);
+    }
+
+    .tab-btn.active {
+      background: rgba(255, 255, 255, 0.1);
+      color: #FFFFFF;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    }
+
+    /* =========================================
+       1. SHELF TAB CONTENT
+       ========================================= */
+    .shelf-layout {
+      position: relative;
+      z-index: 2;
+      flex: 1;
+      display: flex;
+      align-items: stretch;
+      gap: 14px;
+      padding-top: 12px;
+      min-height: 0;
+    }
+
+    /* Left: Pinned Files + Pin File CTA */
+    .shelf-files-col {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .pinned-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      height: 39px;
+      padding: 0 9px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.055);
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .file-row:hover {
+      background: rgba(255, 255, 255, 0.065);
+      border-color: rgba(255, 255, 255, 0.1);
+    }
+
+    .file-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .file-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .file-icon svg {
+      width: 13px;
+      height: 13px;
+      stroke-width: 1.9;
+    }
+
+    .icon-pdf   { background: rgba(56, 189, 248, 0.14); color: #7DD3FC; }
+    .icon-img   { background: rgba(167, 139, 250, 0.15); color: #C4B5FD; }
+    .icon-sheet { background: rgba(52, 211, 153, 0.14); color: #6EE7B7; }
+
+    .file-meta {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .file-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: #F8FAFC;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .file-size {
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.4);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .remove-file-btn {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.32);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .remove-file-btn:hover {
+      color: rgba(255, 255, 255, 0.85);
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .remove-file-btn svg {
+      width: 12px;
+      height: 12px;
+      stroke-width: 2;
+    }
+
+    .pin-file-btn {
+      height: 32px;
+      border-radius: 10px;
+      border: 1px dashed rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.025);
+      color: rgba(255, 255, 255, 0.68);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .pin-file-btn:hover {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(255, 255, 255, 0.24);
+      color: #FFFFFF;
+    }
+
+    /* Right: Wi-Fi QR Code Card */
+    .qr-card {
+      width: 162px;
+      flex-shrink: 0;
+      border-radius: 15px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(255, 255, 255, 0.075);
+      padding: 10px 10px 9px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .qr-box {
+      width: 78px;
+      height: 78px;
+      padding: 6px;
+      border-radius: 10px;
+      background: #08090D;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qr-box svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .qr-title {
+      font-size: 11px;
+      font-weight: 500;
+      color: #F1F5F9;
+      letter-spacing: -0.01em;
+    }
+
+    .ip-badge {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 9.5px;
+      font-weight: 500;
+      color: #7DD3FC;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.18);
+      padding: 2px 7px;
+      border-radius: 99px;
+      letter-spacing: -0.02em;
+    }
+
+    .stop-sharing-btn {
+      width: 100%;
+      height: 24px;
+      border-radius: 8px;
+      border: 1px solid rgba(239, 68, 68, 0.22);
+      background: rgba(239, 68, 68, 0.11);
+      color: #FCA5A5;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .stop-sharing-btn:hover {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+
+    /* =========================================
+       2. CLIPBOARD TAB CONTENT
+       ========================================= */
+    .clipboard-layout {
+      position: relative;
+      z-index: 2;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      padding-top: 10px;
+      min-height: 0;
+    }
+
+    .clipboard-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px 7px;
+      flex-shrink: 0;
+    }
+
+    .clipboard-caption {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.36);
+      letter-spacing: 0.02em;
+    }
+
+    .clear-btn {
+      border: none;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 7px;
+      padding: 3px 9px;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.56);
+      cursor: pointer;
+      transition: color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .clear-btn:hover {
+      color: #FFFFFF;
+      background: rgba(255, 255, 255, 0.1);
+    }
+
+    .clipboard-list {
+      flex: 1;
+      overflow-y: scroll;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-right: 6px;
+    }
+
+    .clipboard-list::-webkit-scrollbar {
+      width: 3px;
+    }
+
+    .clipboard-list::-webkit-scrollbar-track {
+      background: rgba(255, 255, 255, 0.03);
+      border-radius: 99px;
+    }
+
+    .clipboard-list::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.16);
+      border-radius: 99px;
+    }
+
+    .clip-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      height: 33px;
+      min-height: 33px;
+      padding: 4px 10px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.032);
+      border: 1px solid rgba(255, 255, 255, 0.045);
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    /* First row highlighted with subtle "Click to copy" hover state */
+    .clip-row.is-hovered,
+    .clip-row:hover {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+
+    .clip-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .clip-thumb {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      object-fit: cover;
+      flex-shrink: 0;
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+    }
+
+    .clip-text {
+      font-size: 12px;
+      font-weight: 400;
+      color: rgba(248, 250, 252, 0.9);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      letter-spacing: -0.01em;
+    }
+
+    .clip-code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      color: #E2E8F0;
+    }
+
+    .clip-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .copy-hint {
+      display: none;
+      font-size: 10px;
+      font-weight: 500;
+      color: #7DD3FC;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.2);
+      padding: 2px 7px;
+      border-radius: 99px;
+    }
+
+    .clip-row.is-hovered .copy-hint,
+    .clip-row:hover .copy-hint {
+      display: inline-block;
+    }
+
+    .clip-time {
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.34);
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <main class="artboard">
+    <img class="wallpaper" src="https://lh3.googleusercontent.com/aida/ALJJyrA-XYby9sQavy2-KUejQNz38sUfbBjuy8_F79R1A13Pbwer5grZdo_VBBIh0iosPxwBarL2BBlFZpjlu4ZdE1p0sNQAJ0moSd6QSf8aGzeAUBJyDaP2BT9DGiDL6DrELa51QZCY_1tyLBrmg_baAguOaWLbMcF_TENQQbqbBY7nz6kUbhooEkfH7ZSsBWeNUuiYkvoK3Z_d4lOwdOc-XKK9udbE3CRs332hX6GJmL3gBz_OB_CL6Z5n" alt="Dark minimalist desktop wallpaper">
+    <div class="wallpaper-vignette"></div>
+
+    <!-- 1. TOP CARD: SHELF TAB ACTIVE (460x250px) -->
+    <section class="stage-item" aria-label="Shelf Tab Active State">
+      <span class="state-label">Shelf · 460×250</span>
+      <div class="expanded-panel">
+        <div class="panel-ambient-glow"></div>
+
+        <!-- Top 4-Tab Bar -->
+        <nav class="tab-bar" role="tablist" aria-label="Utility sections">
+          <button class="tab-btn" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+            <span>Media</span>
+          </button>
+          <button class="tab-btn active" role="tab" aria-selected="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"></path>
+            </svg>
+            <span>Shelf</span>
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="8" height="4" x="8" y="2" rx="1" ry="1"></rect>
+              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+            </svg>
+            <span>Clipboard</span>
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+            </svg>
+            <span>Stats</span>
+          </button>
+        </nav>
+
+        <!-- Shelf Content -->
+        <div class="shelf-layout">
+          <!-- Left: 3 Pinned Files + Pin File Button -->
+          <div class="shelf-files-col">
+            <div class="pinned-list" id="pinnedList">
+              <div class="file-row">
+                <div class="file-left">
+                  <div class="file-icon icon-pdf">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"></path>
+                      <polyline points="14 2 14 8 20 8"></polyline>
+                    </svg>
+                  </div>
+                  <div class="file-meta">
+                    <span class="file-name">notes.pdf</span>
+                    <span class="file-size">1.2 MB</span>
+                  </div>
+                </div>
+                <button class="remove-file-btn" title="Remove file" aria-label="Remove notes.pdf">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round">
+                    <path d="M18 6 6 18M6 6l12 12"></path>
+                  </svg>
+                </button>
+              </div>
+
+              <div class="file-row">
+                <div class="file-left">
+                  <div class="file-icon icon-img">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                      <rect width="18" height="18" x="3" y="3" rx="2" ry="2"></rect>
+                      <circle cx="9" cy="9" r="2"></circle>
+                      <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+                    </svg>
+                  </div>
+                  <div class="file-meta">
+                    <span class="file-name">screenshot.png</span>
+                    <span class="file-size">840 KB</span>
+                  </div>
+                </div>
+                <button class="remove-file-btn" title="Remove file" aria-label="Remove screenshot.png">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round">
+                    <path d="M18 6 6 18M6 6l12 12"></path>
+                  </svg>
+                </button>
+              </div>
+
+              <div class="file-row">
+                <div class="file-left">
+                  <div class="file-icon icon-sheet">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                      <rect width="18" height="18" x="3" y="3" rx="2"></rect>
+                      <path d="M3 9h18M9 21V9"></path>
+                    </svg>
+                  </div>
+                  <div class="file-meta">
+                    <span class="file-name">budget.xlsx</span>
+                    <span class="file-size">412 KB</span>
+                  </div>
+                </div>
+                <button class="remove-file-btn" title="Remove file" aria-label="Remove budget.xlsx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round">
+                    <path d="M18 6 6 18M6 6l12 12"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <button class="pin-file-btn" id="pinFileBtn">+ Pin File</button>
+          </div>
+
+          <!-- Right: Crisp White-on-Dark Wi-Fi QR Code Card -->
+          <div class="qr-card">
+            <div class="qr-box" aria-label="Wi-Fi Download QR Code">
+              <!-- Scannable crisp white-on-dark 21x21 QR matrix -->
+              <svg viewBox="0 0 21 21" fill="#F8FAFC" shape-rendering="crispEdges">
+                <!-- Top-left finder -->
+                <path d="M0,0 h7 v7 h-7 z M1,1 v5 h5 v-5 z M2,2 h3 v3 h-3 z" fill-rule="evenodd"></path>
+                <!-- Top-right finder -->
+                <path d="M14,0 h7 v7 h-7 z M15,1 v5 h5 v-5 z M16,2 h3 v3 h-3 z" fill-rule="evenodd"></path>
+                <!-- Bottom-left finder -->
+                <path d="M0,14 h7 v7 h-7 z M1,15 v5 h5 v-5 z M2,16 h3 v3 h-3 z" fill-rule="evenodd"></path>
+                <!-- Timing & data modules -->
+                <rect x="8" y="0" width="1" height="1"></rect><rect x="10" y="0" width="2" height="1"></rect>
+                <rect x="9" y="1" width="1" height="1"></rect><rect x="12" y="1" width="1" height="2"></rect>
+                <rect x="8" y="2" width="1" height="2"></rect><rect x="10" y="2" width="1" height="1"></rect>
+                <rect x="10" y="4" width="2" height="1"></rect><rect x="8" y="6" width="1" height="1"></rect><rect x="10" y="6" width="1" height="1"></rect><rect x="12" y="6" width="1" height="1"></rect>
+                <rect x="0" y="8" width="2" height="1"></rect><rect x="3" y="8" width="2" height="1"></rect><rect x="6" y="8" width="1" height="1"></rect><rect x="8" y="8" width="3" height="1"></rect><rect x="12" y="8" width="2" height="1"></rect><rect x="16" y="8" width="2" height="1"></rect><rect x="19" y="8" width="2" height="1"></rect>
+                <rect x="1" y="9" width="1" height="2"></rect><rect x="4" y="9" width="1" height="1"></rect><rect x="7" y="9" width="2" height="1"></rect><rect x="11" y="9" width="1" height="2"></rect><rect x="15" y="9" width="1" height="1"></rect><rect x="18" y="9" width="1" height="2"></rect>
+                <rect x="0" y="10" width="1" height="1"></rect><rect x="2" y="10" width="2" height="1"></rect><rect x="6" y="10" width="1" height="1"></rect><rect x="9" y="10" width="1" height="1"></rect><rect x="13" y="10" width="2" height="1"></rect><rect x="17" y="10" width="1" height="1"></rect><rect x="20" y="10" width="1" height="1"></rect>
+                <rect x="1" y="11" width="2" height="1"></rect><rect x="5" y="11" width="2" height="1"></rect><rect x="8" y="11" width="1" height="2"></rect><rect x="12" y="11" width="1" height="1"></rect><rect x="14" y="11" width="2" height="1"></rect><rect x="19" y="11" width="1" height="1"></rect>
+                <rect x="0" y="12" width="1" height="1"></rect><rect x="3" y="12" width="1" height="1"></rect><rect x="6" y="12" width="1" height="1"></rect><rect x="10" y="12" width="2" height="1"></rect><rect x="13" y="12" width="1" height="1"></rect><rect x="16" y="12" width="2" height="1"></rect><rect x="20" y="12" width="1" height="1"></rect>
+                <!-- Bottom-right alignment & data -->
+                <rect x="8" y="14" width="2" height="1"></rect><rect x="11" y="14" width="1" height="2"></rect><rect x="14" y="14" width="3" height="1"></rect><rect x="19" y="14" width="2" height="1"></rect>
+                <rect x="9" y="15" width="1" height="1"></rect><rect x="13" y="15" width="1" height="2"></rect><rect x="16" y="15" width="1" height="1"></rect><rect x="18" y="15" width="1" height="2"></rect>
+                <rect x="8" y="16" width="1" height="2"></rect><rect x="10" y="16" width="1" height="1"></rect><rect x="14" y="16" width="2" height="1"></rect><rect x="20" y="16" width="1" height="1"></rect>
+                <rect x="10" y="18" width="2" height="1"></rect><rect x="13" y="18" width="2" height="1"></rect><rect x="16" y="18" width="2" height="1"></rect><rect x="19" y="18" width="2" height="1"></rect>
+                <rect x="8" y="19" width="1" height="2"></rect><rect x="11" y="19" width="1" height="1"></rect><rect x="15" y="19" width="1" height="2"></rect><rect x="18" y="19" width="1" height="1"></rect>
+                <rect x="10" y="20" width="1" height="1"></rect><rect x="13" y="20" width="2" height="1"></rect><rect x="17" y="20" width="2" height="1"></rect><rect x="20" y="20" width="1" height="1"></rect>
+              </svg>
+            </div>
+            <span class="qr-title">Scan to Download</span>
+            <span class="ip-badge">192.168.1.42:8080</span>
+            <button class="stop-sharing-btn" id="stopSharingBtn">Stop Sharing</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. BOTTOM CARD: CLIPBOARD TAB ACTIVE (460x250px) -->
+    <section class="stage-item" aria-label="Clipboard Tab Active State">
+      <span class="state-label">Clipboard · 460×250</span>
+      <div class="expanded-panel">
+        <div class="panel-ambient-glow"></div>
+
+        <!-- Top 4-Tab Bar -->
+        <nav class="tab-bar" role="tablist" aria-label="Utility sections">
+          <button class="tab-btn" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+            <span>Media</span>
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"></path>
+            </svg>
+            <span>Shelf</span>
+          </button>
+          <button class="tab-btn active" role="tab" aria-selected="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="8" height="4" x="8" y="2" rx="1" ry="1"></rect>
+              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+            </svg>
+            <span>Clipboard</span>
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+            </svg>
+            <span>Stats</span>
+          </button>
+        </nav>
+
+        <!-- Clipboard Content -->
+        <div class="clipboard-layout">
+          <div class="clipboard-header">
+            <span class="clipboard-caption">Recent History</span>
+            <button class="clear-btn" id="clearClipboardBtn">Clear</button>
+          </div>
+
+          <div class="clipboard-list" id="clipboardList">
+            <!-- Row 1: Hovered state with subtle glass highlight and "Copy" pill badge -->
+            <div class="clip-row is-hovered" data-copy="cargo build --release --locked">
+              <div class="clip-left">
+                <span class="clip-text clip-code">cargo build --release --locked</span>
+              </div>
+              <div class="clip-right">
+                <span class="copy-hint">Copy</span>
+                <span class="clip-time">Just now</span>
+              </div>
+            </div>
+
+            <!-- Row 2: Tiny rounded image thumbnail -->
+            <div class="clip-row" data-copy="Screenshot_2026.png (1920x1080)">
+              <div class="clip-left">
+                <img class="clip-thumb" src="https://lh3.googleusercontent.com/aida/ALJJyrADGObHVttoJpRzpkwmgGbUvEeR5KSPTn2iQkMXIvkKyhPQ2PLRyRFR1gJ_akDBADVwVoFm4MOvLoBlEYS5XKo7dpJ-DAsIHfSMhIb0s23uKL9D7QwGyMei-MMPXGtZjirAddIzAcbXdup_r86f8wYhOwMBuEcTDzxgOELg2yshTKWR2TpCJ34XUjeboZjVY7O1c6hZYl4Ovpe18LbulayoTw7PkumU3inpMmaLS6PF2JBtQKc" alt="Screenshot_2026.png thumbnail">
+                <span class="clip-text">Screenshot_2026.png (1920x1080)</span>
+              </div>
+              <div class="clip-right">
+                <span class="copy-hint">Copy</span>
+                <span class="clip-time">4m ago</span>
+              </div>
+            </div>
+
+            <!-- Row 3: Text snippet -->
+            <div class="clip-row" data-copy="https://github.com/slint-ui/slint">
+              <div class="clip-left">
+                <span class="clip-text">https://github.com/slint-ui/slint</span>
+              </div>
+              <div class="clip-right">
+                <span class="copy-hint">Copy</span>
+                <span class="clip-time">12m ago</span>
+              </div>
+            </div>
+
+            <!-- Row 4: Text snippet -->
+            <div class="clip-row" data-copy="Meet at 6:30 PM near the main gate">
+              <div class="clip-left">
+                <span class="clip-text">Meet at 6:30 PM near the main gate</span>
+              </div>
+              <div class="clip-right">
+                <span class="copy-hint">Copy</span>
+                <span class="clip-time">28m ago</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      // Remove pinned file buttons
+      document.querySelectorAll('.remove-file-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.file-row');
+          if (row) row.remove();
+        });
+      });
+
+      // Stop sharing toggle
+      const stopBtn = document.getElementById('stopSharingBtn');
+      let sharing = true;
+      stopBtn.addEventListener('click', () => {
+        sharing = !sharing;
+        stopBtn.textContent = sharing ? 'Stop Sharing' : 'Start Sharing';
+      });
+
+      // Clipboard click to copy feedback
+      const clipRows = document.querySelectorAll('.clip-row');
+      clipRows.forEach((row) => {
+        row.addEventListener('mouseenter', () => {
+          clipRows.forEach((r) => r.classList.remove('is-hovered'));
+        });
+        row.addEventListener('click', () => {
+          const hint = row.querySelector('.copy-hint');
+          if (hint) {
+            hint.textContent = 'Copied!';
+            setTimeout(() => { hint.textContent = 'Copy'; }, 1200);
+          }
+        });
+      });
+
+      // Clear clipboard list
+      const clearBtn = document.getElementById('clearClipboardBtn');
+      const list = document.getElementById('clipboardList');
+      clearBtn.addEventListener('click', () => {
+        list.innerHTML = '<div style="margin:auto;font-size:11.5px;color:rgba(255,255,255,0.34);">Clipboard history cleared</div>';
+      });
+    })();
+  </script>
+
+
+</body></html>
