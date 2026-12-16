@@ -147,6 +147,9 @@ fn apply_media_update(update: MediaUpdate) {
         app.set_is_playing(update.is_playing);
         app.set_track_title(SharedString::from(update.title));
         app.set_track_artist(SharedString::from(update.artist));
+        app.set_media_source(SharedString::from(update.source_label));
+        app.set_media_session_index(update.session_index as i32);
+        app.set_media_session_count(update.session_count as i32);
 
         if update.artwork_changed {
             if let Some(art) = update.artwork {
@@ -161,6 +164,7 @@ fn apply_media_update(update: MediaUpdate) {
                 app.set_track_artwork(slint::Image::default());
                 app.set_has_artwork(false);
             }
+            win32::trim_working_set();
         }
 
         let anchor = TimelineAnchor {
@@ -308,6 +312,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = slint::invoke_from_event_loop(move || {
             apply_media_update(update);
         });
+    });
+
+    // Release unused startup / WinRT DLL pages once ~3s after startup
+    let startup_trim_timer = Timer::default();
+    startup_trim_timer.start(TimerMode::SingleShot, Duration::from_secs(3), || {
+        win32::trim_working_set();
     });
 
     {
@@ -499,6 +509,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             *timeline_anchor.borrow_mut() = anchor;
             apply_timeline_to_app(&app, &anchor);
             let _ = tx.send(MediaCommand::Seek(target_100ns));
+        });
+    }
+    {
+        let tx = media_cmd_tx.clone();
+        app.on_cycle_media_session(move || {
+            let _ = tx.send(MediaCommand::CycleSession);
         });
     }
 

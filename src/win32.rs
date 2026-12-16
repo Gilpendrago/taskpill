@@ -12,6 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R,
@@ -405,4 +406,12 @@ pub fn set_window_visible(window: &slint::Window, visible: bool) {
             }
         }
     });
+}
+
+/// Releases unused startup and WinRT DLL pages from the process working set.
+pub fn trim_working_set() {
+    unsafe {
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+    }
 }

@@ -172,6 +172,9 @@ export component AppWindow inherits Window {
     in-out property <int> track-index: 0;
     in-out property <string> track-title: "Nothing Playing";
     in-out property <string> track-artist: "Start Spotify or YouTube";
+    in-out property <string> media-source: "";
+    in-out property <int> media-session-index: 0;
+    in-out property <int> media-session-count: 0;
     in-out property <string> elapsed-time: "0:00";
     in-out property <string> total-time: "0:00";
     in-out property <int> track-total-secs: 0;
@@ -218,6 +221,7 @@ export component AppWindow inherits Window {
     callback prev-track();
     callback next-track();
     callback seek-progress(float);
+    callback cycle-media-session();
     callback remove-shelf-file(int);
     callback pin-mock-file();
     callback toggle-sharing();
@@ -619,19 +623,86 @@ export component AppWindow inherits Window {
                             alignment: center;
                             spacing: 0px;
 
-                            // a) Top block: Song title + Artist name directly underneath (4px gap)
+                            // a) Top block: Song title + source switcher badge on right, Artist name underneath (4px gap)
                             VerticalLayout {
                                 width: 312px;
                                 alignment: start;
                                 spacing: 4px;
-                                Text {
+
+                                HorizontalLayout {
                                     width: 312px;
-                                    text: root.track-title;
-                                    font-size: 19px;
-                                    font-weight: 600;
-                                    color: root.has-media-session ? #FFFFFF : #FFFFFFB8;
-                                    overflow: elide;
+                                    spacing: 8px;
+                                    alignment: space-between;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: root.track-title;
+                                        font-size: 19px;
+                                        font-weight: 600;
+                                        color: root.has-media-session ? #FFFFFF : #FFFFFFB8;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    if root.has-media-session && root.media-session-count >= 1 : Rectangle {
+                                        height: 22px;
+                                        y: 2px;
+                                        border-radius: 11px;
+                                        background: (root.media-session-count >= 2 && src-ta.has-hover)
+                                            ? #FFFFFF22
+                                            : (root.media-session-count >= 2 ? #FFFFFF10 : #FFFFFF09);
+                                        border-width: 1px;
+                                        border-color: (root.media-session-count >= 2 && src-ta.has-hover)
+                                            ? #38BDF866
+                                            : (root.media-session-count >= 2 ? #FFFFFF24 : #FFFFFF14);
+                                        animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                        src-ta := TouchArea {
+                                            enabled: root.is-expanded && root.media-session-count >= 2;
+                                            mouse-cursor: root.media-session-count >= 2 ? pointer : default;
+                                            clicked => { root.cycle-media-session(); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 5px;
+                                            alignment: center;
+
+                                            Text {
+                                                text: root.media-session-count >= 2
+                                                    ? (root.media-source + " · " + (root.media-session-index + 1) + "/" + root.media-session-count)
+                                                    : root.media-source;
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                color: (root.media-session-count >= 2 && src-ta.has-hover) ? #E0F2FE : #CBD5E1;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if root.media-session-count >= 2 : Rectangle {
+                                                width: 10px;
+                                                height: 22px;
+                                                Path {
+                                                    width: 10px;
+                                                    height: 10px;
+                                                    y: 6px;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: "M7 16V4m0 0L3 8m4-4 4 4m6 0v12m0 0 4-4m-4 4-4-4";
+                                                    fill: transparent;
+                                                    stroke: src-ta.has-hover ? #7DD3FC : #94A3B8;
+                                                    stroke-width: 2.1px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+
                                 Text {
                                     width: 312px;
                                     text: root.track-artist;
