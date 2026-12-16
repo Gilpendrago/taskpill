@@ -1,8 +1,9 @@
+use core::ptr::null_mut;
 use slint::winit_030::{WinitWindowAccessor, winit};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint,
+    CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -13,13 +14,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-pub const COLLAPSED_WIN_W: f64 = 240.0;
-pub const COLLAPSED_WIN_H: f64 = 48.0;
-pub const EXPANDED_WIN_W: f64 = 580.0;
-pub const EXPANDED_WIN_H: f64 = 330.0;
+pub const WINDOW_W: f64 = 580.0;
+pub const WINDOW_H: f64 = 330.0;
 
 const COLLAPSED_PILL_W: f64 = 220.0;
 const COLLAPSED_PILL_H: f64 = 36.0;
+const COLLAPSED_REGION_W: f64 = 240.0;
+const COLLAPSED_REGION_H: f64 = 48.0;
 const EXPANDED_CARD_W: f64 = 560.0;
 const EXPANDED_CARD_H: f64 = 310.0;
 
@@ -106,8 +107,8 @@ pub fn clamp_and_snap_anchor(window: &slint::Window, raw_x: i32, raw_y: i32) -> 
             let scale = winit_win.scale_factor();
             let work = work_area_at_point(raw_x, raw_y, false);
 
-            let half_pill = ((COLLAPSED_WIN_W * 0.5) * scale).round() as i32;
-            let pill_win_h = (COLLAPSED_WIN_H * scale).round() as i32;
+            let half_pill = ((COLLAPSED_PILL_W * 0.5 + 10.0) * scale).round() as i32;
+            let pill_win_h = ((COLLAPSED_PILL_H + 12.0) * scale).round() as i32;
 
             let min_x = work.left + half_pill;
             let max_x = (work.right - half_pill).max(min_x);
@@ -129,38 +130,9 @@ pub fn clamp_and_snap_anchor(window: &slint::Window, raw_x: i32, raw_y: i32) -> 
         .unwrap_or((raw_x, raw_y))
 }
 
-/// Computes `(px_x, px_y, px_w, px_h)` for the OS window around `(anchor_x, anchor_y)`,
-/// keeping the expanded window inside the monitor work-area bounds without clipping.
-fn compute_window_rect(
-    winit_win: &winit::window::Window,
-    anchor_x: i32,
-    anchor_y: i32,
-    is_large: bool,
-) -> (i32, i32, i32, i32) {
-    let scale = winit_win.scale_factor();
-    let (logical_w, logical_h) = if is_large {
-        (EXPANDED_WIN_W, EXPANDED_WIN_H)
-    } else {
-        (COLLAPSED_WIN_W, COLLAPSED_WIN_H)
-    };
-    let px_w = (logical_w * scale).round() as i32;
-    let px_h = (logical_h * scale).round() as i32;
-
-    let work = work_area_at_point(anchor_x, anchor_y, false);
-    let raw_x = anchor_x - px_w / 2;
-    let raw_y = anchor_y;
-
-    let min_x = work.left;
-    let max_x = (work.right - px_w).max(min_x);
-    let min_y = work.top;
-    let max_y = (work.bottom - px_h).max(min_y);
-
-    (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y), px_w, px_h)
-}
-
-/// Applies `WS_EX_TOOLWINDOW` (and clears `WS_EX_APPWINDOW`) so the floating
-/// notch never appears in the Windows taskbar or Alt+Tab switcher.
-/// Returns `Some((anchor_x, anchor_y))` once the underlying winit window exists.
+/// Applies `WS_EX_TOOLWINDOW` (clears `WS_EX_APPWINDOW`) and positions the
+/// constant-size `580x330` window at top-center. Returns `Some((anchor_x, anchor_y))`
+/// once the underlying winit window exists.
 pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32)> {
     let mut configured = false;
     window.with_winit_window(|winit_win| {
@@ -186,25 +158,25 @@ pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32
         return None;
     }
     let anchor = default_anchor(window);
-    position_and_resize_window(window, anchor.0, anchor.1, false);
+    position_window(window, anchor.0, anchor.1);
+    set_collapsed_hit_region(window, true);
     Some(anchor)
 }
 
-/// Atomically resizes and positions the OS window at `(anchor_x, anchor_y)` in
-/// a single `SetWindowPos` call to avoid frame-to-frame flicker.
-pub fn position_and_resize_window(
-    window: &slint::Window,
-    anchor_x: i32,
-    anchor_y: i32,
-    is_large: bool,
-) {
+/// Positions the constant `580x330` OS window centered horizontally at `anchor_x`
+/// and vertically at `anchor_y`. Only called on startup, drag, or reset—never
+/// during hover expand or collapse.
+pub fn position_window(window: &slint::Window, anchor_x: i32, anchor_y: i32) {
     window.with_winit_window(|winit_win| {
         let Some(hwnd) = extract_hwnd(winit_win) else {
             return;
         };
 
-        let (px_x, px_y, px_w, px_h) =
-            compute_window_rect(winit_win, anchor_x, anchor_y, is_large);
+        let scale = winit_win.scale_factor();
+        let px_w = (WINDOW_W * scale).round() as i32;
+        let px_h = (WINDOW_H * scale).round() as i32;
+        let px_x = anchor_x - px_w / 2;
+        let px_y = anchor_y;
 
         unsafe {
             SetWindowPos(
@@ -220,8 +192,35 @@ pub fn position_and_resize_window(
     });
 }
 
-/// Computes the exact physical-pixel hitboxes at `(anchor_x, anchor_y)` for both
-/// the collapsed pill (`220x36` + ~6px pad) and expanded card (`460x250` + ~10px pad).
+/// Restricts the hit-testable Win32 window region to the `240x48` collapsed
+/// pill box (without resizing the `580x330` OpenGL surface or using `WS_EX_LAYERED`)
+/// so empty transparent space around the pill is natively click-through.
+pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
+    window.with_winit_window(|winit_win| {
+        let Some(hwnd) = extract_hwnd(winit_win) else {
+            return;
+        };
+
+        unsafe {
+            if collapsed_only {
+                let scale = winit_win.scale_factor();
+                let win_w = (WINDOW_W * scale).round() as i32;
+                let reg_w = (COLLAPSED_REGION_W * scale).round() as i32;
+                let reg_h = (COLLAPSED_REGION_H * scale).round() as i32;
+                let left = (win_w - reg_w) / 2;
+                let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
+                if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                    DeleteObject(rgn);
+                }
+            } else {
+                SetWindowRgn(hwnd, null_mut(), 1);
+            }
+        }
+    });
+}
+
+/// Computes the exact physical-pixel hitboxes centered at `(anchor_x, anchor_y)`
+/// for the collapsed pill (`220x36` + ~6px pad) and expanded card (`560x310` + ~10px pad).
 pub fn notch_hitboxes(
     window: &slint::Window,
     anchor_x: i32,
@@ -230,30 +229,23 @@ pub fn notch_hitboxes(
     window.with_winit_window(|winit_win| {
         let scale = winit_win.scale_factor();
         let work = work_area_at_point(anchor_x, anchor_y, false);
+        let card_top = anchor_y + (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
 
-        // Collapsed pill rect inside the 240x48 window
-        let (col_win_x, col_win_y, col_win_w, _) =
-            compute_window_rect(winit_win, anchor_x, anchor_y, false);
         let pill_w = (COLLAPSED_PILL_W * scale).round() as i32;
         let pill_h = (COLLAPSED_PILL_H * scale).round() as i32;
         let pill_pad = (COLLAPSED_HITBOX_PAD * scale).round() as i32;
-        let pill_left = col_win_x + (col_win_w - pill_w) / 2;
-        let pill_top = col_win_y + (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
+        let pill_left = anchor_x - pill_w / 2;
         let collapsed_rect = ScreenRect {
             left: pill_left - pill_pad,
-            top: (pill_top - pill_pad).max(work.top),
+            top: (card_top - pill_pad).max(work.top),
             right: pill_left + pill_w + pill_pad,
-            bottom: pill_top + pill_h + pill_pad,
+            bottom: card_top + pill_h + pill_pad,
         };
 
-        // Expanded card rect inside the 480x280 window
-        let (exp_win_x, exp_win_y, exp_win_w, _) =
-            compute_window_rect(winit_win, anchor_x, anchor_y, true);
         let card_w = (EXPANDED_CARD_W * scale).round() as i32;
         let card_h = (EXPANDED_CARD_H * scale).round() as i32;
         let card_pad = (EXPANDED_HITBOX_PAD * scale).round() as i32;
-        let card_left = exp_win_x + (exp_win_w - card_w) / 2;
-        let card_top = exp_win_y + (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
+        let card_left = anchor_x - card_w / 2;
         let expanded_rect = ScreenRect {
             left: card_left - card_pad,
             top: (card_top - card_pad).max(work.top),

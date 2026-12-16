@@ -67,14 +67,14 @@ fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32
         if !wave_timer.running() {
             let weak = app.as_weak();
             let phase = wave_phase.clone();
-            wave_timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
+            wave_timer.start(TimerMode::Repeated, Duration::from_millis(65), move || {
                 let Some(app) = weak.upgrade() else {
                     return;
                 };
                 if !app.get_is_playing() || app.get_is_expanded() || !app.get_is_notch_visible() {
                     return;
                 }
-                let t = phase.get() + 0.22;
+                let t = phase.get() + 0.24;
                 phase.set(t);
 
                 let bar = |min_h: f32, max_h: f32, speed: f32, offset: f32| -> f32 {
@@ -157,17 +157,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_clipboard_items(ModelRc::from(clipboard_model.clone()));
     apply_track(&app, 0);
 
-    // Show window; winit creates the HWND once the event loop starts, so we
-    // lazily apply WS_EX_TOOLWINDOW + top-center placement on first tick.
+    // Show constant-size 580x330 window; winit creates the HWND once the event
+    // loop starts, so we lazily configure WS_EX_TOOLWINDOW + top-center placement.
     app.show()?;
 
     let configured = Rc::new(Cell::new(false));
     let anchor = Rc::new(Cell::new((960i32, 4i32)));
     let is_dragging = Rc::new(Cell::new(false));
     let drag_offset = Rc::new(Cell::new((0i32, 0i32)));
-    let window_is_large = Rc::new(Cell::new(false));
+    let region_is_collapsed = Rc::new(Cell::new(true));
     let leave_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    let shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let region_shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
     // Gated collapsed-pill waveform timer (paused whenever paused, expanded, or hidden)
     let wave_timer = Rc::new(Timer::default());
@@ -179,7 +179,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let anchor = anchor.clone();
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
         let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
 
         app.on_start_drag(move || {
             let Some(app) = weak.upgrade() else {
@@ -190,6 +192,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 drag_offset.set((cx - ax, cy - ay));
                 is_dragging.set(true);
                 leave_deadline.set(None);
+                region_shrink_deadline.set(None);
+                if region_is_collapsed.get() {
+                    win32::set_collapsed_hit_region(app.window(), false);
+                    region_is_collapsed.set(false);
+                }
                 app.set_is_dragging(true);
             }
         });
@@ -202,9 +209,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let anchor = anchor.clone();
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
-        let window_is_large = window_is_large.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
         let leave_deadline = leave_deadline.clone();
-        let shrink_deadline = shrink_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
 
@@ -216,6 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(init_anchor) = win32::try_configure_floating_window(app.window()) {
                     anchor.set(init_anchor);
                     configured.set(true);
+                    region_is_collapsed.set(true);
                 } else {
                     return;
                 }
@@ -224,7 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 is_dragging.set(false);
                 app.set_is_dragging(false);
                 leave_deadline.set(None);
-                shrink_deadline.set(None);
+                region_shrink_deadline.set(None);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
                 return;
             }
@@ -237,23 +245,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Handle active desktop drag-and-drop
             if is_dragging.get() {
                 leave_deadline.set(None);
-                shrink_deadline.set(None);
+                region_shrink_deadline.set(None);
 
                 if !lbutton_down {
                     is_dragging.set(false);
                     app.set_is_dragging(false);
+                    if !app.get_is_expanded() && !region_is_collapsed.get() {
+                        win32::set_collapsed_hit_region(app.window(), true);
+                        region_is_collapsed.set(true);
+                    }
                 } else {
                     let (ox, oy) = drag_offset.get();
                     let next_anchor =
                         win32::clamp_and_snap_anchor(app.window(), cx - ox, cy - oy);
                     if next_anchor != anchor.get() {
                         anchor.set(next_anchor);
-                        win32::position_and_resize_window(
-                            app.window(),
-                            next_anchor.0,
-                            next_anchor.1,
-                            window_is_large.get(),
-                        );
+                        win32::position_window(app.window(), next_anchor.0, next_anchor.1);
                     }
                     return;
                 }
@@ -268,7 +275,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let now = Instant::now();
 
             if app.get_is_expanded() {
-                shrink_deadline.set(None);
+                region_shrink_deadline.set(None);
+                if region_is_collapsed.get() {
+                    win32::set_collapsed_hit_region(app.window(), false);
+                    region_is_collapsed.set(false);
+                }
 
                 if expanded_rect.contains(cx, cy) || lbutton_down || !app.get_auto_hide() {
                     leave_deadline.set(None);
@@ -281,9 +292,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             leave_deadline.set(None);
                             app.set_is_expanded(false);
                             sync_wave_timer(&app, &wave_timer, &wave_phase);
-                            // Wait 480ms so the ~380ms collapse animation completes 100%
-                            // before shrinking the OS window.
-                            shrink_deadline.set(Some(now + Duration::from_millis(480)));
+                            region_shrink_deadline
+                                .set(Some(now + Duration::from_millis(480)));
                         }
                         Some(_) => {}
                     }
@@ -292,19 +302,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 leave_deadline.set(None);
 
                 if collapsed_rect.contains(cx, cy) {
-                    shrink_deadline.set(None);
-                    if !window_is_large.get() {
-                        win32::position_and_resize_window(app.window(), ax, ay, true);
-                        window_is_large.set(true);
+                    region_shrink_deadline.set(None);
+                    if region_is_collapsed.get() {
+                        win32::set_collapsed_hit_region(app.window(), false);
+                        region_is_collapsed.set(false);
                     }
                     app.set_is_expanded(true);
                     sync_wave_timer(&app, &wave_timer, &wave_phase);
-                } else if window_is_large.get() {
-                    if let Some(deadline) = shrink_deadline.get() {
+                } else if !region_is_collapsed.get() {
+                    if let Some(deadline) = region_shrink_deadline.get() {
                         if now >= deadline {
-                            shrink_deadline.set(None);
-                            win32::position_and_resize_window(app.window(), ax, ay, false);
-                            window_is_large.set(false);
+                            region_shrink_deadline.set(None);
+                            win32::set_collapsed_hit_region(app.window(), true);
+                            region_is_collapsed.set(true);
                         }
                     }
                 }
@@ -456,9 +466,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let quit_id = tray_state.quit_id.clone();
         let anchor = anchor.clone();
         let is_dragging = is_dragging.clone();
-        let window_is_large = window_is_large.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
         let leave_deadline = leave_deadline.clone();
-        let shrink_deadline = shrink_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
 
@@ -477,12 +487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         anchor.set(def);
                         is_dragging.set(false);
                         app.set_is_dragging(false);
-                        win32::position_and_resize_window(
-                            app.window(),
-                            def.0,
-                            def.1,
-                            window_is_large.get(),
-                        );
+                        win32::position_window(app.window(), def.0, def.1);
                     }
                 } else if event.id == toggle_vis_id {
                     if let Some(app) = weak.upgrade() {
@@ -490,21 +495,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         is_dragging.set(false);
                         app.set_is_dragging(false);
                         leave_deadline.set(None);
-                        shrink_deadline.set(None);
+                        region_shrink_deadline.set(None);
                         app.set_is_expanded(false);
                         app.set_is_notch_visible(next_vis);
 
-                        let (ax, ay) = anchor.get();
-                        if next_vis {
-                            win32::position_and_resize_window(app.window(), ax, ay, false);
-                            window_is_large.set(false);
-                            win32::set_window_visible(app.window(), true);
-                        } else {
-                            win32::set_window_visible(app.window(), false);
-                            if window_is_large.get() {
-                                win32::position_and_resize_window(app.window(), ax, ay, false);
-                                window_is_large.set(false);
-                            }
+                        win32::set_window_visible(app.window(), next_vis);
+                        if !next_vis && !region_is_collapsed.get() {
+                            win32::set_collapsed_hit_region(app.window(), true);
+                            region_is_collapsed.set(true);
                         }
                         sync_wave_timer(&app, &wave_timer, &wave_phase);
                     }

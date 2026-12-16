@@ -142,8 +142,8 @@ export component AppWindow inherits Window {
     background: transparent;
     default-font-family: "Segoe UI Variable";
 
-    preferred-width: 240px;
-    preferred-height: 48px;
+    preferred-width: 580px;
+    preferred-height: 330px;
 
     // Window / animation state
     in-out property <bool> is-expanded: false;
@@ -549,17 +549,15 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // Right: Track Meta + YouTube/Apple Music Reactive Bar + Controls
-                        Rectangle {
+                        // Right: Track Meta -> Spacer -> Progress Block -> Controls (clean vertical stack)
+                        VerticalLayout {
                             horizontal-stretch: 1;
-                            height: 190px;
-                            y: (222px - 190px) / 2 - 2px;
+                            alignment: center;
+                            spacing: 0px;
 
-                            // Track Title & Artist (anchored at top with generous clearance below)
+                            // a) Top block: Song title + Artist name directly underneath (4px gap)
                             VerticalLayout {
-                                x: 0px;
-                                y: 2px;
-                                width: parent.width;
+                                alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: root.track-title;
@@ -577,11 +575,14 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Reactive Progress Track + Time Row (generous 36px clearance below artist)
+                            // b) Middle spacer: empty clearance so floating timestamp pill never touches artist
+                            Rectangle {
+                                height: 32px;
+                            }
+
+                            // c) Progress block: reactive bar + timestamp row directly underneath
                             VerticalLayout {
-                                x: 0px;
-                                y: 84px;
-                                width: parent.width;
+                                alignment: start;
                                 spacing: 6px;
 
                                 prog-ta := TouchArea {
@@ -704,11 +705,12 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Playback Controls
+                            Rectangle {
+                                height: 14px;
+                            }
+
+                            // d) Bottom row: Previous, Play/Pause, Next controls
                             HorizontalLayout {
-                                x: 0px;
-                                y: 138px;
-                                width: parent.width;
                                 alignment: center;
                                 spacing: 22px;
 
