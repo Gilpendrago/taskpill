@@ -67,7 +67,7 @@ fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32
         if !wave_timer.running() {
             let weak = app.as_weak();
             let phase = wave_phase.clone();
-            wave_timer.start(TimerMode::Repeated, Duration::from_millis(65), move || {
+            wave_timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
                 let Some(app) = weak.upgrade() else {
                     return;
                 };
@@ -194,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
                 if region_is_collapsed.get() {
-                    win32::set_collapsed_hit_region(app.window(), false);
+                    win32::clear_hit_region(app.window());
                     region_is_collapsed.set(false);
                 }
                 app.set_is_dragging(true);
@@ -277,7 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if app.get_is_expanded() {
                 region_shrink_deadline.set(None);
                 if region_is_collapsed.get() {
-                    win32::set_collapsed_hit_region(app.window(), false);
+                    win32::clear_hit_region(app.window());
                     region_is_collapsed.set(false);
                 }
 
@@ -455,6 +455,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Screen Record trigger (collapses normally without SW_HIDE, waits 180ms, sends Win+Shift+R)
+    let record_timer = Rc::new(Timer::default());
+    let trigger_screen_record = {
+        let weak = app.as_weak();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let record_timer = record_timer.clone();
+
+        move || {
+            if let Some(app) = weak.upgrade() {
+                leave_deadline.set(None);
+                app.set_is_expanded(false);
+                sync_wave_timer(&app, &wave_timer, &wave_phase);
+                region_shrink_deadline.set(Some(Instant::now() + Duration::from_millis(480)));
+            }
+            record_timer.start(TimerMode::SingleShot, Duration::from_millis(180), move || {
+                win32::send_win_shift_r();
+            });
+        }
+    };
+
+    {
+        let trigger_screen_record = trigger_screen_record.clone();
+        app.on_trigger_screen_record(move || {
+            trigger_screen_record();
+        });
+    }
+
     // System tray setup & MenuEvent polling timer
     let tray_state = tray::create_tray()?;
     let tray_timer = Timer::default();
@@ -462,6 +492,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = app.as_weak();
         let toggle_vis_id = tray_state.toggle_visibility_id.clone();
         let switch_theme_id = tray_state.switch_theme_id.clone();
+        let screen_record_id = tray_state.screen_record_id.clone();
         let reset_pos_id = tray_state.reset_position_id.clone();
         let quit_id = tray_state.quit_id.clone();
         let anchor = anchor.clone();
@@ -471,6 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let region_shrink_deadline = region_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
+        let trigger_screen_record = trigger_screen_record.clone();
 
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -481,6 +513,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(app) = weak.upgrade() {
                         app.set_is_glass_theme(!app.get_is_glass_theme());
                     }
+                } else if event.id == screen_record_id {
+                    trigger_screen_record();
                 } else if event.id == reset_pos_id {
                     if let Some(app) = weak.upgrade() {
                         let def = win32::default_anchor(app.window());

@@ -1,16 +1,29 @@
+use core::ffi::c_void;
+use core::mem::size_of;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicIsize, Ordering};
 use slint::winit_030::{WinitWindowAccessor, winit};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetCursorPos,
+    GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE,
+    WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -130,25 +143,99 @@ pub fn clamp_and_snap_anchor(window: &slint::Window, raw_x: i32, raw_y: i32) -> 
         .unwrap_or((raw_x, raw_y))
 }
 
-/// Applies `WS_EX_TOOLWINDOW` (clears `WS_EX_APPWINDOW`) and positions the
-/// constant-size `580x330` window at top-center. Returns `Some((anchor_x, anchor_y))`
-/// once the underlying winit window exists.
+static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn notch_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCACTIVATE => 1,
+        WM_NCPAINT => 0,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        _ => {
+            let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+}
+
+/// Applies `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (clears `WS_EX_APPWINDOW`),
+/// strips native caption/border styles from `GWL_STYLE`, subclasses `GWLP_WNDPROC`
+/// to suppress `WM_NCACTIVATE`/`WM_NCPAINT` title-bar flashes, disables Windows 11
+/// DWM border/rounding/transitions, and positions the constant-size `580x330` window.
+/// Returns `Some((anchor_x, anchor_y))` once the underlying winit window exists.
 pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32)> {
     let mut configured = false;
     window.with_winit_window(|winit_win| {
         if let Some(hwnd) = extract_hwnd(winit_win) {
             unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let strip_mask = (WS_CAPTION
+                    | WS_THICKFRAME
+                    | WS_BORDER
+                    | WS_DLGFRAME
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX) as isize;
+                let new_style = (style & !strip_mask)
+                    | ((WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let new_style = (ex_style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+                let new_ex_style = (ex_style | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize)
+                    & !(WS_EX_APPWINDOW as isize);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+                // Flush cached non-client frame immediately after style changes
                 SetWindowPos(
                     hwnd,
-                    HWND_TOPMOST,
+                    null_mut(),
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+
+                // Subclass once to intercept WM_NCACTIVATE, WM_NCPAINT, and WM_MOUSEACTIVATE
+                if PREV_WNDPROC.load(Ordering::Relaxed) == 0 {
+                    let proc_ptr: WNDPROC = Some(notch_wndproc);
+                    let proc_addr = core::mem::transmute::<WNDPROC, isize>(proc_ptr);
+                    let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_addr);
+                    if prev != 0 {
+                        PREV_WNDPROC.store(prev, Ordering::Relaxed);
+                    }
+                }
+
+                let border_color: u32 = DWMWA_COLOR_NONE;
+                let corner_pref: u32 = DWMWCP_DONOTROUND as u32;
+                let disable_transitions: i32 = 1;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    (&raw const border_color).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&raw const corner_pref).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                    (&raw const disable_transitions).cast::<c_void>(),
+                    size_of::<i32>() as u32,
                 );
             }
             configured = true;
@@ -192,9 +279,15 @@ pub fn position_window(window: &slint::Window, anchor_x: i32, anchor_y: i32) {
     });
 }
 
+/// Clears the hit-test region so the full `580x330` transparent window accepts input.
+pub fn clear_hit_region(window: &slint::Window) {
+    set_collapsed_hit_region(window, false);
+}
+
 /// Restricts the hit-testable Win32 window region to the `240x48` collapsed
 /// pill box (without resizing the `580x330` OpenGL surface or using `WS_EX_LAYERED`)
 /// so empty transparent space around the pill is natively click-through.
+/// Passes `bRedraw = 0` to `SetWindowRgn` so toggling never flashes a blank OS frame.
 pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
     window.with_winit_window(|winit_win| {
         let Some(hwnd) = extract_hwnd(winit_win) else {
@@ -209,11 +302,11 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
                 let reg_h = (COLLAPSED_REGION_H * scale).round() as i32;
                 let left = (win_w - reg_w) / 2;
                 let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
-                if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 0) == 0 {
                     DeleteObject(rgn);
                 }
             } else {
-                SetWindowRgn(hwnd, null_mut(), 1);
+                SetWindowRgn(hwnd, null_mut(), 0);
             }
         }
     });
@@ -267,6 +360,40 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
 /// Returns true while the physical left mouse button is held down.
 pub fn is_left_mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Synthesizes `Win + Shift + R` using Win32 `SendInput`, releasing all three
+/// keys with `KEYEVENTF_KEYUP` so no modifier sticks.
+pub fn send_win_shift_r() {
+    let make_key = |vk: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+
+    let inputs = [
+        make_key(VK_LWIN, 0),
+        make_key(VK_LSHIFT, 0),
+        make_key(VK_R, 0),
+        make_key(VK_R, KEYEVENTF_KEYUP),
+        make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
+        make_key(VK_LWIN, KEYEVENTF_KEYUP),
+    ];
+
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
 }
 
 /// Shows or hides the OS window without stealing keyboard focus.

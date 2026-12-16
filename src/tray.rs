@@ -7,6 +7,7 @@ pub struct TrayState {
     pub _tray_icon: TrayIcon,
     pub toggle_visibility_id: MenuId,
     pub switch_theme_id: MenuId,
+    pub screen_record_id: MenuId,
     pub reset_position_id: MenuId,
     pub quit_id: MenuId,
 }
@@ -15,17 +16,20 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
     let menu = Menu::new();
     let toggle_visibility = MenuItem::new("Show / Hide Notch", true, None);
     let switch_theme = MenuItem::new("Switch Theme (Obsidian / Glass)", true, None);
+    let screen_record = MenuItem::new("Screen Record", true, None);
     let reset_position = MenuItem::new("Reset Position to Top-Center", true, None);
     let separator = PredefinedMenuItem::separator();
     let quit = MenuItem::new("Quit", true, None);
 
     let toggle_visibility_id = toggle_visibility.id().clone();
     let switch_theme_id = switch_theme.id().clone();
+    let screen_record_id = screen_record.id().clone();
     let reset_position_id = reset_position.id().clone();
     let quit_id = quit.id().clone();
 
     menu.append(&toggle_visibility)?;
     menu.append(&switch_theme)?;
+    menu.append(&screen_record)?;
     menu.append(&reset_position)?;
     menu.append(&separator)?;
     menu.append(&quit)?;
@@ -41,6 +45,7 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
         _tray_icon: tray_icon,
         toggle_visibility_id,
         switch_theme_id,
+        screen_record_id,
         reset_position_id,
         quit_id,
     })

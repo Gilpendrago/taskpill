@@ -208,6 +208,7 @@ export component AppWindow inherits Window {
     callback clear-clipboard();
     callback toggle-theme();
     callback toggle-auto-hide();
+    callback trigger-screen-record();
 
     // Theme tokens (Glass upgraded to ~78% smoked contrast + brighter specular rim)
     property <color> card-bg: is-glass-theme ? #0B0B0FC7 : #0B0B0FF2;
@@ -248,11 +249,11 @@ export component AppWindow inherits Window {
                 expanded-layer.opacity: 1.0;
                 pill-layer.opacity: 0.0;
                 in {
-                    animate pill-layer.opacity { duration: 90ms; easing: ease-out; }
-                    animate expanded-layer.opacity { delay: 110ms; duration: 220ms; easing: ease-out; }
+                    animate pill-layer.opacity { duration: 60ms; easing: ease-out; }
+                    animate expanded-layer.opacity { delay: 45ms; duration: 180ms; easing: ease-out; }
                 }
                 out {
-                    animate expanded-layer.opacity { duration: 110ms; easing: ease-out; }
+                    animate expanded-layer.opacity { duration: 100ms; easing: ease-out; }
                     animate pill-layer.opacity { delay: 210ms; duration: 150ms; easing: ease-out; }
                 }
             }
@@ -351,7 +352,6 @@ export component AppWindow inherits Window {
                     border-radius: 1px;
                     opacity: root.is-playing ? 0.94 : 0.45;
                     background: @linear-gradient(180deg, #7DD3FC 0%, #A5B4FC 100%);
-                    animate height, opacity { duration: 110ms; easing: ease-out; }
                 }
             }
         }
@@ -454,6 +454,48 @@ export component AppWindow inherits Window {
                         active: active-tab == 3;
                         icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
                         clicked => { active-tab = 3; }
+                    }
+                }
+
+                // Compact circular Screen Record button (directly left of Theme toggle)
+                Rectangle {
+                    x: rec-ta.has-hover ? parent.width - 69px : parent.width - 68px;
+                    y: rec-ta.has-hover ? 1px : 2px;
+                    width: rec-ta.has-hover ? 32px : 30px;
+                    height: rec-ta.has-hover ? 32px : 30px;
+                    border-radius: self.width / 2;
+                    background: rec-ta.pressed ? #F43F5E44 : (rec-ta.has-hover ? #F43F5E2B : (is-glass-theme ? #0F142099 : #FFFFFF09));
+                    border-width: 1px;
+                    border-color: rec-ta.has-hover ? #FDA4AF88 : #F43F5E40;
+                    drop-shadow-blur: rec-ta.has-hover ? 12px : 0px;
+                    drop-shadow-color: #F43F5E66;
+                    animate width, height, x, y, background, border-color { duration: 140ms; easing: ease-out; }
+
+                    rec-ta := TouchArea {
+                        enabled: root.is-expanded;
+                        mouse-cursor: pointer;
+                        clicked => { root.trigger-screen-record(); }
+                    }
+
+                    // Outer subtle ring + glowing record dot
+                    Rectangle {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        background: transparent;
+                        border-width: 1.5px;
+                        border-color: rec-ta.has-hover ? #FDA4AF : #FB7185CC;
+
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            x: 4px;
+                            y: 4px;
+                            border-radius: 3px;
+                            background: rec-ta.has-hover ? #FFE4E6 : #FB7185;
+                        }
                     }
                 }
 

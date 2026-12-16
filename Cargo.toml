@@ -6,7 +6,13 @@ edition = "2024"
 [dependencies]
 slint = { version = "1.19.1", features = ["backend-winit", "renderer-femtovg", "unstable-winit-030"] }
 tray-icon = "0.28.0"
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
 
 [build-dependencies]
 slint-build = "1.19.1"
