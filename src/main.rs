@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod media;
 mod stats;
 mod tray;
@@ -8,6 +9,8 @@ mod win32;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use clipboard::ClipboardController;
 
 use media::{MediaCommand, MediaUpdate};
 use slint::{
@@ -387,33 +390,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]));
     app.set_shelf_files(ModelRc::from(shelf_model.clone()));
 
-    let clipboard_model = Rc::new(VecModel::from(vec![
-        ClipboardItem {
-            text: "cargo build --release --locked".into(),
-            time: "Just now".into(),
-            is_code: true,
-            has_thumb: false,
-        },
-        ClipboardItem {
-            text: "Screenshot_2026.png (1920x1080)".into(),
-            time: "4m ago".into(),
-            is_code: false,
-            has_thumb: true,
-        },
-        ClipboardItem {
-            text: "https://github.com/slint-ui/slint".into(),
-            time: "12m ago".into(),
-            is_code: false,
-            has_thumb: false,
-        },
-        ClipboardItem {
-            text: "Meet at 6:30 PM near the main gate".into(),
-            time: "28m ago".into(),
-            is_code: false,
-            has_thumb: false,
-        },
-    ]));
-    app.set_clipboard_items(ModelRc::from(clipboard_model.clone()));
+    // Live Windows Clipboard History controller (event-driven via WM_CLIPBOARDUPDATE)
+    let clipboard_ctrl = ClipboardController::new(&app);
 
     // Show constant-size 580x330 window; winit creates the HWND once the event
     // loop starts, so we lazily configure WS_EX_TOOLWINDOW + top-center placement.
@@ -608,6 +586,7 @@ fn end_active_drag(
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
 
@@ -624,6 +603,7 @@ fn end_active_drag(
                     return;
                 }
             }
+            clipboard_ctrl.poll_dirty_update();
             if !app.get_is_notch_visible() {
                 is_dragging.set(false);
                 win32::set_drag_active(false);
@@ -633,6 +613,7 @@ fn end_active_drag(
                 region_shrink_deadline.set(None);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
                 stats_ctrl.sync(&app);
+                clipboard_ctrl.sync_timer(&app);
                 return;
             }
 
@@ -696,6 +677,7 @@ fn end_active_drag(
                             app.set_is_expanded(false);
                             sync_wave_timer(&app, &wave_timer, &wave_phase);
                             stats_ctrl.sync(&app);
+                            clipboard_ctrl.sync_timer(&app);
                             region_shrink_deadline
                                 .set(Some(now + Duration::from_millis(480)));
                             schedule_collapse_trim(&collapse_trim_timer);
@@ -716,6 +698,7 @@ fn end_active_drag(
                     app.set_is_expanded(true);
                     sync_wave_timer(&app, &wave_timer, &wave_phase);
                     stats_ctrl.sync(&app);
+                    clipboard_ctrl.sync_timer(&app);
                 } else if !region_is_collapsed.get() {
                     if let Some(deadline) = region_shrink_deadline.get() {
                         if now >= deadline {
@@ -819,42 +802,70 @@ fn end_active_drag(
         });
     }
 
-    // Clipboard tab mock callbacks
-    let copied_reset_timer = Rc::new(Timer::default());
+    // Clipboard tab live callbacks (one-click paste, delete, clear)
     {
         let weak = app.as_weak();
-        let copied_reset_timer = copied_reset_timer.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+
         app.on_copy_clip_item(move |idx| {
-            let Some(app) = weak.upgrade() else {
+            let Ok(idx_usize) = usize::try_from(idx) else {
                 return;
             };
-            app.set_copied_row_index(idx);
-            let weak_inner = app.as_weak();
-            copied_reset_timer.start(TimerMode::SingleShot, Duration::from_millis(1200), move || {
-                if let Some(app) = weak_inner.upgrade() {
-                    app.set_copied_row_index(-1);
-                }
-            });
+            if !clipboard_ctrl.write_entry_to_clipboard(idx_usize) {
+                return;
+            }
+            if let Some(app) = weak.upgrade() {
+                leave_deadline.set(None);
+                app.set_copied_row_index(-1);
+                app.set_is_expanded(false);
+                sync_wave_timer(&app, &wave_timer, &wave_phase);
+                stats_ctrl.sync(&app);
+                clipboard_ctrl.sync_timer(&app);
+                region_shrink_deadline.set(Some(Instant::now() + Duration::from_millis(480)));
+                schedule_collapse_trim(&collapse_trim_timer);
+            }
+            win32::trigger_ctrl_v_paste();
         });
     }
     {
-        let clipboard_model = clipboard_model.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let weak = app.as_weak();
+        app.on_delete_clip_item(move |idx| {
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return;
+            };
+            clipboard_ctrl.delete_entry(idx_usize);
+            if let Some(app) = weak.upgrade() {
+                app.set_copied_row_index(-1);
+            }
+        });
+    }
+    {
+        let clipboard_ctrl = clipboard_ctrl.clone();
         let weak = app.as_weak();
         app.on_clear_clipboard(move || {
-            clipboard_model.set_vec(Vec::new());
+            clipboard_ctrl.clear();
             if let Some(app) = weak.upgrade() {
                 app.set_copied_row_index(-1);
             }
         });
     }
 
-    // Theme & Auto-hide toggles + Tab change (for zero-idle Stats polling)
+    // Theme & Auto-hide toggles + Tab change (for zero-idle Stats & Clipboard timers)
     {
         let weak = app.as_weak();
         let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
         app.on_tab_changed(move |_tab| {
             if let Some(app) = weak.upgrade() {
                 stats_ctrl.sync(&app);
+                clipboard_ctrl.sync_timer(&app);
             }
         });
     }
@@ -884,6 +895,7 @@ fn end_active_drag(
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl_rec = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let record_timer = record_timer.clone();
 
@@ -893,6 +905,7 @@ fn end_active_drag(
                 app.set_is_expanded(false);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
                 stats_ctrl.sync(&app);
+                clipboard_ctrl_rec.sync_timer(&app);
                 region_shrink_deadline.set(Some(Instant::now() + Duration::from_millis(480)));
                 schedule_collapse_trim(&collapse_trim_timer);
             }
@@ -927,6 +940,7 @@ fn end_active_drag(
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
         let trigger_screen_record = trigger_screen_record.clone();
@@ -975,6 +989,7 @@ fn end_active_drag(
                         }
                         sync_wave_timer(&app, &wave_timer, &wave_phase);
                         stats_ctrl.sync(&app);
+                        clipboard_ctrl.sync_timer(&app);
                     }
                 }
             }
@@ -982,6 +997,7 @@ fn end_active_drag(
     }
 
     app.run()?;
+    win32::unregister_clipboard_listener();
     MEDIA_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });

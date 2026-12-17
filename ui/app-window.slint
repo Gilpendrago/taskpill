@@ -3,8 +3,10 @@ import { ScrollView } from "std-widgets.slint";
 export struct ClipboardItem {
     text: string,
     time: string,
+    kind: int, // 0 = text, 1 = link, 2 = code, 3 = image
     is-code: bool,
     has-thumb: bool,
+    thumb: image,
 }
 
 export struct ShelfFileItem {
@@ -197,13 +199,8 @@ export component AppWindow inherits Window {
     ];
     in-out property <bool> is-sharing: true;
 
-    // Clipboard tab mock state
-    in-out property <[ClipboardItem]> clipboard-items: [
-        { text: "cargo build --release --locked", time: "Just now", is-code: true, has-thumb: false },
-        { text: "Screenshot_2026.png (1920x1080)", time: "4m ago", is-code: false, has-thumb: true },
-        { text: "https://github.com/slint-ui/slint", time: "12m ago", is-code: false, has-thumb: false },
-        { text: "Meet at 6:30 PM near the main gate", time: "28m ago", is-code: false, has-thumb: false },
-    ];
+    // Clipboard tab live state
+    in-out property <[ClipboardItem]> clipboard-items: [];
     in-out property <int> copied-row-index: -1;
 
     // Stats tab live state (NO CPU temperatures per spec)
@@ -230,6 +227,7 @@ export component AppWindow inherits Window {
     callback pin-mock-file();
     callback toggle-sharing();
     callback copy-clip-item(int);
+    callback delete-clip-item(int);
     callback clear-clipboard();
     callback toggle-theme();
     callback toggle-auto-hide();
@@ -1273,14 +1271,15 @@ export component AppWindow inherits Window {
                                 width: 54px;
                                 height: 24px;
                                 border-radius: 8px;
-                                background: clr-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E121CA8 : #FFFFFF0D);
+                                opacity: root.clipboard-items.length > 0 ? 1.0 : 0.45;
+                                background: (root.clipboard-items.length > 0 && clr-ta.has-hover) ? #FFFFFF22 : (is-glass-theme ? #0E121CA8 : #FFFFFF0D);
                                 border-width: 1px;
-                                border-color: clr-ta.has-hover ? #FFFFFF33 : #FFFFFF16;
-                                animate background, border-color { duration: 150ms; }
+                                border-color: (root.clipboard-items.length > 0 && clr-ta.has-hover) ? #FFFFFF33 : #FFFFFF16;
+                                animate background, border-color, opacity { duration: 150ms; }
 
                                 clr-ta := TouchArea {
-                                    enabled: root.is-expanded;
-                                    mouse-cursor: pointer;
+                                    enabled: root.is-expanded && root.clipboard-items.length > 0;
+                                    mouse-cursor: root.clipboard-items.length > 0 ? pointer : default;
                                     clicked => { root.clear-clipboard(); }
                                 }
 
@@ -1288,7 +1287,7 @@ export component AppWindow inherits Window {
                                     text: "Clear";
                                     font-size: 11px;
                                     font-weight: 500;
-                                    color: clr-ta.has-hover ? #FFFFFF : #FFFFFFA6;
+                                    color: (root.clipboard-items.length > 0 && clr-ta.has-hover) ? #FFFFFF : #FFFFFFA6;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
@@ -1297,12 +1296,24 @@ export component AppWindow inherits Window {
 
                         if root.clipboard-items.length == 0 : Rectangle {
                             vertical-stretch: 1;
-                            Text {
-                                text: "Clipboard history cleared";
-                                font-size: 12.5px;
-                                color: #FFFFFF66;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 4px;
+
+                                Text {
+                                    text: "Clipboard is empty";
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    color: #FFFFFF8C;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "Copy text, links, or screenshots to see them here";
+                                    font-size: 11.5px;
+                                    color: #FFFFFF52;
+                                    horizontal-alignment: center;
+                                }
                             }
                         }
 
@@ -1314,11 +1325,12 @@ export component AppWindow inherits Window {
                                 padding-right: 4px;
 
                                 for item[idx] in root.clipboard-items : Rectangle {
+                                    property <bool> row-hovered: clip-ta.has-hover || del-ta.has-hover;
                                     height: 41px;
                                     border-radius: 10px;
-                                    background: clip-ta.has-hover ? #FFFFFF1C : (is-glass-theme ? #0E121CA8 : #FFFFFF08);
+                                    background: row-hovered ? #FFFFFF1C : (is-glass-theme ? #0E121CA8 : #FFFFFF08);
                                     border-width: 1px;
-                                    border-color: clip-ta.has-hover ? #FFFFFF2C : (is-glass-theme ? #FFFFFF20 : #FFFFFF0C);
+                                    border-color: row-hovered ? #FFFFFF2C : (is-glass-theme ? #FFFFFF20 : #FFFFFF0C);
                                     animate background, border-color { duration: 140ms; }
 
                                     clip-ta := TouchArea {
@@ -1328,39 +1340,74 @@ export component AppWindow inherits Window {
                                     }
 
                                     HorizontalLayout {
-                                        padding-left: 12px;
-                                        padding-right: 12px;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
                                         spacing: 10px;
                                         alignment: space-between;
 
                                         HorizontalLayout {
                                             spacing: 10px;
                                             horizontal-stretch: 1;
+                                            min-width: 0px;
 
-                                            if item.has-thumb : AlbumArtwork {
+                                            if item.kind == 3 : AlbumArtwork {
                                                 width: 26px;
                                                 height: 26px;
                                                 y: 7.5px;
                                                 border-radius: 6px;
                                                 track-index: 0;
+                                                artwork: item.thumb;
+                                                has-artwork: item.has-thumb;
                                                 mini: true;
+                                            }
+
+                                            if item.kind != 3 : Rectangle {
+                                                width: 24px;
+                                                height: 24px;
+                                                y: 8.5px;
+                                                border-radius: 6px;
+                                                background: item.kind == 1 ? #38BDF820
+                                                    : (item.kind == 2 ? #A78BFA22 : #FFFFFF10);
+
+                                                Path {
+                                                    width: 13px;
+                                                    height: 13px;
+                                                    x: 5.5px;
+                                                    y: 5.5px;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: item.kind == 1
+                                                        ? "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+                                                        : (item.kind == 2
+                                                            ? "M16 18l6-6-6-6 M8 6l-6 6 6 6"
+                                                            : "M4 6h16 M4 12h16 M4 18h10");
+                                                    fill: transparent;
+                                                    stroke: item.kind == 1 ? #7DD3FC
+                                                        : (item.kind == 2 ? #C4B5FD : #CBD5E1);
+                                                    stroke-width: 2px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                }
                                             }
 
                                             Text {
                                                 text: item.text;
                                                 font-family: item.is-code ? "Cascadia Mono" : "Segoe UI Variable";
                                                 font-size: item.is-code ? 12px : 12.5px;
-                                                color: item.is-code ? #E2E8F0 : #F8FAFCE6;
+                                                color: item.is-code ? #E2E8F0 : (item.kind == 1 ? #BAE6FD : #F8FAFCE6);
                                                 vertical-alignment: center;
                                                 overflow: elide;
                                                 horizontal-stretch: 1;
+                                                min-width: 0px;
                                             }
                                         }
 
                                         HorizontalLayout {
-                                            spacing: 8px;
+                                            spacing: 6px;
 
-                                            if clip-ta.has-hover || root.copied-row-index == idx : Rectangle {
+                                            if row-hovered || root.copied-row-index == idx : Rectangle {
                                                 width: root.copied-row-index == idx ? 54px : 44px;
                                                 height: 20px;
                                                 y: 10.5px;
@@ -1370,7 +1417,7 @@ export component AppWindow inherits Window {
                                                 border-color: #38BDF840;
 
                                                 Text {
-                                                    text: root.copied-row-index == idx ? "Copied!" : "Copy";
+                                                    text: root.copied-row-index == idx ? "Copied!" : "Paste";
                                                     font-size: 10.5px;
                                                     font-weight: 500;
                                                     color: #7DD3FC;
@@ -1384,6 +1431,38 @@ export component AppWindow inherits Window {
                                                 font-size: 11px;
                                                 color: #FFFFFF66;
                                                 vertical-alignment: center;
+                                            }
+
+                                            Rectangle {
+                                                width: 20px;
+                                                height: 20px;
+                                                y: 10.5px;
+                                                border-radius: 6px;
+                                                opacity: row-hovered ? 1.0 : 0.0;
+                                                background: del-ta.has-hover ? #FFFFFF22 : transparent;
+                                                animate opacity, background { duration: 120ms; }
+
+                                                del-ta := TouchArea {
+                                                    enabled: root.is-expanded;
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.delete-clip-item(idx); }
+                                                }
+
+                                                Path {
+                                                    width: 11px;
+                                                    height: 11px;
+                                                    x: 4.5px;
+                                                    y: 4.5px;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: "M18 6 6 18 M6 6l12 12";
+                                                    fill: transparent;
+                                                    stroke: del-ta.has-hover ? #FFFFFF : #FFFFFF75;
+                                                    stroke-width: 2px;
+                                                    stroke-line-cap: round;
+                                                }
                                             }
                                         }
                                     }

@@ -18,13 +18,16 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R,
+    KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R, VK_V,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -32,10 +35,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
     HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT,
-    WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLIPBOARDUPDATE, WM_MOUSEACTIVATE,
+    WM_NCACTIVATE, WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -158,6 +161,8 @@ pub fn clamp_and_snap_anchor(window: &slint::Window, raw_x: i32, raw_y: i32) -> 
 static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_RELEASED_SIGNAL: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
 
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
@@ -172,6 +177,23 @@ pub fn take_drag_released_signal() -> bool {
     DRAG_RELEASED_SIGNAL.swap(false, Ordering::AcqRel)
 }
 
+pub fn take_clipboard_dirty() -> bool {
+    CLIPBOARD_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn registered_clipboard_hwnd() -> HWND {
+    CLIPBOARD_LISTENER_HWND.load(Ordering::Acquire) as HWND
+}
+
+pub fn unregister_clipboard_listener() {
+    let raw = CLIPBOARD_LISTENER_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = RemoveClipboardFormatListener(raw as HWND);
+        }
+    }
+}
+
 unsafe extern "system" fn notch_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -182,6 +204,10 @@ unsafe extern "system" fn notch_wndproc(
         WM_NCACTIVATE => 1,
         WM_NCPAINT => 0,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_CLIPBOARDUPDATE => {
+            CLIPBOARD_DIRTY.store(true, Ordering::Release);
+            0
+        }
         _ => {
             if DRAG_ACTIVE.load(Ordering::Acquire)
                 && (msg == WM_LBUTTONUP_MSG
@@ -247,6 +273,13 @@ pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32
                     if prev != 0 {
                         PREV_WNDPROC.store(prev, Ordering::Relaxed);
                     }
+                }
+
+                // Register event-driven clipboard format listener once at startup
+                if CLIPBOARD_LISTENER_HWND.load(Ordering::Relaxed) == 0
+                    && AddClipboardFormatListener(hwnd) != 0
+                {
+                    CLIPBOARD_LISTENER_HWND.store(hwnd as isize, Ordering::Release);
                 }
 
                 let border_color: u32 = DWMWA_COLOR_NONE;
@@ -521,6 +554,61 @@ pub fn trigger_screen_record_capture() {
         };
         if up_sent == 0 {
             launch_screen_clip_uri();
+        }
+    });
+}
+
+/// Sends `Ctrl + V` on a background thread after ~120ms for mouse release so the
+/// clicked clipboard entry pastes into the active cursor without stealing focus.
+/// Skips `SendInput` if the active foreground window is elevated (UIPI-protected).
+pub fn trigger_ctrl_v_paste() {
+    if is_foreground_window_elevated() {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if is_foreground_window_elevated() {
+            return;
+        }
+
+        let make_key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        let downs = [make_key(VK_CONTROL, 0), make_key(VK_V, 0)];
+        let down_sent = unsafe {
+            SendInput(
+                downs.len() as u32,
+                downs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if down_sent == 0 {
+            return;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        let ups = [
+            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            SendInput(
+                ups.len() as u32,
+                ups.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
         }
     });
 }
