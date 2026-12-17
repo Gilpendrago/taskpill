@@ -3051,6 +3051,7 @@ dependencies = [
  "slint-build",
  "tray-icon",
  "windows",
+ "windows-core",
  "windows-sys 0.101.0",
 ]
 

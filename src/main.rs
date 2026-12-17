@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod media;
+mod shelf;
 mod stats;
 mod tray;
 mod win32;
@@ -11,8 +12,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use clipboard::ClipboardController;
-
 use media::{MediaCommand, MediaUpdate};
+use shelf::ShelfController;
 use slint::{
     Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
@@ -357,6 +358,10 @@ impl StatsController {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance_guard) = win32::acquire_single_instance_guard() else {
+        return Ok(());
+    };
+
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attrs| {
@@ -365,30 +370,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_decorations(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
                 .with_skip_taskbar(true)
+                .with_drag_and_drop(false)
         })
         .select()?;
 
     let app = AppWindow::new()?;
 
-    // Initialize mock models for Shelf and Clipboard
-    let shelf_model = Rc::new(VecModel::from(vec![
-        ShelfFileItem {
-            name: "notes.pdf".into(),
-            size: "1.2 MB".into(),
-            kind: 0,
-        },
-        ShelfFileItem {
-            name: "screenshot.png".into(),
-            size: "840 KB".into(),
-            kind: 1,
-        },
-        ShelfFileItem {
-            name: "budget.xlsx".into(),
-            size: "412 KB".into(),
-            kind: 2,
-        },
-    ]));
-    app.set_shelf_files(ModelRc::from(shelf_model.clone()));
+    // Live Drag-and-Drop Shelf File Tray controller (zero file-content reads, persisted in shelf.txt)
+    let shelf_ctrl = ShelfController::new(&app);
 
     // Live Windows Clipboard History controller (event-driven via WM_CLIPBOARDUPDATE)
     let clipboard_ctrl = ClipboardController::new(&app);
@@ -574,6 +563,8 @@ fn end_active_drag(
     }
 
     let cursor_poll_timer = Timer::default();
+    let prev_lbutton_down = Rc::new(Cell::new(false));
+    let external_drag = Rc::new(Cell::new(false));
     {
         let weak = app.as_weak();
         let configured = configured.clone();
@@ -586,9 +577,12 @@ fn end_active_drag(
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
+        let shelf_ctrl = shelf_ctrl.clone();
         let clipboard_ctrl = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
+        let prev_lbutton_down = prev_lbutton_down.clone();
+        let external_drag = external_drag.clone();
 
         cursor_poll_timer.start(TimerMode::Repeated, Duration::from_millis(24), move || {
             let Some(app) = weak.upgrade() else {
@@ -604,16 +598,30 @@ fn end_active_drag(
                 }
             }
             clipboard_ctrl.poll_dirty_update();
+            shelf_ctrl.poll_dirty_update(&app);
             if !app.get_is_notch_visible() {
                 is_dragging.set(false);
                 win32::set_drag_active(false);
                 drag_timer.stop();
                 app.set_is_dragging(false);
+                external_drag.set(false);
+                prev_lbutton_down.set(false);
+                app.set_is_shelf_drop_hover(false);
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
                 stats_ctrl.sync(&app);
                 clipboard_ctrl.sync_timer(&app);
+                return;
+            }
+
+            // Pause hover-collapse while native OLE drag-out (DoDragDrop) is active
+            if shelf_ctrl.is_drag_out_active() {
+                leave_deadline.set(None);
+                region_shrink_deadline.set(None);
+                collapse_trim_timer.stop();
+                external_drag.set(false);
+                app.set_is_shelf_drop_hover(false);
                 return;
             }
 
@@ -626,6 +634,8 @@ fn end_active_drag(
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
+                external_drag.set(false);
+                app.set_is_shelf_drop_hover(false);
 
                 if should_end_active_drag() {
                     end_active_drag(
@@ -648,6 +658,7 @@ fn end_active_drag(
             }
 
             let lbutton_down = win32::is_left_mouse_down();
+            let was_lbutton_down = prev_lbutton_down.replace(lbutton_down);
 
             let (ax, ay) = anchor.get();
             let Some((collapsed_rect, expanded_rect)) =
@@ -655,6 +666,20 @@ fn end_active_drag(
             else {
                 return;
             };
+
+            if !lbutton_down || is_dragging.get() {
+                external_drag.set(false);
+            } else if !was_lbutton_down {
+                let active_rect = if app.get_is_expanded() {
+                    expanded_rect
+                } else {
+                    collapsed_rect
+                };
+                if !active_rect.contains(cx, cy) {
+                    external_drag.set(true);
+                }
+            }
+
             let now = Instant::now();
 
             if app.get_is_expanded() {
@@ -663,6 +688,17 @@ fn end_active_drag(
                 if region_is_collapsed.get() {
                     win32::clear_hit_region(app.window());
                     region_is_collapsed.set(false);
+                }
+
+                if external_drag.get() && expanded_rect.contains(cx, cy) {
+                    if app.get_active_tab() != 1 {
+                        app.set_active_tab(1);
+                        stats_ctrl.sync(&app);
+                        clipboard_ctrl.sync_timer(&app);
+                    }
+                    app.set_is_shelf_drop_hover(true);
+                } else {
+                    app.set_is_shelf_drop_hover(false);
                 }
 
                 if expanded_rect.contains(cx, cy) || lbutton_down || !app.get_auto_hide() {
@@ -674,6 +710,8 @@ fn end_active_drag(
                         }
                         Some(deadline) if now >= deadline => {
                             leave_deadline.set(None);
+                            app.set_is_shelf_drop_hover(false);
+                            app.set_shelf_copied_index(-1);
                             app.set_is_expanded(false);
                             sync_wave_timer(&app, &wave_timer, &wave_phase);
                             stats_ctrl.sync(&app);
@@ -695,16 +733,25 @@ fn end_active_drag(
                         win32::set_collapsed_hit_region(app.window(), false);
                         region_is_collapsed.set(false);
                     }
+                    if external_drag.get() {
+                        app.set_active_tab(1);
+                        app.set_is_shelf_drop_hover(true);
+                    } else {
+                        app.set_is_shelf_drop_hover(false);
+                    }
                     app.set_is_expanded(true);
                     sync_wave_timer(&app, &wave_timer, &wave_phase);
                     stats_ctrl.sync(&app);
                     clipboard_ctrl.sync_timer(&app);
-                } else if !region_is_collapsed.get() {
-                    if let Some(deadline) = region_shrink_deadline.get() {
-                        if now >= deadline {
-                            region_shrink_deadline.set(None);
-                            win32::set_collapsed_hit_region(app.window(), true);
-                            region_is_collapsed.set(true);
+                } else {
+                    app.set_is_shelf_drop_hover(false);
+                    if !region_is_collapsed.get() {
+                        if let Some(deadline) = region_shrink_deadline.get() {
+                            if now >= deadline {
+                                region_shrink_deadline.set(None);
+                                win32::set_collapsed_hit_region(app.window(), true);
+                                region_is_collapsed.set(true);
+                            }
                         }
                     }
                 }
@@ -762,43 +809,73 @@ fn end_active_drag(
         });
     }
 
-    // Shelf tab mock callbacks
+    // Shelf tab live callbacks (file picker, drag-out, CF_HDROP copy, open, reveal, remove, clear)
     {
-        let shelf_model = shelf_model.clone();
-        app.on_remove_shelf_file(move |idx| {
-            let idx = idx as usize;
-            if idx < shelf_model.row_count() {
-                shelf_model.remove(idx);
-            }
-        });
-    }
-    {
-        let shelf_model = shelf_model.clone();
-        let next_pin_idx = Cell::new(0usize);
-        app.on_pin_mock_file(move || {
-            if shelf_model.row_count() >= 3 {
-                return;
-            }
-            let candidates = [
-                ("design_tokens.json", "48 KB", 0),
-                ("wallpaper_dark.png", "3.4 MB", 1),
-                ("metrics_q4.csv", "210 KB", 2),
-            ];
-            let pick = &candidates[next_pin_idx.get() % candidates.len()];
-            next_pin_idx.set(next_pin_idx.get() + 1);
-            shelf_model.push(ShelfFileItem {
-                name: pick.0.into(),
-                size: pick.1.into(),
-                kind: pick.2,
-            });
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.on_add_shelf_files(move || {
+            shelf_ctrl.open_file_picker();
         });
     }
     {
         let weak = app.as_weak();
-        app.on_toggle_sharing(move || {
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.on_clear_shelf(move || {
             if let Some(app) = weak.upgrade() {
-                app.set_is_sharing(!app.get_is_sharing());
+                shelf_ctrl.clear(&app);
             }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.on_remove_shelf_file(move |idx| {
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return;
+            };
+            if let Some(app) = weak.upgrade() {
+                shelf_ctrl.remove_item(&app, idx_usize);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let shelf_ctrl = shelf_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        app.on_copy_shelf_file(move |idx| {
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return;
+            };
+            if let Some(app) = weak.upgrade() {
+                shelf_ctrl.copy_item_to_clipboard(&app, &clipboard_ctrl, idx_usize);
+            }
+        });
+    }
+    {
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.on_open_shelf_file(move |idx| {
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return;
+            };
+            shelf_ctrl.open_item(idx_usize);
+        });
+    }
+    {
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.on_reveal_shelf_file(move |idx| {
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return;
+            };
+            shelf_ctrl.reveal_item(idx_usize);
+        });
+    }
+    {
+        let leave_deadline = leave_deadline.clone();
+        app.on_drag_shelf_file(move |idx| {
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return;
+            };
+            leave_deadline.set(None);
+            ShelfController::schedule_drag_out(idx_usize);
         });
     }
 
@@ -931,6 +1008,8 @@ fn end_active_drag(
         let switch_theme_id = tray_state.switch_theme_id.clone();
         let screen_record_id = tray_state.screen_record_id.clone();
         let reset_pos_id = tray_state.reset_position_id.clone();
+        let start_with_windows = tray_state.start_with_windows.clone();
+        let start_with_windows_id = tray_state.start_with_windows_id.clone();
         let quit_id = tray_state.quit_id.clone();
         let anchor = anchor.clone();
         let is_dragging = is_dragging.clone();
@@ -956,6 +1035,10 @@ fn end_active_drag(
                     }
                 } else if event.id == screen_record_id {
                     trigger_screen_record();
+                } else if event.id == start_with_windows_id {
+                    let next = !win32::is_autostart_enabled();
+                    let _ = win32::set_autostart_enabled(next);
+                    start_with_windows.set_checked(win32::is_autostart_enabled());
                 } else if event.id == reset_pos_id {
                     if let Some(app) = weak.upgrade() {
                         let def = win32::default_anchor(app.window());

@@ -1,7 +1,9 @@
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuId, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem},
 };
+
+use crate::win32;
 
 pub struct TrayState {
     pub _tray_icon: TrayIcon,
@@ -9,6 +11,8 @@ pub struct TrayState {
     pub switch_theme_id: MenuId,
     pub screen_record_id: MenuId,
     pub reset_position_id: MenuId,
+    pub start_with_windows: CheckMenuItem,
+    pub start_with_windows_id: MenuId,
     pub quit_id: MenuId,
 }
 
@@ -18,6 +22,12 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
     let switch_theme = MenuItem::new("Switch Theme (Obsidian / Glass)", true, None);
     let screen_record = MenuItem::new("Screen Record", true, None);
     let reset_position = MenuItem::new("Reset Position to Top-Center", true, None);
+    let start_with_windows = CheckMenuItem::new(
+        "Start with Windows",
+        true,
+        win32::is_autostart_enabled(),
+        None,
+    );
     let separator = PredefinedMenuItem::separator();
     let quit = MenuItem::new("Quit", true, None);
 
@@ -25,12 +35,14 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
     let switch_theme_id = switch_theme.id().clone();
     let screen_record_id = screen_record.id().clone();
     let reset_position_id = reset_position.id().clone();
+    let start_with_windows_id = start_with_windows.id().clone();
     let quit_id = quit.id().clone();
 
     menu.append(&toggle_visibility)?;
     menu.append(&switch_theme)?;
     menu.append(&screen_record)?;
     menu.append(&reset_position)?;
+    menu.append(&start_with_windows)?;
     menu.append(&separator)?;
     menu.append(&quit)?;
 
@@ -47,6 +59,8 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
         switch_theme_id,
         screen_record_id,
         reset_position_id,
+        start_with_windows,
+        start_with_windows_id,
         quit_id,
     })
 }

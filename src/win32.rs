@@ -2,10 +2,14 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use slint::winit_030::{WinitWindowAccessor, winit};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -21,24 +25,31 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    SetProcessWorkingSetSize,
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R, VK_V,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLIPBOARDUPDATE, WM_MOUSEACTIVATE,
-    WM_NCACTIVATE, WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    CallWindowProcW, ChangeWindowMessageFilterEx, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_TOPMOST, MA_NOACTIVATE, MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLIPBOARDUPDATE,
+    WM_DROPFILES, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -163,7 +174,10 @@ static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_RELEASED_SIGNAL: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static SHELF_DIRTY: AtomicBool = AtomicBool::new(false);
+static DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const MK_LBUTTON_FLAG: usize = 0x0001;
@@ -179,6 +193,19 @@ pub fn take_drag_released_signal() -> bool {
 
 pub fn take_clipboard_dirty() -> bool {
     CLIPBOARD_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_dropped_paths() -> Vec<PathBuf> {
+    if !SHELF_DIRTY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    match DROPPED_PATHS.lock() {
+        Ok(mut queue) => core::mem::take(&mut *queue),
+        Err(poisoned) => {
+            let mut queue = poisoned.into_inner();
+            core::mem::take(&mut *queue)
+        }
+    }
 }
 
 pub fn registered_clipboard_hwnd() -> HWND {
@@ -206,6 +233,33 @@ unsafe extern "system" fn notch_wndproc(
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_CLIPBOARDUPDATE => {
             CLIPBOARD_DIRTY.store(true, Ordering::Release);
+            0
+        }
+        WM_DROPFILES => {
+            let hdrop = wparam as HDROP;
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, i, null_mut(), 0) };
+                if len > 0 {
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied =
+                        unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) };
+                    if copied > 0 {
+                        let os = OsString::from_wide(&buf[..copied as usize]);
+                        paths.push(PathBuf::from(os));
+                    }
+                }
+            }
+            unsafe {
+                DragFinish(hdrop);
+            }
+            if !paths.is_empty() {
+                if let Ok(mut queue) = DROPPED_PATHS.lock() {
+                    queue.extend(paths);
+                }
+                SHELF_DIRTY.store(true, Ordering::Release);
+            }
             0
         }
         _ => {
@@ -281,6 +335,11 @@ pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32
                 {
                     CLIPBOARD_LISTENER_HWND.store(hwnd as isize, Ordering::Release);
                 }
+
+                // Enable native WM_DROPFILES intake + UIPI-safe message filter
+                DragAcceptFiles(hwnd, 1);
+                ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
+                ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
 
                 let border_color: u32 = DWMWA_COLOR_NONE;
                 let corner_pref: u32 = DWMWCP_DONOTROUND as u32;
@@ -629,5 +688,126 @@ pub fn trim_working_set() {
     unsafe {
         let proc = GetCurrentProcess();
         let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+    }
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Acquires the process-wide single-instance named mutex.
+/// Returns `None` if another instance of NotchRS is already running.
+pub fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    let name: Vec<u16> = "Local\\notchrs_single_instance_mutex\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "notchrs";
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+pub fn is_autostart_enabled() -> bool {
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let val_name = to_wide_null(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let mut val_type: REG_VALUE_TYPE = 0;
+        let mut cb_data: u32 = 0;
+        let err = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null(),
+            &mut val_type,
+            null_mut(),
+            &mut cb_data,
+        );
+        let mut enabled = false;
+        if err == ERROR_SUCCESS && val_type == REG_SZ && cb_data >= size_of::<u16>() as u32 {
+            let mut buf = vec![0u16; (cb_data as usize).div_ceil(size_of::<u16>())];
+            let err2 = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                null(),
+                &mut val_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut cb_data,
+            );
+            if err2 == ERROR_SUCCESS {
+                let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let val = String::from_utf16_lossy(&buf[..nul]);
+                enabled = !val.trim().is_empty();
+            }
+        }
+        RegCloseKey(hkey);
+        enabled
+    }
+}
+
+pub fn set_autostart_enabled(enable: bool) -> bool {
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let val_name = to_wide_null(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let quoted = format!("\"{}\"", exe.display());
+                let wide = to_wide_null(&quoted);
+                let byte_len = (wide.len() * size_of::<u16>()) as u32;
+                RegSetValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr().cast::<u8>(),
+                    byte_len,
+                ) == ERROR_SUCCESS
+            } else {
+                false
+            }
+        } else {
+            let err = RegDeleteValueW(hkey, val_name.as_ptr());
+            err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND
+        };
+
+        RegCloseKey(hkey);
+        ok
     }
 }

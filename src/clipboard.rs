@@ -72,7 +72,7 @@ struct CompressedImage {
     thumb_buf: SharedPixelBuffer<Rgba8Pixel>,
 }
 
-struct ClipboardGuard;
+pub(crate) struct ClipboardGuard;
 
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
@@ -82,7 +82,7 @@ impl Drop for ClipboardGuard {
     }
 }
 
-fn open_clipboard_with_retry(hwnd: HWND) -> Option<ClipboardGuard> {
+pub(crate) fn open_clipboard_with_retry(hwnd: HWND) -> Option<ClipboardGuard> {
     for attempt in 0..=OPEN_CLIPBOARD_MAX_RETRIES {
         if unsafe { OpenClipboard(hwnd) } != 0 {
             return Some(ClipboardGuard);
@@ -563,7 +563,7 @@ fn format_relative_time(captured_at: Instant, now: Instant) -> SharedString {
     }
 }
 
-unsafe fn set_global_clipboard_data(format: u32, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn set_global_clipboard_data(format: u32, bytes: &[u8]) -> bool {
     let hmem: HANDLE = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
     if hmem.is_null() {
         return false;
@@ -890,22 +890,13 @@ impl ClipboardController {
         win32::trim_working_set();
     }
 
-    pub fn write_entry_to_clipboard(&self, idx: usize) -> bool {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(idx) else {
-            return false;
-        };
-
+    /// Runs an app-initiated clipboard write while suppressing the resulting
+    /// `WM_CLIPBOARDUPDATE` so the Clipboard tab does not re-capture our own write.
+    pub fn run_suppressed_write<F: FnOnce(HWND) -> bool>(&self, f: F) -> bool {
         let hwnd = win32::registered_clipboard_hwnd();
         self.ignore_next_update.set(true);
 
-        let ok = match &entry.payload {
-            ClipPayload::Text(text) => write_text_to_clipboard(hwnd, text),
-            ClipPayload::ImagePng { png_bytes, .. } => {
-                write_png_as_dib_to_clipboard(hwnd, png_bytes)
-            }
-        };
-
+        let ok = f(hwnd);
         if ok {
             let seq = unsafe { GetClipboardSequenceNumber() };
             self.last_written_seq.set(Some(seq));
@@ -914,6 +905,20 @@ impl ClipboardController {
             self.ignore_next_update.set(false);
         }
         ok
+    }
+
+    pub fn write_entry_to_clipboard(&self, idx: usize) -> bool {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(idx) else {
+            return false;
+        };
+
+        self.run_suppressed_write(|hwnd| match &entry.payload {
+            ClipPayload::Text(text) => write_text_to_clipboard(hwnd, text),
+            ClipPayload::ImagePng { png_bytes, .. } => {
+                write_png_as_dib_to_clipboard(hwnd, png_bytes)
+            }
+        })
     }
 
     pub fn delete_entry(&self, idx: usize) {
