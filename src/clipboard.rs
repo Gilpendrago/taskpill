@@ -907,6 +907,10 @@ impl ClipboardController {
         ok
     }
 
+    pub fn write_text_suppressed(&self, text: &str) -> bool {
+        self.run_suppressed_write(|hwnd| write_text_to_clipboard(hwnd, text))
+    }
+
     pub fn write_entry_to_clipboard(&self, idx: usize) -> bool {
         let entries = self.entries.borrow();
         let Some(entry) = entries.get(idx) else {

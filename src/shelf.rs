@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::Shell::{DROPFILES, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::clipboard::{ClipboardController, open_clipboard_with_retry, set_global_clipboard_data};
+use crate::share::ShareFileMeta;
 use crate::{AppWindow, ShelfFileItem, win32};
 
 pub const MAX_SHELF_ITEMS: usize = 20;
@@ -53,6 +54,7 @@ struct ShelfEntry {
     path: PathBuf,
     name: String,
     size_label: String,
+    is_dir: bool,
     ext_badge: String,
     kind: ShelfKind,
 }
@@ -190,6 +192,7 @@ fn build_entry_from_disk(path: PathBuf) -> Option<ShelfEntry> {
         path,
         name,
         size_label,
+        is_dir,
         ext_badge,
         kind,
     })
@@ -302,6 +305,7 @@ pub struct ShelfController {
     copied_reset_timer: Timer,
     ole_initialized: Cell<bool>,
     drag_out_active: Cell<bool>,
+    on_change: RefCell<Option<Rc<dyn Fn(Vec<ShareFileMeta>)>>>,
 }
 
 impl ShelfController {
@@ -314,12 +318,44 @@ impl ShelfController {
             copied_reset_timer: Timer::default(),
             ole_initialized: Cell::new(false),
             drag_out_active: Cell::new(false),
+            on_change: RefCell::new(None),
         });
         SHELF_UI.with(|cell| {
             *cell.borrow_mut() = Some(Rc::downgrade(&ctrl));
         });
         ctrl.load_from_disk();
         ctrl
+    }
+
+    pub fn set_on_change(&self, cb: Rc<dyn Fn(Vec<ShareFileMeta>)>) {
+        *self.on_change.borrow_mut() = Some(cb);
+    }
+
+    pub fn snapshot_for_share(&self) -> Vec<ShareFileMeta> {
+        self.entries
+            .borrow()
+            .iter()
+            .map(|e| ShareFileMeta {
+                path: e.path.clone(),
+                name: e.name.clone(),
+                size_label: e.size_label.clone(),
+                is_dir: e.is_dir,
+            })
+            .collect()
+    }
+
+    pub fn add_uploaded_path(path: PathBuf) {
+        SHELF_UI.with(|cell| {
+            if let Some(ctrl) = cell.borrow().as_ref().and_then(|w| w.upgrade()) {
+                ctrl.add_paths(vec![path]);
+            }
+        });
+    }
+
+    fn notify_changed(&self) {
+        if let Some(cb) = self.on_change.borrow().as_ref() {
+            cb(self.snapshot_for_share());
+        }
     }
 
     pub fn is_drag_out_active(&self) -> bool {
@@ -331,6 +367,7 @@ impl ShelfController {
             let entries = self.entries.borrow();
             save_entries_to_file(&storage_path, &entries);
         }
+        self.notify_changed();
     }
 
     fn load_from_disk(&self) {

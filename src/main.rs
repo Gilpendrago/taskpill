@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod media;
+mod share;
 mod shelf;
 mod stats;
 mod tray;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use clipboard::ClipboardController;
 use media::{MediaCommand, MediaUpdate};
+use share::ShareController;
 use shelf::ShelfController;
 use slint::{
     Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
@@ -378,6 +380,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Live Drag-and-Drop Shelf File Tray controller (zero file-content reads, persisted in shelf.txt)
     let shelf_ctrl = ShelfController::new(&app);
+
+    // On-demand Local Wi-Fi QR Phone Share controller (runs TcpListener ONLY while active)
+    let share_ctrl = ShareController::new(&app);
+    {
+        let share_ctrl = share_ctrl.clone();
+        shelf_ctrl.set_on_change(Rc::new(move |files| {
+            share_ctrl.sync_files(files);
+        }));
+    }
 
     // Live Windows Clipboard History controller (event-driven via WM_CLIPBOARDUPDATE)
     let clipboard_ctrl = ClipboardController::new(&app);
@@ -878,6 +889,26 @@ fn end_active_drag(
             ShelfController::schedule_drag_out(idx_usize);
         });
     }
+    {
+        let weak = app.as_weak();
+        let share_ctrl = share_ctrl.clone();
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.on_toggle_share(move || {
+            if let Some(app) = weak.upgrade() {
+                share_ctrl.toggle_session(&app, shelf_ctrl.snapshot_for_share());
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let share_ctrl = share_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        app.on_copy_share_url(move || {
+            if let Some(app) = weak.upgrade() {
+                share_ctrl.copy_share_url(&app, &clipboard_ctrl);
+            }
+        });
+    }
 
     // Clipboard tab live callbacks (one-click paste, delete, clear)
     {
@@ -1080,6 +1111,7 @@ fn end_active_drag(
     }
 
     app.run()?;
+    share_ctrl.stop_session(None);
     win32::unregister_clipboard_listener();
     MEDIA_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
