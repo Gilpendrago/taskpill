@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
+mod stats;
 mod tray;
 mod win32;
 
@@ -12,6 +13,7 @@ use media::{MediaCommand, MediaUpdate};
 use slint::{
     Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
+use stats::{StatsCollector, StatsSnapshot};
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::window::WindowLevel;
 use tray_icon::menu::MenuEvent;
@@ -216,6 +218,141 @@ fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32
     }
 }
 
+fn update_bar_model(model: &Rc<VecModel<f32>>, values: &[f32; stats::HISTORY_BARS]) {
+    for (i, &val) in values.iter().enumerate() {
+        if model.row_data(i) != Some(val) {
+            model.set_row_data(i, val);
+        }
+    }
+}
+
+fn apply_stats_snapshot(
+    app: &AppWindow,
+    snap: StatsSnapshot,
+    cpu_bars_model: &Rc<VecModel<f32>>,
+    mem_bars_model: &Rc<VecModel<f32>>,
+) {
+    if let Some(cpu_percent) = snap.cpu_percent {
+        app.set_cpu_percent(SharedString::from(cpu_percent));
+    }
+    if let Some(cpu_freq) = snap.cpu_freq {
+        app.set_cpu_freq(SharedString::from(cpu_freq));
+    }
+    app.set_mem_percent(SharedString::from(snap.mem_percent));
+    app.set_mem_ratio(snap.mem_ratio);
+    app.set_mem_detail(SharedString::from(snap.mem_detail));
+    app.set_notch_ram(SharedString::from(snap.notch_ram));
+    if let Some(cpu_bars) = snap.cpu_bars {
+        update_bar_model(cpu_bars_model, &cpu_bars);
+    }
+    update_bar_model(mem_bars_model, &snap.mem_bars);
+}
+
+fn schedule_collapse_trim(collapse_trim_timer: &Timer) {
+    collapse_trim_timer.start(TimerMode::SingleShot, Duration::from_millis(500), || {
+        win32::trim_working_set();
+    });
+}
+
+struct StatsController {
+    active: Cell<bool>,
+    collector: RefCell<StatsCollector>,
+    cpu_bars_model: Rc<VecModel<f32>>,
+    mem_bars_model: Rc<VecModel<f32>>,
+    baseline_timer: Timer,
+    refresh_timer: Timer,
+}
+
+impl StatsController {
+    fn new(cpu_bars_model: Rc<VecModel<f32>>, mem_bars_model: Rc<VecModel<f32>>) -> Rc<Self> {
+        Rc::new(Self {
+            active: Cell::new(false),
+            collector: RefCell::new(StatsCollector::new()),
+            cpu_bars_model,
+            mem_bars_model,
+            baseline_timer: Timer::default(),
+            refresh_timer: Timer::default(),
+        })
+    }
+
+    fn sync(self: &Rc<Self>, app: &AppWindow) {
+        let should_poll =
+            app.get_is_notch_visible() && app.get_is_expanded() && app.get_active_tab() == 3;
+        if should_poll == self.active.get() {
+            return;
+        }
+
+        if should_poll {
+            self.active.set(true);
+            let baseline = self.collector.borrow_mut().sample_baseline();
+            apply_stats_snapshot(
+                app,
+                baseline,
+                &self.cpu_bars_model,
+                &self.mem_bars_model,
+            );
+
+            let weak = app.as_weak();
+            let ctrl = Rc::clone(self);
+            self.baseline_timer
+                .start(TimerMode::SingleShot, Duration::from_millis(250), move || {
+                    let Some(app) = weak.upgrade() else {
+                        return;
+                    };
+                    if !ctrl.active.get()
+                        || !app.get_is_notch_visible()
+                        || !app.get_is_expanded()
+                        || app.get_active_tab() != 3
+                    {
+                        ctrl.active.set(false);
+                        ctrl.refresh_timer.stop();
+                        return;
+                    }
+
+                    let snap = ctrl.collector.borrow_mut().sample_live();
+                    apply_stats_snapshot(
+                        &app,
+                        snap,
+                        &ctrl.cpu_bars_model,
+                        &ctrl.mem_bars_model,
+                    );
+
+                    let weak_rep = app.as_weak();
+                    let ctrl_rep = Rc::clone(&ctrl);
+                    ctrl.refresh_timer.start(
+                        TimerMode::Repeated,
+                        Duration::from_millis(1000),
+                        move || {
+                            let Some(app) = weak_rep.upgrade() else {
+                                return;
+                            };
+                            if !ctrl_rep.active.get()
+                                || !app.get_is_notch_visible()
+                                || !app.get_is_expanded()
+                                || app.get_active_tab() != 3
+                            {
+                                ctrl_rep.active.set(false);
+                                ctrl_rep.refresh_timer.stop();
+                                return;
+                            }
+                            let snap = ctrl_rep.collector.borrow_mut().sample_live();
+                            apply_stats_snapshot(
+                                &app,
+                                snap,
+                                &ctrl_rep.cpu_bars_model,
+                                &ctrl_rep.mem_bars_model,
+                            );
+                        },
+                    );
+                });
+        } else {
+            self.active.set(false);
+            self.baseline_timer.stop();
+            self.refresh_timer.stop();
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -314,12 +451,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     });
 
-    // Release unused startup / WinRT DLL pages once ~3s after startup
+    // Fixed-size pre-allocated bar models for Stats tab (updated in-place without reallocations)
+    let cpu_bars_model = Rc::new(VecModel::from(vec![0.0_f32; stats::HISTORY_BARS]));
+    let mem_bars_model = Rc::new(VecModel::from(vec![0.0_f32; stats::HISTORY_BARS]));
+    app.set_cpu_bars(ModelRc::from(cpu_bars_model.clone()));
+    app.set_mem_bars(ModelRc::from(mem_bars_model.clone()));
+
+    // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded + Stats tab)
+    let stats_ctrl = StatsController::new(cpu_bars_model, mem_bars_model);
+
+    // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
     let startup_trim_timer = Timer::default();
     startup_trim_timer.start(TimerMode::SingleShot, Duration::from_secs(3), || {
         win32::trim_working_set();
     });
+    let collapse_trim_timer = Rc::new(Timer::default());
 
+fn should_end_active_drag() -> bool {
+    if win32::take_drag_released_signal() {
+        return true;
+    }
+    if !win32::is_foreground_window_elevated() && !win32::is_left_mouse_down() {
+        return true;
+    }
+    false
+}
+
+fn end_active_drag(
+    app: &AppWindow,
+    is_dragging: &Cell<bool>,
+    drag_timer: &Timer,
+    leave_deadline: &Cell<Option<Instant>>,
+    region_is_collapsed: &Cell<bool>,
+) {
+    is_dragging.set(false);
+    win32::set_drag_active(false);
+    drag_timer.stop();
+    app.set_is_dragging(false);
+    leave_deadline.set(None);
+    if !app.get_is_expanded() && !region_is_collapsed.get() {
+        win32::set_collapsed_hit_region(app.window(), true);
+        region_is_collapsed.set(true);
+    }
+}
+
+    // Fast global drag timer (~10ms) driven by Win32 GetCursorPos;
+    // when an elevated window holds focus (UIPI blocks GetAsyncKeyState), release is
+    // detected via Slint TouchArea release/cancel or custom_wndproc WM_LBUTTONUP / WM_MOUSEMOVE.
+    let drag_timer = Rc::new(Timer::default());
     {
         let weak = app.as_weak();
         let anchor = anchor.clone();
@@ -328,6 +507,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let region_is_collapsed = region_is_collapsed.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        let drag_timer = drag_timer.clone();
 
         app.on_start_drag(move || {
             let Some(app) = weak.upgrade() else {
@@ -337,13 +518,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (ax, ay) = anchor.get();
                 drag_offset.set((cx - ax, cy - ay));
                 is_dragging.set(true);
+                win32::set_drag_active(true);
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
+                collapse_trim_timer.stop();
                 if region_is_collapsed.get() {
                     win32::clear_hit_region(app.window());
                     region_is_collapsed.set(false);
                 }
                 app.set_is_dragging(true);
+
+                let weak_drag = app.as_weak();
+                let anchor_drag = anchor.clone();
+                let is_dragging_drag = is_dragging.clone();
+                let drag_offset_drag = drag_offset.clone();
+                let region_is_collapsed_drag = region_is_collapsed.clone();
+                let leave_deadline_drag = leave_deadline.clone();
+                let drag_timer_inner = drag_timer.clone();
+
+                drag_timer.start(TimerMode::Repeated, Duration::from_millis(10), move || {
+                    let Some(app) = weak_drag.upgrade() else {
+                        win32::set_drag_active(false);
+                        drag_timer_inner.stop();
+                        return;
+                    };
+                    if !is_dragging_drag.get() || !app.get_is_notch_visible() {
+                        win32::set_drag_active(false);
+                        drag_timer_inner.stop();
+                        return;
+                    }
+                    if should_end_active_drag() {
+                        end_active_drag(
+                            &app,
+                            &is_dragging_drag,
+                            &drag_timer_inner,
+                            &leave_deadline_drag,
+                            &region_is_collapsed_drag,
+                        );
+                        return;
+                    }
+                    if let Some((cx, cy)) = win32::cursor_pos() {
+                        let (ox, oy) = drag_offset_drag.get();
+                        let next_anchor =
+                            win32::clamp_and_snap_anchor(app.window(), cx - ox, cy - oy);
+                        if next_anchor != anchor_drag.get() {
+                            anchor_drag.set(next_anchor);
+                            win32::position_window(app.window(), next_anchor.0, next_anchor.1);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let is_dragging = is_dragging.clone();
+        let drag_timer = drag_timer.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+
+        app.on_end_drag(move || {
+            let Some(app) = weak.upgrade() else {
+                win32::set_drag_active(false);
+                drag_timer.stop();
+                return;
+            };
+            if is_dragging.get() {
+                end_active_drag(
+                    &app,
+                    &is_dragging,
+                    &drag_timer,
+                    &leave_deadline,
+                    &region_is_collapsed,
+                );
             }
         });
     }
@@ -360,6 +607,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let region_shrink_deadline = region_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        let drag_timer = drag_timer.clone();
 
         cursor_poll_timer.start(TimerMode::Repeated, Duration::from_millis(24), move || {
             let Some(app) = weak.upgrade() else {
@@ -376,30 +626,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if !app.get_is_notch_visible() {
                 is_dragging.set(false);
+                win32::set_drag_active(false);
+                drag_timer.stop();
                 app.set_is_dragging(false);
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
+                stats_ctrl.sync(&app);
                 return;
             }
 
             let Some((cx, cy)) = win32::cursor_pos() else {
                 return;
             };
-            let lbutton_down = win32::is_left_mouse_down();
 
-            // Handle active desktop drag-and-drop
+            // Pause auto-hide and hover-collapse completely while global drag is active
             if is_dragging.get() {
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
+                collapse_trim_timer.stop();
 
-                if !lbutton_down {
-                    is_dragging.set(false);
-                    app.set_is_dragging(false);
-                    if !app.get_is_expanded() && !region_is_collapsed.get() {
-                        win32::set_collapsed_hit_region(app.window(), true);
-                        region_is_collapsed.set(true);
-                    }
+                if should_end_active_drag() {
+                    end_active_drag(
+                        &app,
+                        &is_dragging,
+                        &drag_timer,
+                        &leave_deadline,
+                        &region_is_collapsed,
+                    );
                 } else {
                     let (ox, oy) = drag_offset.get();
                     let next_anchor =
@@ -412,6 +666,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            let lbutton_down = win32::is_left_mouse_down();
+
             let (ax, ay) = anchor.get();
             let Some((collapsed_rect, expanded_rect)) =
                 win32::notch_hitboxes(app.window(), ax, ay)
@@ -422,6 +678,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if app.get_is_expanded() {
                 region_shrink_deadline.set(None);
+                collapse_trim_timer.stop();
                 if region_is_collapsed.get() {
                     win32::clear_hit_region(app.window());
                     region_is_collapsed.set(false);
@@ -438,8 +695,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             leave_deadline.set(None);
                             app.set_is_expanded(false);
                             sync_wave_timer(&app, &wave_timer, &wave_phase);
+                            stats_ctrl.sync(&app);
                             region_shrink_deadline
                                 .set(Some(now + Duration::from_millis(480)));
+                            schedule_collapse_trim(&collapse_trim_timer);
                         }
                         Some(_) => {}
                     }
@@ -449,12 +708,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 if collapsed_rect.contains(cx, cy) {
                     region_shrink_deadline.set(None);
+                    collapse_trim_timer.stop();
                     if region_is_collapsed.get() {
                         win32::set_collapsed_hit_region(app.window(), false);
                         region_is_collapsed.set(false);
                     }
                     app.set_is_expanded(true);
                     sync_wave_timer(&app, &wave_timer, &wave_phase);
+                    stats_ctrl.sync(&app);
                 } else if !region_is_collapsed.get() {
                     if let Some(deadline) = region_shrink_deadline.get() {
                         if now >= deadline {
@@ -587,7 +848,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Theme & Auto-hide toggles
+    // Theme & Auto-hide toggles + Tab change (for zero-idle Stats polling)
+    {
+        let weak = app.as_weak();
+        let stats_ctrl = stats_ctrl.clone();
+        app.on_tab_changed(move |_tab| {
+            if let Some(app) = weak.upgrade() {
+                stats_ctrl.sync(&app);
+            }
+        });
+    }
     {
         let weak = app.as_weak();
         app.on_toggle_theme(move || {
@@ -605,7 +875,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Screen Record trigger (collapses normally without SW_HIDE, waits 180ms, sends Win+Shift+R)
+    // Screen Record trigger (collapses normally without SW_HIDE, waits 200ms, triggers capture)
     let record_timer = Rc::new(Timer::default());
     let trigger_screen_record = {
         let weak = app.as_weak();
@@ -613,6 +883,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let region_shrink_deadline = region_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
         let record_timer = record_timer.clone();
 
         move || {
@@ -620,10 +892,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 leave_deadline.set(None);
                 app.set_is_expanded(false);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
+                stats_ctrl.sync(&app);
                 region_shrink_deadline.set(Some(Instant::now() + Duration::from_millis(480)));
+                schedule_collapse_trim(&collapse_trim_timer);
             }
-            record_timer.start(TimerMode::SingleShot, Duration::from_millis(180), move || {
-                win32::send_win_shift_r();
+            record_timer.start(TimerMode::SingleShot, Duration::from_millis(200), move || {
+                win32::trigger_screen_record_capture();
             });
         }
     };
@@ -652,6 +926,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let region_shrink_deadline = region_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        let drag_timer = drag_timer.clone();
         let trigger_screen_record = trigger_screen_record.clone();
 
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
@@ -670,13 +947,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let def = win32::default_anchor(app.window());
                         anchor.set(def);
                         is_dragging.set(false);
+                        win32::set_drag_active(false);
+                        drag_timer.stop();
                         app.set_is_dragging(false);
                         win32::position_window(app.window(), def.0, def.1);
                     }
                 } else if event.id == toggle_vis_id {
                     if let Some(app) = weak.upgrade() {
                         let next_vis = !app.get_is_notch_visible();
+                        let was_expanded = app.get_is_expanded();
                         is_dragging.set(false);
+                        win32::set_drag_active(false);
+                        drag_timer.stop();
                         app.set_is_dragging(false);
                         leave_deadline.set(None);
                         region_shrink_deadline.set(None);
@@ -688,7 +970,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             win32::set_collapsed_hit_region(app.window(), true);
                             region_is_collapsed.set(true);
                         }
+                        if was_expanded {
+                            schedule_collapse_trim(&collapse_trim_timer);
+                        }
                         sync_wave_timer(&app, &wave_timer, &wave_phase);
+                        stats_ctrl.sync(&app);
                     }
                 }
             }

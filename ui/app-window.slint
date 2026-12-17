@@ -206,17 +206,21 @@ export component AppWindow inherits Window {
     ];
     in-out property <int> copied-row-index: -1;
 
-    // Stats tab mock state (NO CPU temperatures per spec)
-    in-out property <string> cpu-percent: "24%";
-    in-out property <string> cpu-freq: "3.85 GHz";
-    in-out property <string> mem-percent: "58%";
-    in-out property <float> mem-ratio: 0.58;
-    in-out property <string> mem-detail: "9.3 / 16 GB RAM";
-    in-out property <string> notch-ram: "Notch RAM: 36 MB";
+    // Stats tab live state (NO CPU temperatures per spec)
+    in-out property <string> cpu-percent: "--%";
+    in-out property <string> cpu-freq: "-- GHz";
+    in-out property <string> mem-percent: "--%";
+    in-out property <float> mem-ratio: 0.0;
+    in-out property <string> mem-detail: "-- / -- GB";
+    in-out property <string> notch-ram: "Notch RAM: -- MB";
+    in-out property <[float]> cpu-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    in-out property <[float]> mem-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     in-out property <bool> auto-hide: true;
 
     // Callbacks to Rust
     callback start-drag();
+    callback end-drag();
+    callback tab-changed(int);
     callback toggle-play();
     callback prev-track();
     callback next-track();
@@ -238,7 +242,30 @@ export component AppWindow inherits Window {
     property <color> subcard-bg: is-glass-theme ? #0E121CB8 : #FFFFFF09;
     property <color> subcard-border: is-glass-theme ? #FFFFFF2C : #FFFFFF12;
 
-    if is-notch-visible : notch-card := Rectangle {
+    // Zero-allocation layered soft shadow behind notch-card (avoids femtovg per-frame blur texture cache growth)
+    if is-notch-visible : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+
+        Rectangle {
+            x: notch-card.x - 4px;
+            y: notch-card.y + (is-expanded ? 4px : 1px);
+            width: notch-card.width + 8px;
+            height: notch-card.height + (is-expanded ? 8px : 4px);
+            border-radius: notch-card.border-radius + 4px;
+            background: is-glass-theme ? #0000002E : #0000003D;
+        }
+        Rectangle {
+            x: notch-card.x - 1.5px;
+            y: notch-card.y + (is-expanded ? 2px : 1px);
+            width: notch-card.width + 3px;
+            height: notch-card.height + (is-expanded ? 3px : 2px);
+            border-radius: notch-card.border-radius + 1.5px;
+            background: is-glass-theme ? #00000048 : #0000005C;
+        }
+
+        notch-card := Rectangle {
         width: is-expanded ? 560px : 220px;
         height: is-expanded ? 310px : 36px;
         x: (root.width - self.width) / 2;
@@ -248,10 +275,6 @@ export component AppWindow inherits Window {
         border-width: 1px;
         border-color: card-border;
         clip: true;
-
-        drop-shadow-blur: is-expanded ? 22px : 10px;
-        drop-shadow-offset-y: is-expanded ? 8px : 3px;
-        drop-shadow-color: is-glass-theme ? #000000A8 : #000000C8;
 
         // Smooth damped deceleration curve with zero overshoot clipping
         animate width, height, border-radius {
@@ -340,6 +363,8 @@ export component AppWindow inherits Window {
                 pointer-event(ev) => {
                     if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                         root.start-drag();
+                    } else if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up) || ev.kind == PointerEventKind.cancel {
+                        root.end-drag();
                     }
                 }
             }
@@ -390,17 +415,19 @@ export component AppWindow inherits Window {
             opacity: 0.0;
             visible: self.opacity > 0.01;
 
-            // Empty header drag area (behind tab bar and theme toggle)
+            // Empty header drag area (widened across top bar & padding behind tab buttons)
             header-drag-ta := TouchArea {
                 enabled: root.is-expanded;
                 x: 0px;
                 y: 0px;
                 width: 560px;
-                height: 58px;
+                height: 68px;
                 mouse-cursor: root.is-dragging ? grabbing : grab;
                 pointer-event(ev) => {
                     if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                         root.start-drag();
+                    } else if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up) || ev.kind == PointerEventKind.cancel {
+                        root.end-drag();
                     }
                 }
             }
@@ -433,8 +460,6 @@ export component AppWindow inherits Window {
                         background: @linear-gradient(180deg, #FFFFFF28 0%, #FFFFFF14 100%);
                         border-width: 1px;
                         border-color: #FFFFFF2E;
-                        drop-shadow-blur: 8px;
-                        drop-shadow-color: #38BDF826;
 
                         animate x, width {
                             duration: 240ms;
@@ -449,7 +474,7 @@ export component AppWindow inherits Window {
                         label: "Media";
                         active: active-tab == 0;
                         icon-commands: "M9 18V5l12-2v13 M3 18 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0 M15 16 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0";
-                        clicked => { active-tab = 0; }
+                        clicked => { active-tab = 0; root.tab-changed(0); }
                     }
                     TabButton {
                         x: 81px;
@@ -458,7 +483,7 @@ export component AppWindow inherits Window {
                         label: "Shelf";
                         active: active-tab == 1;
                         icon-commands: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z";
-                        clicked => { active-tab = 1; }
+                        clicked => { active-tab = 1; root.tab-changed(1); }
                     }
                     TabButton {
                         x: 153px;
@@ -467,7 +492,7 @@ export component AppWindow inherits Window {
                         label: "Clipboard";
                         active: active-tab == 2;
                         icon-commands: "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2";
-                        clicked => { active-tab = 2; }
+                        clicked => { active-tab = 2; root.tab-changed(2); }
                     }
                     TabButton {
                         x: 251px;
@@ -476,7 +501,7 @@ export component AppWindow inherits Window {
                         label: "Stats";
                         active: active-tab == 3;
                         icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
-                        clicked => { active-tab = 3; }
+                        clicked => { active-tab = 3; root.tab-changed(3); }
                     }
                 }
 
@@ -800,8 +825,6 @@ export component AppWindow inherits Window {
                                             height: parent.height;
                                             border-radius: parent.border-radius;
                                             background: @linear-gradient(90deg, #38BDF8 0%, #60A5FA 52%, #818CF8 100%);
-                                            drop-shadow-blur: prog-ta.is-active ? 12px : 8px;
-                                            drop-shadow-color: prog-ta.is-active ? #38BDF899 : #38BDF859;
 
                                             // Top 1px inner shine
                                             Rectangle {
@@ -1417,7 +1440,7 @@ export component AppWindow inherits Window {
                                             }
 
                                             Rectangle {
-                                                width: 66px;
+                                                min-width: 66px;
                                                 height: 22px;
                                                 y: 6px;
                                                 border-radius: 11px;
@@ -1427,13 +1450,18 @@ export component AppWindow inherits Window {
                                                 drop-shadow-blur: 10px;
                                                 drop-shadow-color: #38BDF830;
 
-                                                Text {
-                                                    text: root.cpu-freq;
-                                                    font-size: 11px;
-                                                    font-weight: 500;
-                                                    color: #7DD3FC;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+
+                                                    Text {
+                                                        text: root.cpu-freq;
+                                                        font-size: 11px;
+                                                        font-weight: 500;
+                                                        color: #7DD3FC;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
                                             }
                                         }
@@ -1448,30 +1476,27 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         height: 48px;
 
-                                        Path {
-                                            width: parent.width;
-                                            height: 48px;
-                                            viewbox-x: 0;
-                                            viewbox-y: 0;
-                                            viewbox-width: 180;
-                                            viewbox-height: 38;
-                                            commands: "M0,30 C16,28 24,20 38,22 C52,24 60,14 76,17 C92,20 100,27 116,21 C132,15 142,8 158,13 C168,16 174,14 180,12 L180,38 L0,38 Z";
-                                            fill: @linear-gradient(180deg, #38BDF83D 0%, #38BDF800 100%);
-                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            alignment: stretch;
 
-                                        Path {
-                                            width: parent.width;
-                                            height: 48px;
-                                            viewbox-x: 0;
-                                            viewbox-y: 0;
-                                            viewbox-width: 180;
-                                            viewbox-height: 38;
-                                            commands: "M0,30 C16,28 24,20 38,22 C52,24 60,14 76,17 C92,20 100,27 116,21 C132,15 142,8 158,13 C168,16 174,14 180,12";
-                                            fill: transparent;
-                                            stroke: #38BDF8;
-                                            stroke-width: 1.8px;
-                                            stroke-line-cap: round;
-                                            stroke-line-join: round;
+                                            for bar-val in root.cpu-bars : Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: parent.height;
+                                                background: transparent;
+
+                                                Rectangle {
+                                                    width: parent.width;
+                                                    height: max(4px, parent.height * clamp(bar-val, 0.0, 1.0));
+                                                    y: parent.height - self.height;
+                                                    border-radius: 3px;
+                                                    background: @linear-gradient(180deg, #38BDF8E6 0%, #38BDF838 100%);
+                                                    animate height {
+                                                        duration: 350ms;
+                                                        easing: ease-in-out;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1521,42 +1546,41 @@ export component AppWindow inherits Window {
                                             Rectangle {
                                                 x: 0px;
                                                 y: 0px;
-                                                width: parent.width * root.mem-ratio;
+                                                width: parent.width * clamp(root.mem-ratio, 0.0, 1.0);
                                                 height: 4.5px;
                                                 border-radius: 2.25px;
                                                 background: @linear-gradient(90deg, #8B5CF6 0%, #C084FC 100%);
-                                                drop-shadow-blur: 8px;
-                                                drop-shadow-color: #A78BFAA6;
+                                                animate width {
+                                                    duration: 350ms;
+                                                    easing: ease-in-out;
+                                                }
                                             }
                                         }
 
                                         Rectangle {
                                             height: 34px;
 
-                                            Path {
-                                                width: parent.width;
-                                                height: 34px;
-                                                viewbox-x: 0;
-                                                viewbox-y: 0;
-                                                viewbox-width: 180;
-                                                viewbox-height: 26;
-                                                commands: "M0,18 C20,17 34,15 52,15 C70,15 84,12 104,13 C124,14 138,10 156,9 C168,8.5 174,9 180,8 L180,26 L0,26 Z";
-                                                fill: @linear-gradient(180deg, #A78BFA3D 0%, #A78BFA00 100%);
-                                            }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                alignment: stretch;
 
-                                            Path {
-                                                width: parent.width;
-                                                height: 34px;
-                                                viewbox-x: 0;
-                                                viewbox-y: 0;
-                                                viewbox-width: 180;
-                                                viewbox-height: 26;
-                                                commands: "M0,18 C20,17 34,15 52,15 C70,15 84,12 104,13 C124,14 138,10 156,9 C168,8.5 174,9 180,8";
-                                                fill: transparent;
-                                                stroke: #A78BFA;
-                                                stroke-width: 1.8px;
-                                                stroke-line-cap: round;
-                                                stroke-line-join: round;
+                                                for bar-val in root.mem-bars : Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    height: parent.height;
+                                                    background: transparent;
+
+                                                    Rectangle {
+                                                        width: parent.width;
+                                                        height: max(4px, parent.height * clamp(bar-val, 0.0, 1.0));
+                                                        y: parent.height - self.height;
+                                                        border-radius: 3px;
+                                                        background: @linear-gradient(180deg, #C084FCE6 0%, #8B5CF638 100%);
+                                                        animate height {
+                                                            duration: 350ms;
+                                                            easing: ease-in-out;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1640,5 +1664,6 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
     }
 }

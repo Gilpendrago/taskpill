@@ -1,9 +1,12 @@
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::ptr::null_mut;
-use core::sync::atomic::{AtomicIsize, Ordering};
+use core::ptr::{null, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use slint::winit_030::{WinitWindowAccessor, winit};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
@@ -12,17 +15,25 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R,
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    SetProcessWorkingSetSize,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE,
-    WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT,
+    WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
@@ -145,6 +156,21 @@ pub fn clamp_and_snap_anchor(window: &slint::Window, raw_x: i32, raw_y: i32) -> 
 }
 
 static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRAG_RELEASED_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+const WM_MOUSEMOVE_MSG: u32 = 0x0200;
+const WM_LBUTTONUP_MSG: u32 = 0x0202;
+const MK_LBUTTON_FLAG: usize = 0x0001;
+
+pub fn set_drag_active(active: bool) {
+    DRAG_RELEASED_SIGNAL.store(false, Ordering::Release);
+    DRAG_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn take_drag_released_signal() -> bool {
+    DRAG_RELEASED_SIGNAL.swap(false, Ordering::AcqRel)
+}
 
 unsafe extern "system" fn notch_wndproc(
     hwnd: HWND,
@@ -157,6 +183,12 @@ unsafe extern "system" fn notch_wndproc(
         WM_NCPAINT => 0,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         _ => {
+            if DRAG_ACTIVE.load(Ordering::Acquire)
+                && (msg == WM_LBUTTONUP_MSG
+                    || (msg == WM_MOUSEMOVE_MSG && (wparam & MK_LBUTTON_FLAG) == 0))
+            {
+                DRAG_RELEASED_SIGNAL.store(true, Ordering::Release);
+            }
             let prev = PREV_WNDPROC.load(Ordering::Relaxed);
             if prev != 0 {
                 let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
@@ -280,6 +312,10 @@ pub fn position_window(window: &slint::Window, anchor_x: i32, anchor_y: i32) {
     });
 }
 
+/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = collapsed, 2 = full/cleared`)
+/// so `SetWindowRgn` is strictly invoked only on actual state transitions.
+static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
+
 /// Clears the hit-test region so the full `580x330` transparent window accepts input.
 pub fn clear_hit_region(window: &slint::Window) {
     set_collapsed_hit_region(window, false);
@@ -288,8 +324,14 @@ pub fn clear_hit_region(window: &slint::Window) {
 /// Restricts the hit-testable Win32 window region to the `240x48` collapsed
 /// pill box (without resizing the `580x330` OpenGL surface or using `WS_EX_LAYERED`)
 /// so empty transparent space around the pill is natively click-through.
-/// Passes `bRedraw = 0` to `SetWindowRgn` so toggling never flashes a blank OS frame.
+/// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates so
+/// toggling never flashes a blank OS frame or balloons DWM/OpenGL staging memory.
 pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
+    let target_state = if collapsed_only { 1 } else { 2 };
+    if HIT_REGION_STATE.load(Ordering::Relaxed) == target_state {
+        return;
+    }
+
     window.with_winit_window(|winit_win| {
         let Some(hwnd) = extract_hwnd(winit_win) else {
             return;
@@ -305,9 +347,12 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
                 let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
                 if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 0) == 0 {
                     DeleteObject(rgn);
+                } else {
+                    HIT_REGION_STATE.store(1, Ordering::Relaxed);
                 }
             } else {
                 SetWindowRgn(hwnd, null_mut(), 0);
+                HIT_REGION_STATE.store(2, Ordering::Relaxed);
             }
         }
     });
@@ -363,38 +408,121 @@ pub fn is_left_mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Synthesizes `Win + Shift + R` using Win32 `SendInput`, releasing all three
-/// keys with `KEYEVENTF_KEYUP` so no modifier sticks.
-pub fn send_win_shift_r() {
-    let make_key = |vk: u16, flags: u32| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-
-    let inputs = [
-        make_key(VK_LWIN, 0),
-        make_key(VK_LSHIFT, 0),
-        make_key(VK_R, 0),
-        make_key(VK_R, KEYEVENTF_KEYUP),
-        make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
-        make_key(VK_LWIN, KEYEVENTF_KEYUP),
-    ];
-
+pub fn is_foreground_window_elevated() -> bool {
     unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+
+        let mut token: HANDLE = null_mut();
+        let opened = OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token);
+        CloseHandle(proc_handle);
+        if opened == 0 || token.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast::<c_void>(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+fn launch_screen_clip_uri() {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let uri: Vec<u16> = "ms-screenclip:\0".encode_utf16().collect();
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            uri.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
         );
     }
+}
+
+/// Triggers Windows screen capture reliably on a background thread:
+/// - If the active foreground window is elevated (e.g. Task Manager), or if `SendInput`
+///   is blocked by UIPI (`0` events inserted), launches `ms-screenclip:` via `ShellExecuteW`.
+/// - Otherwise sends `Win + Shift + R` with `KEYEVENTF_EXTENDEDKEY` on `VK_LWIN` and a
+///   45ms hold between key-down and key-up so Windows Shell reliably registers the chord.
+pub fn trigger_screen_record_capture() {
+    std::thread::spawn(|| {
+        if is_foreground_window_elevated() {
+            launch_screen_clip_uri();
+            return;
+        }
+
+        let make_key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        let downs = [
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+            make_key(VK_LSHIFT, 0),
+            make_key(VK_R, 0),
+        ];
+
+        let down_sent = unsafe {
+            SendInput(
+                downs.len() as u32,
+                downs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if down_sent == 0 {
+            launch_screen_clip_uri();
+            return;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(45));
+
+        let ups = [
+            make_key(VK_R, KEYEVENTF_KEYUP),
+            make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ];
+
+        let up_sent = unsafe {
+            SendInput(
+                ups.len() as u32,
+                ups.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if up_sent == 0 {
+            launch_screen_clip_uri();
+        }
+    });
 }
 
 /// Shows or hides the OS window without stealing keyboard focus.
