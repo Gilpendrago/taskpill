@@ -426,6 +426,7 @@ impl StatusController {
 
         if !status.has_battery {
             app.set_has_battery(false);
+            app.set_battery_charging(false);
             if self.last_battery_low.replace(false) {
                 app.set_battery_low(false);
             }
@@ -433,6 +434,7 @@ impl StatusController {
             return;
         }
         app.set_has_battery(true);
+        app.set_battery_charging(status.is_charging);
 
         if self.last_battery_pct.replace(Some(status.battery_percent))
             != Some(status.battery_percent)

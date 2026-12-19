@@ -19,21 +19,56 @@ impl Default for AppConfig {
     }
 }
 
+pub fn normalize_theme(theme: &str) -> &'static str {
+    if theme.eq_ignore_ascii_case("glass") {
+        "glass"
+    } else if theme.eq_ignore_ascii_case("midnight") {
+        "midnight"
+    } else if theme.eq_ignore_ascii_case("emerald") {
+        "emerald"
+    } else if theme.eq_ignore_ascii_case("titanium") {
+        "titanium"
+    } else {
+        "obsidian"
+    }
+}
+
+pub fn theme_name_to_id(theme: &str) -> i32 {
+    match normalize_theme(theme) {
+        "obsidian" => 0,
+        "glass" => 1,
+        "midnight" => 2,
+        "emerald" => 3,
+        "titanium" => 4,
+        _ => 0,
+    }
+}
+
+pub fn theme_id_to_name(id: i32) -> &'static str {
+    match id {
+        1 => "glass",
+        2 => "midnight",
+        3 => "emerald",
+        4 => "titanium",
+        _ => "obsidian",
+    }
+}
+
 impl AppConfig {
+    pub fn theme_id(&self) -> i32 {
+        theme_name_to_id(&self.theme)
+    }
+
+    pub fn set_theme_id(&mut self, id: i32) {
+        self.theme = theme_id_to_name(id).to_string();
+    }
+
     pub fn is_glass(&self) -> bool {
         self.theme.eq_ignore_ascii_case("glass")
     }
 
-    pub fn set_glass(&mut self, is_glass: bool) {
-        self.theme = if is_glass {
-            "glass".to_string()
-        } else {
-            "obsidian".to_string()
-        };
-    }
-
     pub fn normalize(&mut self) {
-        self.set_glass(self.is_glass());
+        self.theme = normalize_theme(&self.theme).to_string();
     }
 }
 
@@ -83,7 +118,7 @@ fn save_config_to_path(path: &Path, cfg: &AppConfig) {
 }
 
 pub fn serialize_config_json(cfg: &AppConfig) -> String {
-    let theme = if cfg.is_glass() { "glass" } else { "obsidian" };
+    let theme = normalize_theme(&cfg.theme);
     let x_str = match cfg.x {
         Some(v) => v.to_string(),
         None => "null".to_string(),
@@ -445,5 +480,23 @@ mod tests {
         let raw = r#"{"theme": "neon"}"#;
         let parsed = parse_config_json(raw).expect("valid json");
         assert_eq!(parsed.theme, "obsidian");
+    }
+
+    #[test]
+    fn round_trip_all_premium_themes() {
+        for (id, slug) in [
+            (0, "obsidian"),
+            (1, "glass"),
+            (2, "midnight"),
+            (3, "emerald"),
+            (4, "titanium"),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.set_theme_id(id);
+            let json = serialize_config_json(&cfg);
+            let parsed = parse_config_json(&json).expect("valid json");
+            assert_eq!(parsed.theme, slug);
+            assert_eq!(parsed.theme_id(), id);
+        }
     }
 }

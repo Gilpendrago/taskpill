@@ -164,11 +164,12 @@ export component AppWindow inherits Window {
 
     // Window / animation state
     in-out property <bool> is-expanded: false;
+    in-out property <int> theme-id: 0; // 0: Obsidian, 1: Liquid Glass, 2: Midnight Violet, 3: Emerald Carbon, 4: Titanium Amber
     in-out property <bool> is-glass-theme: false;
     in-out property <bool> is-notch-visible: true;
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
-    in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats
+    in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats, 4: Tools
 
     // Live 12-hour local clock (updated via Win32 GetLocalTime)
     in-out property <string> clock-text: "10:32 PM";
@@ -211,6 +212,7 @@ export component AppWindow inherits Window {
     in-out property <bool> mic-active: false;
     in-out property <bool> has-battery: true;
     in-out property <bool> battery-low: false;
+    in-out property <bool> battery-charging: false;
     in-out property <int> battery-percent: 100;
     in-out property <bool> charging-banner-active: false;
     in-out property <bool> low-battery-banner-active: false;
@@ -223,14 +225,21 @@ export component AppWindow inherits Window {
     in-out property <bool> volume-hud-active: false;
     in-out property <bool> volume-bounce: false;
 
-    // Collapsed Pill Focus Timer
-    in-out property <bool> timer-popover-open: false;
+    // Focus Timer (embedded inside Tools tab + widened Dynamic Island pill)
     in-out property <int> timer-preset-mins: 25;
     in-out property <string> timer-text: "25:00";
     in-out property <float> timer-progress: 1.0;
     in-out property <bool> timer-running: false;
     in-out property <bool> timer-badge-visible: false;
     in-out property <bool> timer-done-pulse: false;
+
+    // Header Popovers (mutually exclusive; zero background polling)
+    in-out property <bool> battery-popover-open: false;
+    in-out property <bool> power-popover-open: false;
+    in-out property <int> power-mode: -1; // 0 = Efficiency, 1 = Balanced, 2 = Performance, -1 = custom/unknown
+    in-out property <string> power-status-note: "";
+    in-out property <int> power-armed-action: 0; // 0 = none, 1 = Sleep, 2 = Restart, 3 = Shutdown
+    in-out property <bool> power-armed-pulse: false;
 
     // Dynamic Island collapsed live-activity priority & wide morph flag
     // Priority: Volume HUD (1.8s) > Charging/Low-Battery Banner (3.5s) > Active Focus Timer > Normal Pill
@@ -252,14 +261,18 @@ export component AppWindow inherits Window {
         if (!self.is-expanded) {
             self.tooltip-text = "";
             self.tooltip-id = 0;
-            self.timer-popover-open = false;
+            self.battery-popover-open = false;
+            self.power-popover-open = false;
+            self.power-popover-closed();
         }
     }
     changed fullscreen-hidden => {
         if (self.fullscreen-hidden) {
             self.tooltip-text = "";
             self.tooltip-id = 0;
-            self.timer-popover-open = false;
+            self.battery-popover-open = false;
+            self.power-popover-open = false;
+            self.power-popover-closed();
         }
     }
     changed timer-running => {
@@ -267,9 +280,21 @@ export component AppWindow inherits Window {
             self.tooltip-text = self.timer-running ? "Pause Timer" : "Start Timer";
         }
     }
+    changed power-armed-action => {
+        if (self.tooltip-id == 54) {
+            self.tooltip-text = self.power-armed-action == 1 ? "Click again to Sleep" : "Sleep";
+        } else if (self.tooltip-id == 55) {
+            self.tooltip-text = self.power-armed-action == 2 ? "Click again to Restart" : "Restart";
+        } else if (self.tooltip-id == 56) {
+            self.tooltip-text = self.power-armed-action == 3 ? "Click again to Shut Down" : "Shut Down";
+        }
+    }
     changed active-tab => {
         self.tooltip-text = "";
         self.tooltip-id = 0;
+        self.battery-popover-open = false;
+        self.power-popover-open = false;
+        self.power-popover-closed();
     }
     changed is-glass-theme => {
         if (self.tooltip-id == 2) {
@@ -337,6 +362,7 @@ export component AppWindow inherits Window {
     callback delete-clip-item(int);
     callback clear-clipboard();
     callback toggle-theme();
+    callback select-theme(int);
     callback toggle-auto-hide();
     callback trigger-screen-record();
     callback timer-select-preset(int);
@@ -344,15 +370,58 @@ export component AppWindow inherits Window {
     callback timer-set-mins(int);
     callback timer-toggle-run();
     callback timer-reset();
+    callback battery-popover-opened();
+    callback power-popover-closed();
+    callback power-set-mode(int);
+    callback power-action-clicked(int);
+    callback power-disarm();
 
-    // Glossy GPU-fast theme tokens (Liquid Obsidian vs Frosted Smoky Glass)
-    property <brush> card-bg: is-glass-theme
-        ? @linear-gradient(180deg, #1B2436D6 0%, #0F1420D0 48%, #090C14DA 100%)
-        : @linear-gradient(180deg, #171A24F8 0%, #0E1016F8 45%, #08090DFC 100%);
-    property <color> card-border: is-glass-theme ? #FFFFFF44 : #FFFFFF20;
-    property <color> rim-highlight: is-glass-theme ? #FFFFFF6E : #FFFFFF2E;
-    property <color> subcard-bg: is-glass-theme ? #0F1624B8 : #FFFFFF0A;
-    property <color> subcard-border: is-glass-theme ? #FFFFFF2E : #FFFFFF14;
+    // Glossy GPU-fast 5-theme palette (0: Obsidian, 1: Liquid Glass, 2: Midnight Violet, 3: Emerald Carbon, 4: Titanium Amber)
+    property <string> theme-name: theme-id == 1 ? "Liquid Glass"
+        : (theme-id == 2 ? "Midnight Violet"
+            : (theme-id == 3 ? "Emerald Carbon"
+                : (theme-id == 4 ? "Titanium Amber" : "Obsidian")));
+    property <brush> card-bg: theme-id == 1
+        ? @linear-gradient(180deg, #1E283CD6 0%, #101624D0 48%, #090D16DA 100%)
+        : (theme-id == 2
+            ? @linear-gradient(180deg, #1D1636F8 0%, #110D22F8 46%, #080612FC 100%)
+            : (theme-id == 3
+                ? @linear-gradient(180deg, #11221DF8 0%, #0A1512F8 46%, #050B09FC 100%)
+                : (theme-id == 4
+                    ? @linear-gradient(180deg, #221C16F8 0%, #15110DF8 46%, #0B0907FC 100%)
+                    : @linear-gradient(180deg, #171A24F8 0%, #0E1016F8 45%, #08090DFC 100%))));
+    property <color> card-border: theme-id == 1 ? #FFFFFF4A
+        : (theme-id == 2 ? #A78BFA48
+            : (theme-id == 3 ? #34D39944
+                : (theme-id == 4 ? #F59E0B44 : #FFFFFF24)));
+    property <color> rim-highlight: theme-id == 1 ? #FFFFFF7A
+        : (theme-id == 2 ? #C4B5FD6E
+            : (theme-id == 3 ? #6EE7B764
+                : (theme-id == 4 ? #FCD34D66 : #FFFFFF32)));
+    property <color> subcard-bg: theme-id == 1 ? #0F1624B8
+        : (theme-id == 2 ? #A78BFA0F
+            : (theme-id == 3 ? #10B9810F
+                : (theme-id == 4 ? #F59E0B0F : #FFFFFF0A)));
+    property <color> subcard-border: theme-id == 1 ? #FFFFFF30
+        : (theme-id == 2 ? #A78BFA2A
+            : (theme-id == 3 ? #34D39926
+                : (theme-id == 4 ? #F59E0B26 : #FFFFFF14)));
+    property <color> theme-accent: theme-id == 1 ? #7DD3FC
+        : (theme-id == 2 ? #C4B5FD
+            : (theme-id == 3 ? #6EE7B7
+                : (theme-id == 4 ? #FCD34D : #38BDF8)));
+    property <color> theme-accent-soft: theme-id == 1 ? #38BDF830
+        : (theme-id == 2 ? #8B5CF634
+            : (theme-id == 3 ? #10B98134
+                : (theme-id == 4 ? #F59E0B32 : #38BDF82C)));
+    property <color> theme-accent-border: theme-id == 1 ? #BAE6FD88
+        : (theme-id == 2 ? #C4B5FD88
+            : (theme-id == 3 ? #6EE7B788
+                : (theme-id == 4 ? #FCD34D88 : #7DD3FC77)));
+    property <color> theme-popover-bg: theme-id == 1 ? #0F172AF6
+        : (theme-id == 2 ? #141026FA
+            : (theme-id == 3 ? #0C1815FA
+                : (theme-id == 4 ? #181410FA : #121520FA)));
 
     if is-notch-visible : notch-shell := Rectangle {
         width: parent.width;
@@ -484,7 +553,7 @@ export component AppWindow inherits Window {
                 background: @linear-gradient(90deg, transparent 0%, rim-highlight 24%, rim-highlight 76%, transparent 100%);
             }
 
-            // Subtle ambient glow inside the expanded card matching active tab
+            // Subtle ambient glow inside the expanded card matching active tab & theme
             Rectangle {
                 x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : parent.width - 260px);
                 y: parent.height - 250px;
@@ -493,9 +562,15 @@ export component AppWindow inherits Window {
                 border-radius: 150px;
                 opacity: expanded-layer.opacity;
                 visible: self.opacity > 0.01;
-                background: active-tab == 0
-                    ? @radial-gradient(circle, #38BDF822 0%, #818CF812 42%, transparent 74%)
-                    : @radial-gradient(circle, #38BDF818 0%, #818CF80E 45%, transparent 74%);
+                background: theme-id == 2
+                    ? @radial-gradient(circle, #8B5CF628 0%, #C084FC14 44%, transparent 74%)
+                    : (theme-id == 3
+                        ? @radial-gradient(circle, #10B98126 0%, #34D39912 44%, transparent 74%)
+                        : (theme-id == 4
+                            ? @radial-gradient(circle, #F59E0B24 0%, #FBBF2412 44%, transparent 74%)
+                            : (active-tab == 0
+                                ? @radial-gradient(circle, #38BDF822 0%, #818CF812 42%, transparent 74%)
+                                : @radial-gradient(circle, #38BDF818 0%, #818CF80E 45%, transparent 74%))));
             }
 
             if active-tab == 3 : Rectangle {
@@ -1042,18 +1117,18 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Header bar: 4 spacious pill tabs left + crisp icon cluster right
+                // Header bar: 5 sleek pill tabs left + ONLY 3 circular icon buttons right
                 Rectangle {
                     x: 24px;
                     y: 14px;
                     width: 672px;
                     height: 38px;
 
-                    // Left: 4-tab switcher with sliding glossy highlight pill
+                    // Left: 5-tab switcher with sliding glossy highlight pill
                     Rectangle {
                         x: 0px;
                         y: 0px;
-                        width: 398px;
+                        width: 468px;
                         height: 38px;
                         border-radius: 13px;
                         background: is-glass-theme ? #0E1524A0 : #FFFFFF0A;
@@ -1062,14 +1137,16 @@ export component AppWindow inherits Window {
 
                         // Sliding glossy indicator pill
                         Rectangle {
-                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 99px : (active-tab == 2 ? 190px : 309px));
+                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 95px : (active-tab == 2 ? 183px : (active-tab == 3 ? 295px : 381px)));
                             y: 3px;
-                            width: active-tab == 0 ? 92px : (active-tab == 1 ? 87px : (active-tab == 2 ? 115px : 86px));
+                            width: active-tab == 0 ? 88px : (active-tab == 1 ? 84px : (active-tab == 2 ? 108px : (active-tab == 3 ? 82px : 84px)));
                             height: 32px;
                             border-radius: 10px;
-                            background: @linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF14 100%);
+                            background: theme-id >= 2
+                                ? @linear-gradient(180deg, root.theme-accent-soft 0%, #FFFFFF14 100%)
+                                : @linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF14 100%);
                             border-width: 1px;
-                            border-color: #FFFFFF30;
+                            border-color: theme-id >= 2 ? root.theme-accent-border : #FFFFFF30;
 
                             animate x, width {
                                 duration: 240ms;
@@ -1080,188 +1157,189 @@ export component AppWindow inherits Window {
                         TabButton {
                             x: 3px;
                             y: 3px;
-                            width: 92px;
+                            width: 88px;
                             label: "Media";
                             active: active-tab == 0;
                             icon-commands: "M9 18V5l12-2v13 M3 18 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0 M15 16 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0";
                             clicked => { active-tab = 0; root.tab-changed(0); }
                         }
                         TabButton {
-                            x: 99px;
+                            x: 95px;
                             y: 3px;
-                            width: 87px;
+                            width: 84px;
                             label: "Shelf";
                             active: active-tab == 1;
                             icon-commands: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z";
                             clicked => { active-tab = 1; root.tab-changed(1); }
                         }
                         TabButton {
-                            x: 190px;
+                            x: 183px;
                             y: 3px;
-                            width: 115px;
+                            width: 108px;
                             label: "Clipboard";
                             active: active-tab == 2;
                             icon-commands: "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2";
                             clicked => { active-tab = 2; root.tab-changed(2); }
                         }
                         TabButton {
-                            x: 309px;
+                            x: 295px;
                             y: 3px;
-                            width: 86px;
+                            width: 82px;
                             label: "Stats";
                             active: active-tab == 3;
                             icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
                             clicked => { active-tab = 3; root.tab-changed(3); }
                         }
+                        TabButton {
+                            x: 381px;
+                            y: 3px;
+                            width: 84px;
+                            label: "Tools";
+                            active: active-tab == 4;
+                            icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
+                            clicked => { active-tab = 4; root.tab-changed(4); }
+                        }
                     }
 
-                    // Right: Crisp circular icon cluster (Focus Timer, Screen Record, Theme, Collapse, Quit)
+                    // Right: ONLY 3 circular icon buttons (Battery Modes, Power Options, Collapse)
                     HorizontalLayout {
-                        x: parent.width - 202px;
+                        x: parent.width - 118px;
                         y: 2px;
-                        width: 202px;
+                        width: 118px;
                         height: 34px;
                         spacing: 8px;
                         alignment: end;
 
-                        // Focus Timer button
+                        // 1. Battery Modes button
                         Rectangle {
                             width: 34px;
                             height: 34px;
                             border-radius: 17px;
-                            background: timer-btn-ta.pressed ? #38BDF844
-                                : ((root.timer-popover-open || root.timer-running) ? #38BDF826
-                                    : (timer-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A)));
+                            background: bat-btn-ta.pressed ? root.theme-accent-soft
+                                : (root.battery-popover-open ? root.theme-accent-soft
+                                    : (bat-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A)));
                             border-width: 1px;
-                            border-color: root.timer-done-pulse ? #34D399CC
-                                : ((root.timer-popover-open || root.timer-running) ? #38BDF888
-                                    : (timer-btn-ta.has-hover ? #FFFFFF33 : #FFFFFF16));
+                            border-color: root.battery-popover-open ? root.theme-accent-border
+                                : (root.battery-low ? #F8717188
+                                    : (bat-btn-ta.has-hover ? #FFFFFF33 : #FFFFFF16));
                             animate background, border-color { duration: 140ms; easing: ease-out; }
 
-                            timer-btn-ta := TouchArea {
+                            bat-btn-ta := TouchArea {
                                 enabled: root.is-expanded;
                                 mouse-cursor: pointer;
                                 changed has-hover => {
                                     if (self.has-hover) {
-                                        root.show-tip(3, "Focus Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        root.show-tip(43, "Battery Modes", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                     } else {
-                                        root.hide-tip(3);
-                                    }
-                                }
-                                clicked => { root.timer-popover-open = !root.timer-popover-open; }
-                            }
-
-                            Path {
-                                width: 15px;
-                                height: 15px;
-                                x: 9.5px;
-                                y: 9.5px;
-                                viewbox-x: 0;
-                                viewbox-y: 0;
-                                viewbox-width: 24;
-                                viewbox-height: 24;
-                                commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z M12 6v6l4 2";
-                                fill: transparent;
-                                stroke: root.timer-done-pulse ? #6EE7B7
-                                    : ((root.timer-popover-open || root.timer-running) ? #7DD3FC
-                                        : (timer-btn-ta.has-hover ? #FFFFFF : #FFFFFFB0));
-                                stroke-width: 1.85px;
-                                stroke-line-cap: round;
-                                stroke-line-join: round;
-                            }
-                        }
-
-                        // Screen Record button
-                        Rectangle {
-                            width: 34px;
-                            height: 34px;
-                            border-radius: 17px;
-                            background: rec-ta.pressed ? #F43F5E48 : (rec-ta.has-hover ? #F43F5E2E : (is-glass-theme ? #0E1524A0 : #FFFFFF0A));
-                            border-width: 1px;
-                            border-color: rec-ta.has-hover ? #FDA4AF99 : #F43F5E4A;
-                            animate background, border-color { duration: 140ms; easing: ease-out; }
-
-                            rec-ta := TouchArea {
-                                enabled: root.is-expanded;
-                                mouse-cursor: pointer;
-                                changed has-hover => {
-                                    if (self.has-hover) {
-                                        root.show-tip(1, "Screen Record (Win+Shift+R)", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                    } else {
-                                        root.hide-tip(1);
+                                        root.hide-tip(43);
                                     }
                                 }
                                 clicked => {
-                                    root.hide-tip(1);
-                                    root.trigger-screen-record();
+                                    if (!root.battery-popover-open) {
+                                        if (root.power-popover-open) {
+                                            root.power-popover-open = false;
+                                            root.power-popover-closed();
+                                        }
+                                        root.battery-popover-open = true;
+                                        root.battery-popover-opened();
+                                    } else {
+                                        root.battery-popover-open = false;
+                                    }
                                 }
                             }
 
+                            // Crisp battery body + inner fill + terminal tip
                             Rectangle {
-                                width: 15px;
-                                height: 15px;
-                                x: 9.5px;
-                                y: 9.5px;
-                                border-radius: 7.5px;
+                                width: 17px;
+                                height: 10px;
+                                x: 7.5px;
+                                y: 12px;
+                                border-radius: 2.5px;
+                                border-width: 1.5px;
+                                border-color: root.battery-popover-open ? root.theme-accent
+                                    : (root.battery-low ? #F87171
+                                        : (root.battery-charging ? #4ADE80
+                                            : (bat-btn-ta.has-hover ? #FFFFFF : #FFFFFFB8)));
                                 background: transparent;
-                                border-width: 1.6px;
-                                border-color: rec-ta.has-hover ? #FDA4AF : #FB7185CC;
 
                                 Rectangle {
-                                    width: 6.5px;
-                                    height: 6.5px;
-                                    x: 4.25px;
-                                    y: 4.25px;
-                                    border-radius: 3.25px;
-                                    background: rec-ta.has-hover ? #FFE4E6 : #FB7185;
+                                    x: 2px;
+                                    y: 2px;
+                                    width: max(2px, (parent.width - 4px) * (root.has-battery ? clamp(root.battery-percent / 100.0, 0.15, 1.0) : 1.0));
+                                    height: parent.height - 4px;
+                                    border-radius: 1px;
+                                    background: root.battery-low ? #F87171
+                                        : (root.battery-charging ? #4ADE80
+                                            : (root.battery-popover-open ? root.theme-accent : #FFFFFFCC));
                                 }
+                            }
+                            Rectangle {
+                                width: 2px;
+                                height: 4px;
+                                x: 25.5px;
+                                y: 15px;
+                                border-radius: 1px;
+                                background: root.battery-popover-open ? root.theme-accent
+                                    : (root.battery-low ? #F87171
+                                        : (root.battery-charging ? #4ADE80
+                                            : (bat-btn-ta.has-hover ? #FFFFFF : #FFFFFFB8)));
                             }
                         }
 
-                        // Obsidian / Glass Theme Toggle button
+                        // 2. Power Options button
                         Rectangle {
                             width: 34px;
                             height: 34px;
                             border-radius: 17px;
-                            background: theme-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A);
+                            background: power-btn-ta.pressed ? root.theme-accent-soft
+                                : (root.power-popover-open ? root.theme-accent-soft
+                                    : (power-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A)));
                             border-width: 1px;
-                            border-color: is-glass-theme ? #7DD3FC66 : (theme-ta.has-hover ? #FFFFFF33 : #FFFFFF16);
+                            border-color: root.power-popover-open ? root.theme-accent-border
+                                : (power-btn-ta.has-hover ? #FFFFFF33 : #FFFFFF16);
                             animate background, border-color { duration: 140ms; easing: ease-out; }
 
-                            theme-ta := TouchArea {
+                            power-btn-ta := TouchArea {
                                 enabled: root.is-expanded;
                                 mouse-cursor: pointer;
                                 changed has-hover => {
                                     if (self.has-hover) {
-                                        root.show-tip(2, root.is-glass-theme ? "Switch to Obsidian Theme" : "Switch to Glass Theme", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        root.show-tip(42, "Power Options", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                     } else {
-                                        root.hide-tip(2);
+                                        root.hide-tip(42);
                                     }
                                 }
-                                clicked => { root.toggle-theme(); }
+                                clicked => {
+                                    if (!root.power-popover-open) {
+                                        root.battery-popover-open = false;
+                                        root.power-popover-open = true;
+                                    } else {
+                                        root.power-popover-open = false;
+                                        root.power-popover-closed();
+                                    }
+                                }
                             }
 
                             Path {
-                                width: 15px;
-                                height: 15px;
-                                x: 9.5px;
-                                y: 9.5px;
+                                width: 14px;
+                                height: 14px;
+                                x: 10px;
+                                y: 10px;
                                 viewbox-x: 0;
                                 viewbox-y: 0;
                                 viewbox-width: 24;
                                 viewbox-height: 24;
-                                commands: is-glass-theme
-                                    ? "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z M19 3v4 M21 5h-4"
-                                    : "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z";
+                                commands: "M12 2v10 M18.36 6.64a9 9 0 1 1-12.73 0";
                                 fill: transparent;
-                                stroke: is-glass-theme ? #7DD3FC : (theme-ta.has-hover ? #FFFFFF : #FFFFFFB0);
-                                stroke-width: 1.85px;
+                                stroke: root.power-popover-open ? root.theme-accent
+                                    : (power-btn-ta.has-hover ? #FFFFFF : #FFFFFFB0);
+                                stroke-width: 2px;
                                 stroke-line-cap: round;
                                 stroke-line-join: round;
                             }
                         }
 
-                        // Subtle Collapse chevron button (glides back immediately)
+                        // 3. Collapse chevron button
                         Rectangle {
                             width: 34px;
                             height: 34px;
@@ -1299,50 +1377,6 @@ export component AppWindow inherits Window {
                                 commands: "M6 15l6-6 6 6";
                                 fill: transparent;
                                 stroke: col-ta.has-hover ? #FFFFFF : #FFFFFF99;
-                                stroke-width: 2px;
-                                stroke-line-cap: round;
-                                stroke-line-join: round;
-                            }
-                        }
-
-                        // In-notch Quit button (clean red hover glow, triggers identical shutdown as Tray -> Quit)
-                        Rectangle {
-                            width: 34px;
-                            height: 34px;
-                            border-radius: 17px;
-                            background: quit-ta.pressed ? #EF444455 : (quit-ta.has-hover ? #EF444432 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A));
-                            border-width: 1px;
-                            border-color: quit-ta.has-hover ? #F87171BB : #FFFFFF18;
-                            animate background, border-color { duration: 140ms; easing: ease-out; }
-
-                            quit-ta := TouchArea {
-                                enabled: root.is-expanded;
-                                mouse-cursor: pointer;
-                                changed has-hover => {
-                                    if (self.has-hover) {
-                                        root.show-tip(41, "Quit notchrs", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                    } else {
-                                        root.hide-tip(41);
-                                    }
-                                }
-                                clicked => {
-                                    root.hide-tip(41);
-                                    root.request-quit();
-                                }
-                            }
-
-                            Path {
-                                width: 14px;
-                                height: 14px;
-                                x: 10px;
-                                y: 10px;
-                                viewbox-x: 0;
-                                viewbox-y: 0;
-                                viewbox-width: 24;
-                                viewbox-height: 24;
-                                commands: "M12 2v10 M18.36 6.64a9 9 0 1 1-12.73 0";
-                                fill: transparent;
-                                stroke: quit-ta.has-hover ? #FECACA : #FFFFFF99;
                                 stroke-width: 2px;
                                 stroke-line-cap: round;
                                 stroke-line-join: round;
@@ -3132,282 +3166,1229 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    // =================================================
+                    // TAB 4: TOOLS (Screen Record, Focus Timer, 5 Premium Themes)
+                    // =================================================
+                    if active-tab == 4 : Rectangle {
+                        x: 24px;
+                        y: 10px;
+                        width: 672px;
+                        height: 268px;
+
+                        VerticalLayout {
+                            spacing: 12px;
+
+                            // Top Bento Row: Screen Record Tile (left) + Embedded Focus Timer (right)
+                            HorizontalLayout {
+                                height: 148px;
+                                spacing: 14px;
+
+                                // Screen Record one-click action tile
+                                Rectangle {
+                                    width: 226px;
+                                    border-radius: 18px;
+                                    background: tools-rec-ta.pressed ? #F43F5E38
+                                        : (tools-rec-ta.has-hover ? #F43F5E1E : subcard-bg);
+                                    border-width: 1px;
+                                    border-color: tools-rec-ta.has-hover ? #FDA4AF88 : subcard-border;
+                                    clip: true;
+                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                    tools-rec-ta := TouchArea {
+                                        enabled: root.is-expanded;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.trigger-screen-record(); }
+                                    }
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+
+                                            // Coral-rose record badge
+                                            Rectangle {
+                                                width: 40px;
+                                                height: 40px;
+                                                border-radius: 20px;
+                                                background: #F43F5E24;
+                                                border-width: 1.5px;
+                                                border-color: tools-rec-ta.has-hover ? #FDA4AFCC : #FB718588;
+
+                                                Rectangle {
+                                                    width: 18px;
+                                                    height: 18px;
+                                                    x: 11px;
+                                                    y: 11px;
+                                                    border-radius: 9px;
+                                                    border-width: 1.8px;
+                                                    border-color: tools-rec-ta.has-hover ? #FFE4E6 : #FDA4AF;
+                                                    background: transparent;
+
+                                                    Rectangle {
+                                                        width: 7px;
+                                                        height: 7px;
+                                                        x: 5.5px;
+                                                        y: 5.5px;
+                                                        border-radius: 3.5px;
+                                                        background: #FB7185;
+                                                    }
+                                                }
+                                            }
+
+                                            // Shortcut badge pill
+                                            Rectangle {
+                                                height: 22px;
+                                                y: 2px;
+                                                border-radius: 7px;
+                                                background: #FFFFFF10;
+                                                border-width: 1px;
+                                                border-color: #FFFFFF1C;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "Win+Shift+R";
+                                                        font-family: "Consolas";
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: #CBD5E1;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 3px;
+
+                                            Text {
+                                                text: "Screen Record";
+                                                font-size: 15.5px;
+                                                font-weight: 700;
+                                                color: #F8FAFC;
+                                            }
+
+                                            Text {
+                                                text: "Capture region or screen video";
+                                                font-size: 11.5px;
+                                                color: #94A3B8;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Embedded Focus Timer module
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 18px;
+                                    background: subcard-bg;
+                                    border-width: 1px;
+                                    border-color: root.timer-done-pulse ? #34D399CC : subcard-border;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        padding: 15px;
+                                        alignment: space-between;
+
+                                        // Row 1: Title + Quick presets (5m, 15m, 25m, 45m) + Start/Pause & Reset
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: space-between;
+
+                                            Text {
+                                                text: "Focus Timer";
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: #F8FAFC;
+                                                vertical-alignment: center;
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 5px;
+
+                                                for preset in [5, 15, 25, 45] : Rectangle {
+                                                    width: 40px;
+                                                    height: 26px;
+                                                    border-radius: 8px;
+                                                    background: root.timer-preset-mins == preset ? root.theme-accent-soft
+                                                        : (tp-chip-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
+                                                    border-width: 1px;
+                                                    border-color: root.timer-preset-mins == preset ? root.theme-accent-border : #FFFFFF18;
+                                                    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                                                    tp-chip-ta := TouchArea {
+                                                        enabled: root.is-expanded;
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.timer-select-preset(preset); }
+                                                    }
+
+                                                    Text {
+                                                        text: preset + "m";
+                                                        font-size: 11px;
+                                                        font-weight: root.timer-preset-mins == preset ? 700 : 500;
+                                                        color: root.timer-preset-mins == preset ? #F8FAFC : #CBD5E1;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 5px;
+
+                                                Rectangle {
+                                                    width: 28px;
+                                                    height: 26px;
+                                                    border-radius: 13px;
+                                                    background: tools-tp-ta.pressed ? root.theme-accent-soft
+                                                        : (root.timer-running ? #F59E0B34 : root.theme-accent-soft);
+                                                    border-width: 1px;
+                                                    border-color: root.timer-running ? #F59E0B88 : root.theme-accent-border;
+                                                    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                                                    tools-tp-ta := TouchArea {
+                                                        enabled: root.is-expanded;
+                                                        mouse-cursor: pointer;
+                                                        changed has-hover => {
+                                                            if (self.has-hover) {
+                                                                root.show-tip(7, root.timer-running ? "Pause Timer" : "Start Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                            } else {
+                                                                root.hide-tip(7);
+                                                            }
+                                                        }
+                                                        clicked => { root.timer-toggle-run(); }
+                                                    }
+
+                                                    Path {
+                                                        width: 11px;
+                                                        height: 11px;
+                                                        x: root.timer-running ? 8.5px : 9.5px;
+                                                        y: 7.5px;
+                                                        viewbox-x: 0;
+                                                        viewbox-y: 0;
+                                                        viewbox-width: 24;
+                                                        viewbox-height: 24;
+                                                        commands: root.timer-running
+                                                            ? "M6 4h4v16H6z M14 4h4v16h-4z"
+                                                            : "M6 4l14 8-14 8V4z";
+                                                        fill: root.timer-running ? #FDE68A : #F8FAFC;
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 28px;
+                                                    height: 26px;
+                                                    border-radius: 13px;
+                                                    background: tools-tr-ta.pressed ? #FFFFFF28 : (tools-tr-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
+                                                    border-width: 1px;
+                                                    border-color: tools-tr-ta.has-hover ? #FFFFFF38 : #FFFFFF1A;
+                                                    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                                                    tools-tr-ta := TouchArea {
+                                                        enabled: root.is-expanded;
+                                                        mouse-cursor: pointer;
+                                                        changed has-hover => {
+                                                            if (self.has-hover) {
+                                                                root.show-tip(8, "Reset Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                            } else {
+                                                                root.hide-tip(8);
+                                                            }
+                                                        }
+                                                        clicked => { root.timer-reset(); }
+                                                    }
+
+                                                    Path {
+                                                        width: 12px;
+                                                        height: 12px;
+                                                        x: 8px;
+                                                        y: 7px;
+                                                        viewbox-x: 0;
+                                                        viewbox-y: 0;
+                                                        viewbox-width: 24;
+                                                        viewbox-height: 24;
+                                                        commands: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5";
+                                                        fill: transparent;
+                                                        stroke: tools-tr-ta.has-hover ? #FFFFFF : #CBD5E1;
+                                                        stroke-width: 2px;
+                                                        stroke-line-cap: round;
+                                                        stroke-line-join: round;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Row 2: -1m stepper | bold MM:SS readout | +1m stepper
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: center;
+
+                                            Rectangle {
+                                                width: 52px;
+                                                height: 30px;
+                                                y: 6px;
+                                                border-radius: 9px;
+                                                background: tm1-ta.pressed ? #FFFFFF28 : (tm1-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
+                                                border-width: 1px;
+                                                border-color: tm1-ta.has-hover ? #FFFFFF33 : #FFFFFF18;
+                                                animate background, border-color { duration: 110ms; easing: ease-out; }
+
+                                                tm1-ta := TouchArea {
+                                                    enabled: root.is-expanded;
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.timer-adjust-mins(-1); }
+                                                }
+
+                                                Text {
+                                                    text: "-1m";
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: #CBD5E1;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: root.timer-text;
+                                                font-family: "Consolas";
+                                                font-size: 32px;
+                                                font-weight: 700;
+                                                color: root.timer-done-pulse ? #6EE7B7 : (root.timer-running ? root.theme-accent : #F8FAFC);
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Rectangle {
+                                                width: 52px;
+                                                height: 30px;
+                                                y: 6px;
+                                                border-radius: 9px;
+                                                background: tp1-ta.pressed ? root.theme-accent-soft : (tp1-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
+                                                border-width: 1px;
+                                                border-color: tp1-ta.has-hover ? root.theme-accent-border : #FFFFFF18;
+                                                animate background, border-color { duration: 110ms; easing: ease-out; }
+
+                                                tp1-ta := TouchArea {
+                                                    enabled: root.is-expanded;
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.timer-adjust-mins(1); }
+                                                }
+
+                                                Text {
+                                                    text: "+1m";
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: #F8FAFC;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        // Row 3: Smooth duration slider (1m to 120m)
+                                        Rectangle {
+                                            height: 22px;
+
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 7px;
+                                                width: parent.width;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                background: #FFFFFF1C;
+
+                                                Rectangle {
+                                                    x: 0px;
+                                                    y: 0px;
+                                                    width: parent.width * clamp((root.timer-preset-mins - 1) / 119.0, 0.0, 1.0);
+                                                    height: 8px;
+                                                    border-radius: 4px;
+                                                    background: root.theme-accent;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                x: clamp((parent.width - 16px) * clamp((root.timer-preset-mins - 1) / 119.0, 0.0, 1.0), 0px, parent.width - 16px);
+                                                y: 3px;
+                                                width: 16px;
+                                                height: 16px;
+                                                border-radius: 8px;
+                                                background: tools-sl-ta.pressed ? root.theme-accent : #FFFFFF;
+                                                border-width: 2px;
+                                                border-color: root.theme-accent;
+                                            }
+
+                                            tools-sl-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+
+                                                function apply-pos(px: length) {
+                                                    root.timer-set-mins(round(1 + clamp(px / self.width, 0.0, 1.0) * 119));
+                                                }
+
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                        self.apply-pos(self.mouse-x);
+                                                    }
+                                                }
+                                                moved => {
+                                                    if (self.pressed) {
+                                                        self.apply-pos(self.mouse-x);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Bottom Row: Appearance / 5 Premium Theme Swatches
+                            VerticalLayout {
+                                spacing: 7px;
+
+                                HorizontalLayout {
+                                    padding-left: 2px;
+                                    padding-right: 2px;
+                                    alignment: space-between;
+
+                                    Text {
+                                        text: "APPEARANCE";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: #FFFFFF80;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: root.theme-name;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: root.theme-accent;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: 84px;
+                                    spacing: 9px;
+
+                                    // 0: Obsidian
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 0;
+                                        horizontal-stretch: 1;
+                                        border-radius: 14px;
+                                        background: @linear-gradient(155deg, #1B1E2A 0%, #0E1016 55%, #07080C 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #7DD3FC : (th0-ta.has-hover ? #FFFFFF55 : #FFFFFF20);
+                                        clip: true;
+
+                                        th0-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(0); }
+                                        }
+
+                                        Rectangle {
+                                            x: 10px;
+                                            y: 12px;
+                                            width: parent.width - 20px;
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: #FFFFFF10;
+                                            border-width: 1px;
+                                            border-color: #FFFFFF2A;
+                                            Rectangle {
+                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
+                                                background: #38BDF8;
+                                            }
+                                            Rectangle {
+                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                                                background: #FFFFFF55;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 10px;
+                                            y: parent.height - 28px;
+                                            width: parent.width - 20px;
+                                            alignment: space-between;
+                                            Text { text: "Obsidian"; font-size: 11px; font-weight: root.theme-id == 0 ? 700 : 500; color: #F8FAFC; vertical-alignment: center; }
+                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #38BDF8; }
+                                        }
+                                    }
+
+                                    // 1: Liquid Glass
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 1;
+                                        horizontal-stretch: 1;
+                                        border-radius: 14px;
+                                        background: @linear-gradient(145deg, #2B3B59E6 0%, #162033E0 55%, #0B101CE6 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #BAE6FD : (th1-ta.has-hover ? #FFFFFF70 : #FFFFFF40);
+                                        clip: true;
+
+                                        th1-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(1); }
+                                        }
+
+                                        Rectangle {
+                                            x: 10px;
+                                            y: 12px;
+                                            width: parent.width - 20px;
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: #FFFFFF1E;
+                                            border-width: 1px;
+                                            border-color: #FFFFFF55;
+                                            Rectangle {
+                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
+                                                background: #7DD3FC;
+                                            }
+                                            Rectangle {
+                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                                                background: #FFFFFF99;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 10px;
+                                            y: parent.height - 28px;
+                                            width: parent.width - 20px;
+                                            alignment: space-between;
+                                            Text { text: "Liquid Glass"; font-size: 11px; font-weight: root.theme-id == 1 ? 700 : 500; color: #F8FAFC; vertical-alignment: center; }
+                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #7DD3FC; }
+                                        }
+                                    }
+
+                                    // 2: Midnight Violet
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 2;
+                                        horizontal-stretch: 1;
+                                        border-radius: 14px;
+                                        background: @linear-gradient(155deg, #271C4D 0%, #150F2B 55%, #090614 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #C4B5FD : (th2-ta.has-hover ? #A78BFA99 : #A78BFA40);
+                                        clip: true;
+
+                                        th2-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(2); }
+                                        }
+
+                                        Rectangle {
+                                            x: 10px;
+                                            y: 12px;
+                                            width: parent.width - 20px;
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: #8B5CF628;
+                                            border-width: 1px;
+                                            border-color: #C4B5FD55;
+                                            Rectangle {
+                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
+                                                background: #A78BFA;
+                                            }
+                                            Rectangle {
+                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                                                background: #E9D5FFAA;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 10px;
+                                            y: parent.height - 28px;
+                                            width: parent.width - 20px;
+                                            alignment: space-between;
+                                            Text { text: "Midnight"; font-size: 11px; font-weight: root.theme-id == 2 ? 700 : 500; color: #F5F3FF; vertical-alignment: center; }
+                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #A78BFA; }
+                                        }
+                                    }
+
+                                    // 3: Emerald Carbon
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 3;
+                                        horizontal-stretch: 1;
+                                        border-radius: 14px;
+                                        background: @linear-gradient(155deg, #143028 0%, #0B1B16 55%, #050C0A 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #6EE7B7 : (th3-ta.has-hover ? #34D39999 : #34D39940);
+                                        clip: true;
+
+                                        th3-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(3); }
+                                        }
+
+                                        Rectangle {
+                                            x: 10px;
+                                            y: 12px;
+                                            width: parent.width - 20px;
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: #10B98126;
+                                            border-width: 1px;
+                                            border-color: #6EE7B755;
+                                            Rectangle {
+                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
+                                                background: #34D399;
+                                            }
+                                            Rectangle {
+                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                                                background: #A7F3D0AA;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 10px;
+                                            y: parent.height - 28px;
+                                            width: parent.width - 20px;
+                                            alignment: space-between;
+                                            Text { text: "Emerald"; font-size: 11px; font-weight: root.theme-id == 3 ? 700 : 500; color: #ECFDF5; vertical-alignment: center; }
+                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #34D399; }
+                                        }
+                                    }
+
+                                    // 4: Titanium Amber
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 4;
+                                        horizontal-stretch: 1;
+                                        border-radius: 14px;
+                                        background: @linear-gradient(155deg, #30261D 0%, #19140F 55%, #0B0907 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #FCD34D : (th4-ta.has-hover ? #F59E0B99 : #F59E0B40);
+                                        clip: true;
+
+                                        th4-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(4); }
+                                        }
+
+                                        Rectangle {
+                                            x: 10px;
+                                            y: 12px;
+                                            width: parent.width - 20px;
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: #F59E0B26;
+                                            border-width: 1px;
+                                            border-color: #FCD34D55;
+                                            Rectangle {
+                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
+                                                background: #FBBF24;
+                                            }
+                                            Rectangle {
+                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                                                background: #FEF3C7AA;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 10px;
+                                            y: parent.height - 28px;
+                                            width: parent.width - 20px;
+                                            alignment: space-between;
+                                            Text { text: "Titanium"; font-size: 11px; font-weight: root.theme-id == 4 ? 700 : 500; color: #FFFBEB; vertical-alignment: center; }
+                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #FBBF24; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // Upgraded Focus Timer Popover (wider, bolder MM:SS, smooth slider, zero blur!)
-                if root.is-expanded && root.timer-popover-open : Rectangle {
-                    x: 344px;
-                    y: 58px;
-                    width: 352px;
-                    height: 132px;
-                    border-radius: 18px;
-                    background: root.is-glass-theme ? #0F172AF8 : #121520FA;
-                    border-width: 1px;
-                    border-color: root.timer-done-pulse ? #34D399CC : (root.is-glass-theme ? #7DD3FC55 : #FFFFFF2C);
+                // Click-outside disarm layer when a Power action is armed (leaves header bar fully interactive)
+                if root.is-expanded && root.power-popover-open && root.power-armed-action != 0 : TouchArea {
+                    x: 0px;
+                    y: 62px;
+                    width: 720px;
+                    height: 298px;
+                    clicked => { root.power-disarm(); }
+                }
 
-                    // Absorb clicks inside the popover so they don't pass through
+                // Popover 1: Battery Modes (live battery %/charging + 3 clickable Windows power modes)
+                if root.is-expanded && root.battery-popover-open : Rectangle {
+                    x: 332px;
+                    y: 58px;
+                    width: 364px;
+                    height: root.power-status-note != "" ? 124px : 102px;
+                    border-radius: 18px;
+                    background: root.theme-popover-bg;
+                    border-width: 1px;
+                    border-color: root.theme-accent-border;
+                    clip: true;
+                    animate height { duration: 150ms; easing: ease-out; }
+
+                    Rectangle {
+                        x: 12px;
+                        y: 0.5px;
+                        width: parent.width - 24px;
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, root.rim-highlight 28%, root.rim-highlight 72%, transparent 100%);
+                    }
+
+                    // Absorb clicks inside popover so they never hit header drag or tab stage
+                    TouchArea { enabled: true; }
+
+                    VerticalLayout {
+                        padding: 13px;
+                        spacing: 9px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+
+                            Text {
+                                text: "BATTERY MODES";
+                                font-size: 10px;
+                                font-weight: 700;
+                                color: #FFFFFF80;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: 20px;
+                                border-radius: 10px;
+                                background: root.battery-charging ? #22C55E26
+                                    : (root.battery-low ? #EF444428 : #FFFFFF12);
+                                border-width: 1px;
+                                border-color: root.battery-charging ? #4ADE8066
+                                    : (root.battery-low ? #F8717166 : #FFFFFF20);
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 5px;
+                                    alignment: center;
+
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        y: 7px;
+                                        border-radius: 3px;
+                                        background: root.battery-charging ? #4ADE80
+                                            : (root.battery-low ? #F87171 : #CBD5E1);
+                                    }
+
+                                    Text {
+                                        text: root.has-battery
+                                            ? (root.battery-charging ? root.battery-percent + "% · Charging" : root.battery-percent + "%")
+                                            : "AC Power";
+                                        font-family: "Consolas";
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        color: root.battery-charging ? #BBF7D0
+                                            : (root.battery-low ? #FECACA : #E2E8F0);
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 36px;
+                            border-radius: 11px;
+                            background: #FFFFFF0A;
+                            border-width: 1px;
+                            border-color: #FFFFFF14;
+
+                            HorizontalLayout {
+                                padding: 3px;
+                                spacing: 4px;
+
+                                // Efficiency (0)
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    background: root.power-mode == 0 ? #10B9813C
+                                        : (pm0-ta.has-hover ? #FFFFFF16 : transparent);
+                                    border-width: 1px;
+                                    border-color: root.power-mode == 0 ? #34D399BB
+                                        : (pm0-ta.has-hover ? #FFFFFF28 : transparent);
+                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                    pm0-ta := TouchArea {
+                                        enabled: root.is-expanded && root.battery-popover-open;
+                                        mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                root.show-tip(50, "Best Power Efficiency", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                            } else {
+                                                root.hide-tip(50);
+                                            }
+                                        }
+                                        clicked => { root.power-set-mode(0); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: center;
+
+                                        Rectangle {
+                                            width: 13px;
+                                            height: 28px;
+                                            Path {
+                                                width: 13px;
+                                                height: 13px;
+                                                y: 7.5px;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 24;
+                                                viewbox-height: 24;
+                                                commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
+                                                fill: transparent;
+                                                stroke: root.power-mode == 0 ? #6EE7B7 : (pm0-ta.has-hover ? #E2E8F0 : #94A3B8);
+                                                stroke-width: 1.9px;
+                                                stroke-line-cap: round;
+                                                stroke-line-join: round;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Efficiency";
+                                            font-size: 11px;
+                                            font-weight: root.power-mode == 0 ? 700 : 500;
+                                            color: root.power-mode == 0 ? #D1FAE5 : (pm0-ta.has-hover ? #F8FAFC : #CBD5E1);
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Balanced (1)
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    background: root.power-mode == 1 ? #38BDF83A
+                                        : (pm1-ta.has-hover ? #FFFFFF16 : transparent);
+                                    border-width: 1px;
+                                    border-color: root.power-mode == 1 ? #7DD3FCBB
+                                        : (pm1-ta.has-hover ? #FFFFFF28 : transparent);
+                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                    pm1-ta := TouchArea {
+                                        enabled: root.is-expanded && root.battery-popover-open;
+                                        mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                root.show-tip(51, "Balanced", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                            } else {
+                                                root.hide-tip(51);
+                                            }
+                                        }
+                                        clicked => { root.power-set-mode(1); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: center;
+
+                                        Rectangle {
+                                            width: 13px;
+                                            height: 28px;
+                                            Path {
+                                                width: 13px;
+                                                height: 13px;
+                                                y: 7.5px;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 24;
+                                                viewbox-height: 24;
+                                                commands: "M12 14l4-4 M3.34 19a10 10 0 1 1 17.32 0";
+                                                fill: transparent;
+                                                stroke: root.power-mode == 1 ? #7DD3FC : (pm1-ta.has-hover ? #E2E8F0 : #94A3B8);
+                                                stroke-width: 1.9px;
+                                                stroke-line-cap: round;
+                                                stroke-line-join: round;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Balanced";
+                                            font-size: 11px;
+                                            font-weight: root.power-mode == 1 ? 700 : 500;
+                                            color: root.power-mode == 1 ? #E0F2FE : (pm1-ta.has-hover ? #F8FAFC : #CBD5E1);
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Performance (2)
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    background: root.power-mode == 2 ? #06B6D440
+                                        : (pm2-ta.has-hover ? #FFFFFF16 : transparent);
+                                    border-width: 1px;
+                                    border-color: root.power-mode == 2 ? #22D3EECC
+                                        : (pm2-ta.has-hover ? #FFFFFF28 : transparent);
+                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                    pm2-ta := TouchArea {
+                                        enabled: root.is-expanded && root.battery-popover-open;
+                                        mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                root.show-tip(52, "Best Performance", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                            } else {
+                                                root.hide-tip(52);
+                                            }
+                                        }
+                                        clicked => { root.power-set-mode(2); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: center;
+
+                                        Rectangle {
+                                            width: 12px;
+                                            height: 28px;
+                                            Path {
+                                                width: 12px;
+                                                height: 12px;
+                                                y: 8px;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 24;
+                                                viewbox-height: 24;
+                                                commands: "M13 2L4 14h7l-1 8 9-12h-7l1-8z";
+                                                fill: root.power-mode == 2 ? #67E8F944 : transparent;
+                                                stroke: root.power-mode == 2 ? #67E8F9 : (pm2-ta.has-hover ? #E2E8F0 : #94A3B8);
+                                                stroke-width: 1.9px;
+                                                stroke-line-cap: round;
+                                                stroke-line-join: round;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Performance";
+                                            font-size: 11px;
+                                            font-weight: root.power-mode == 2 ? 700 : 500;
+                                            color: root.power-mode == 2 ? #CFFAFE : (pm2-ta.has-hover ? #F8FAFC : #CBD5E1);
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.power-status-note != "" : Text {
+                            text: root.power-status-note;
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            color: root.power-mode == -1 ? #FDE68A : root.theme-accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Popover 2: Power Options (ONLY Lock, Sleep, Restart, Shutdown with 2-click Confirm? guard)
+                if root.is-expanded && root.power-popover-open : Rectangle {
+                    x: 332px;
+                    y: 58px;
+                    width: 364px;
+                    height: 114px;
+                    border-radius: 18px;
+                    background: root.theme-popover-bg;
+                    border-width: 1px;
+                    border-color: root.theme-accent-border;
+                    clip: true;
+
+                    Rectangle {
+                        x: 12px;
+                        y: 0.5px;
+                        width: parent.width - 24px;
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, root.rim-highlight 28%, root.rim-highlight 72%, transparent 100%);
+                    }
+
                     TouchArea {
                         enabled: true;
+                        clicked => {
+                            if (root.power-armed-action != 0) {
+                                root.power-disarm();
+                            }
+                        }
                     }
 
                     VerticalLayout {
                         padding: 13px;
-                        spacing: 10px;
+                        spacing: 8px;
 
-                        // Row 1: Preset chips (5m, 15m, 25m, 45m) + Start/Pause & Reset buttons
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: space-between;
-
-                            HorizontalLayout {
-                                spacing: 5px;
-
-                                for preset in [5, 15, 25, 45] : Rectangle {
-                                    width: 44px;
-                                    height: 28px;
-                                    border-radius: 9px;
-                                    background: root.timer-preset-mins == preset ? #38BDF834
-                                        : (p-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
-                                    border-width: 1px;
-                                    border-color: root.timer-preset-mins == preset ? #38BDF877 : #FFFFFF18;
-                                    animate background, border-color { duration: 120ms; easing: ease-out; }
-
-                                    p-ta := TouchArea {
-                                        enabled: root.is-expanded && root.timer-popover-open;
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.show-tip(
-                                                    preset == 5 ? 9 : (preset == 15 ? 4 : (preset == 25 ? 5 : 6)),
-                                                    preset + " Minutes",
-                                                    self.absolute-position.x, self.absolute-position.y, self.width, self.height
-                                                );
-                                            } else {
-                                                root.hide-tip(preset == 5 ? 9 : (preset == 15 ? 4 : (preset == 25 ? 5 : 6)));
-                                            }
-                                        }
-                                        clicked => { root.timer-select-preset(preset); }
-                                    }
-
-                                    Text {
-                                        text: preset + "m";
-                                        font-size: 11.5px;
-                                        font-weight: root.timer-preset-mins == preset ? 700 : 500;
-                                        color: root.timer-preset-mins == preset ? #E0F2FE : #CBD5E1;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: 6px;
-
-                                Rectangle {
-                                    width: 30px;
-                                    height: 28px;
-                                    border-radius: 14px;
-                                    background: tp-ta.pressed ? #38BDF855
-                                        : (root.timer-running ? #F59E0B32 : #38BDF832);
-                                    border-width: 1px;
-                                    border-color: root.timer-running ? #F59E0B88 : #38BDF888;
-                                    animate background, border-color { duration: 120ms; easing: ease-out; }
-
-                                    tp-ta := TouchArea {
-                                        enabled: root.is-expanded && root.timer-popover-open;
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.show-tip(7, root.timer-running ? "Pause Timer" : "Start Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                            } else {
-                                                root.hide-tip(7);
-                                            }
-                                        }
-                                        clicked => { root.timer-toggle-run(); }
-                                    }
-
-                                    Path {
-                                        width: 12px;
-                                        height: 12px;
-                                        x: root.timer-running ? 9px : 10px;
-                                        y: 8px;
-                                        viewbox-x: 0;
-                                        viewbox-y: 0;
-                                        viewbox-width: 24;
-                                        viewbox-height: 24;
-                                        commands: root.timer-running
-                                            ? "M6 4h4v16H6z M14 4h4v16h-4z"
-                                            : "M6 4l14 8-14 8V4z";
-                                        fill: root.timer-running ? #FDE68A : #E0F2FE;
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 30px;
-                                    height: 28px;
-                                    border-radius: 14px;
-                                    background: tr-ta.pressed ? #FFFFFF28 : (tr-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
-                                    border-width: 1px;
-                                    border-color: tr-ta.has-hover ? #FFFFFF38 : #FFFFFF1A;
-                                    animate background, border-color { duration: 120ms; easing: ease-out; }
-
-                                    tr-ta := TouchArea {
-                                        enabled: root.is-expanded && root.timer-popover-open;
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.show-tip(8, "Reset Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                            } else {
-                                                root.hide-tip(8);
-                                            }
-                                        }
-                                        clicked => { root.timer-reset(); }
-                                    }
-
-                                    Path {
-                                        width: 13px;
-                                        height: 13px;
-                                        x: 8.5px;
-                                        y: 7.5px;
-                                        viewbox-x: 0;
-                                        viewbox-y: 0;
-                                        viewbox-width: 24;
-                                        viewbox-height: 24;
-                                        commands: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5";
-                                        fill: transparent;
-                                        stroke: tr-ta.has-hover ? #FFFFFF : #CBD5E1;
-                                        stroke-width: 2px;
-                                        stroke-line-cap: round;
-                                        stroke-line-join: round;
-                                    }
-                                }
-                            }
+                        Text {
+                            text: "POWER OPTIONS";
+                            font-size: 10px;
+                            font-weight: 700;
+                            color: #FFFFFF80;
                         }
 
-                        // Row 2: Large bold MM:SS preview flanked by -5m, -1m, +1m, +5m steppers
                         HorizontalLayout {
-                            spacing: 6px;
-                            alignment: space-between;
+                            spacing: 8px;
 
-                            HorizontalLayout {
-                                spacing: 5px;
-
-                                for step in [-5, -1] : Rectangle {
-                                    width: 42px;
-                                    height: 30px;
-                                    border-radius: 9px;
-                                    background: sm-ta.pressed ? #FFFFFF28 : (sm-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
-                                    border-width: 1px;
-                                    border-color: sm-ta.has-hover ? #FFFFFF33 : #FFFFFF18;
-                                    animate background, border-color { duration: 110ms; easing: ease-out; }
-
-                                    sm-ta := TouchArea {
-                                        enabled: root.is-expanded && root.timer-popover-open;
-                                        mouse-cursor: pointer;
-                                        clicked => { root.timer-adjust-mins(step); }
-                                    }
-
-                                    Text {
-                                        text: step + "m";
-                                        font-size: 11.5px;
-                                        font-weight: 600;
-                                        color: #CBD5E1;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-
-                            Text {
+                            // Lock (instant 1-click)
+                            Rectangle {
                                 horizontal-stretch: 1;
-                                text: root.timer-text;
-                                font-family: "Consolas";
-                                font-size: 26px;
-                                font-weight: 700;
-                                color: root.timer-done-pulse ? #6EE7B7 : (root.timer-running ? #7DD3FC : #F8FAFC);
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                                height: 62px;
+                                border-radius: 12px;
+                                background: lock-ta.pressed ? #38BDF838
+                                    : (lock-ta.has-hover ? #38BDF820 : #FFFFFF0B);
+                                border-width: 1px;
+                                border-color: lock-ta.has-hover ? #7DD3FC80 : #FFFFFF18;
+                                animate background, border-color { duration: 130ms; easing: ease-out; }
 
-                            HorizontalLayout {
-                                spacing: 5px;
+                                lock-ta := TouchArea {
+                                    enabled: root.is-expanded && root.power-popover-open;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.show-tip(53, "Lock PC", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            root.hide-tip(53);
+                                        }
+                                    }
+                                    clicked => {
+                                        root.hide-tip(53);
+                                        root.power-action-clicked(0);
+                                    }
+                                }
 
-                                for step in [1, 5] : Rectangle {
-                                    width: 42px;
-                                    height: 30px;
-                                    border-radius: 9px;
-                                    background: sp-ta.pressed ? #38BDF83A : (sp-ta.has-hover ? #FFFFFF1C : #FFFFFF0D);
-                                    border-width: 1px;
-                                    border-color: sp-ta.has-hover ? #38BDF866 : #FFFFFF18;
-                                    animate background, border-color { duration: 110ms; easing: ease-out; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 5px;
 
-                                    sp-ta := TouchArea {
-                                        enabled: root.is-expanded && root.timer-popover-open;
-                                        mouse-cursor: pointer;
-                                        clicked => { root.timer-adjust-mins(step); }
+                                    Rectangle {
+                                        height: 18px;
+                                        Path {
+                                            width: 17px;
+                                            height: 17px;
+                                            x: (parent.width - 17px) / 2;
+                                            y: 0.5px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z M7 11V7a5 5 0 0 1 10 0v4";
+                                            fill: transparent;
+                                            stroke: lock-ta.has-hover ? #BAE6FD : #CBD5E1;
+                                            stroke-width: 1.9px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                        }
                                     }
 
                                     Text {
-                                        text: "+" + step + "m";
-                                        font-size: 11.5px;
+                                        text: "Lock";
+                                        font-size: 11px;
                                         font-weight: 600;
-                                        color: #E0F2FE;
+                                        color: lock-ta.has-hover ? #E0F2FE : #E2E8F0;
                                         horizontal-alignment: center;
-                                        vertical-alignment: center;
                                     }
                                 }
                             }
-                        }
 
-                        // Row 3: Wider smooth duration slider (1 min to 120 min)
-                        Rectangle {
-                            height: 22px;
+                            // Sleep (2-click safety confirm)
+                            sleep-tile := Rectangle {
+                                property <bool> armed: root.power-armed-action == 1;
+                                horizontal-stretch: 1;
+                                height: 62px;
+                                border-radius: 12px;
+                                background: sleep-ta.pressed ? #F59E0B55
+                                    : (self.armed ? (root.power-armed-pulse ? #F59E0B44 : #F59E0B28)
+                                        : (sleep-ta.has-hover ? #F59E0B24 : #FFFFFF0B));
+                                border-width: self.armed ? 1.5px : 1px;
+                                border-color: self.armed ? (root.power-armed-pulse ? #FCD34D : #F59E0BB8)
+                                    : (sleep-ta.has-hover ? #FBBF2488 : #FFFFFF18);
+                                animate background, border-color { duration: 150ms; easing: ease-out; }
 
-                            Rectangle {
-                                x: 0px;
-                                y: 7px;
-                                width: parent.width;
-                                height: 8px;
-                                border-radius: 4px;
-                                background: #FFFFFF1C;
-
-                                Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    width: parent.width * clamp((root.timer-preset-mins - 1) / 119.0, 0.0, 1.0);
-                                    height: 8px;
-                                    border-radius: 4px;
-                                    background: @linear-gradient(90deg, #0EA5E9 0%, #7DD3FC 100%);
-                                }
-                            }
-
-                            Rectangle {
-                                x: clamp((parent.width - 16px) * clamp((root.timer-preset-mins - 1) / 119.0, 0.0, 1.0), 0px, parent.width - 16px);
-                                y: 3px;
-                                width: 16px;
-                                height: 16px;
-                                border-radius: 8px;
-                                background: sl-ta.pressed ? #BAE6FD : #FFFFFF;
-                                border-width: 2px;
-                                border-color: #38BDF8;
-                            }
-
-                            sl-ta := TouchArea {
-                                enabled: root.is-expanded && root.timer-popover-open;
-                                mouse-cursor: pointer;
-
-                                function apply-pos(px: length) {
-                                    root.timer-set-mins(round(1 + clamp(px / self.width, 0.0, 1.0) * 119));
-                                }
-
-                                pointer-event(ev) => {
-                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                        self.apply-pos(self.mouse-x);
+                                sleep-ta := TouchArea {
+                                    enabled: root.is-expanded && root.power-popover-open;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.show-tip(54, root.power-armed-action == 1 ? "Click again to Sleep" : "Sleep", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            root.hide-tip(54);
+                                        }
+                                    }
+                                    clicked => {
+                                        if (root.power-armed-action == 1) {
+                                            root.hide-tip(54);
+                                        }
+                                        root.power-action-clicked(1);
                                     }
                                 }
-                                moved => {
-                                    if (self.pressed) {
-                                        self.apply-pos(self.mouse-x);
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 5px;
+
+                                    Rectangle {
+                                        height: 18px;
+                                        Path {
+                                            width: 17px;
+                                            height: 17px;
+                                            x: (parent.width - 17px) / 2;
+                                            y: 0.5px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z";
+                                            fill: sleep-tile.armed ? #F59E0B33 : transparent;
+                                            stroke: (sleep-tile.armed || sleep-ta.has-hover) ? #FCD34D : #FBBF24CC;
+                                            stroke-width: 1.9px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: sleep-tile.armed ? "Confirm?" : "Sleep";
+                                        font-size: 11px;
+                                        font-weight: sleep-tile.armed ? 700 : 600;
+                                        color: (sleep-tile.armed || sleep-ta.has-hover) ? #FEF3C7 : #E2E8F0;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Restart (2-click safety confirm)
+                            restart-tile := Rectangle {
+                                property <bool> armed: root.power-armed-action == 2;
+                                horizontal-stretch: 1;
+                                height: 62px;
+                                border-radius: 12px;
+                                background: restart-ta.pressed ? #F9731655
+                                    : (self.armed ? (root.power-armed-pulse ? #F9731644 : #F9731628)
+                                        : (restart-ta.has-hover ? #F9731624 : #FFFFFF0B));
+                                border-width: self.armed ? 1.5px : 1px;
+                                border-color: self.armed ? (root.power-armed-pulse ? #FDBA74 : #F97316B8)
+                                    : (restart-ta.has-hover ? #FB923C88 : #FFFFFF18);
+                                animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                                restart-ta := TouchArea {
+                                    enabled: root.is-expanded && root.power-popover-open;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.show-tip(55, root.power-armed-action == 2 ? "Click again to Restart" : "Restart", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            root.hide-tip(55);
+                                        }
+                                    }
+                                    clicked => {
+                                        if (root.power-armed-action == 2) {
+                                            root.hide-tip(55);
+                                        }
+                                        root.power-action-clicked(2);
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 5px;
+
+                                    Rectangle {
+                                        height: 18px;
+                                        Path {
+                                            width: 17px;
+                                            height: 17px;
+                                            x: (parent.width - 17px) / 2;
+                                            y: 0.5px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6";
+                                            fill: transparent;
+                                            stroke: (restart-tile.armed || restart-ta.has-hover) ? #FDBA74 : #FB923CCC;
+                                            stroke-width: 1.9px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: restart-tile.armed ? "Confirm?" : "Restart";
+                                        font-size: 11px;
+                                        font-weight: restart-tile.armed ? 700 : 600;
+                                        color: (restart-tile.armed || restart-ta.has-hover) ? #FFEDD5 : #E2E8F0;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Shutdown (2-click safety confirm)
+                            shutdown-tile := Rectangle {
+                                property <bool> armed: root.power-armed-action == 3;
+                                horizontal-stretch: 1;
+                                height: 62px;
+                                border-radius: 12px;
+                                background: shutdown-ta.pressed ? #EF444455
+                                    : (self.armed ? (root.power-armed-pulse ? #EF444444 : #EF444428)
+                                        : (shutdown-ta.has-hover ? #EF444424 : #FFFFFF0B));
+                                border-width: self.armed ? 1.5px : 1px;
+                                border-color: self.armed ? (root.power-armed-pulse ? #FCA5A5 : #EF4444B8)
+                                    : (shutdown-ta.has-hover ? #F8717188 : #FFFFFF18);
+                                animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                                shutdown-ta := TouchArea {
+                                    enabled: root.is-expanded && root.power-popover-open;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.show-tip(56, root.power-armed-action == 3 ? "Click again to Shut Down" : "Shut Down", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            root.hide-tip(56);
+                                        }
+                                    }
+                                    clicked => {
+                                        if (root.power-armed-action == 3) {
+                                            root.hide-tip(56);
+                                        }
+                                        root.power-action-clicked(3);
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 5px;
+
+                                    Rectangle {
+                                        height: 18px;
+                                        Path {
+                                            width: 17px;
+                                            height: 17px;
+                                            x: (parent.width - 17px) / 2;
+                                            y: 0.5px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M12 2v10 M18.36 6.64a9 9 0 1 1-12.73 0";
+                                            fill: transparent;
+                                            stroke: (shutdown-tile.armed || shutdown-ta.has-hover) ? #FCA5A5 : #F87171CC;
+                                            stroke-width: 1.9px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: shutdown-tile.armed ? "Confirm?" : "Shutdown";
+                                        font-size: 11px;
+                                        font-weight: shutdown-tile.armed ? 700 : 600;
+                                        color: (shutdown-tile.armed || shutdown-ta.has-hover) ? #FEE2E2 : #E2E8F0;
+                                        horizontal-alignment: center;
                                     }
                                 }
                             }
@@ -3426,9 +4407,9 @@ export component AppWindow inherits Window {
                     width: self.tip-w;
                     height: self.tip-h;
                     border-radius: 8px;
-                    background: root.is-glass-theme ? #0F172AF5 : #161926FA;
+                    background: root.theme-popover-bg;
                     border-width: 1px;
-                    border-color: root.is-glass-theme ? #7DD3FC66 : #FFFFFF30;
+                    border-color: root.theme-accent-border;
 
                     tip-txt := Text {
                         text: root.tooltip-text;

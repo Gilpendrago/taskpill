@@ -13,7 +13,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
@@ -34,6 +35,7 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
 };
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R, VK_V,
@@ -255,17 +257,25 @@ static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELF_DIRTY: AtomicBool = AtomicBool::new(false);
 static POWER_DIRTY: AtomicBool = AtomicBool::new(false);
+static WAKE_RECOVERY_DIRTY: AtomicBool = AtomicBool::new(false);
 static DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 const WM_COPYGLOBALDATA: u32 = 0x0049;
+const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND_FLAG: usize = 0x0007;
 const PBT_APMPOWERSTATUSCHANGE_FLAG: usize = 0x000A;
+const PBT_APMRESUMEAUTOMATIC_FLAG: usize = 0x0012;
 const MK_LBUTTON_FLAG: usize = 0x0001;
 
 pub fn take_power_dirty() -> bool {
     POWER_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_wake_recovery_dirty() -> bool {
+    WAKE_RECOVERY_DIRTY.swap(false, Ordering::AcqRel)
 }
 
 pub fn set_drag_active(active: bool) {
@@ -321,8 +331,13 @@ unsafe extern "system" fn notch_wndproc(
             CLIPBOARD_DIRTY.store(true, Ordering::Release);
             0
         }
-        WM_POWERBROADCAST_MSG if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG => {
-            POWER_DIRTY.store(true, Ordering::Release);
+        WM_POWERBROADCAST_MSG => {
+            if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG {
+                POWER_DIRTY.store(true, Ordering::Release);
+            } else if wparam == PBT_APMRESUMEAUTOMATIC_FLAG || wparam == PBT_APMRESUMESUSPEND_FLAG {
+                WAKE_RECOVERY_DIRTY.store(true, Ordering::Release);
+                POWER_DIRTY.store(true, Ordering::Release);
+            }
             let prev = PREV_WNDPROC.load(Ordering::Relaxed);
             if prev != 0 {
                 let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
@@ -330,6 +345,17 @@ unsafe extern "system" fn notch_wndproc(
                 unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
             } else {
                 1
+            }
+        }
+        WM_DISPLAYCHANGE_MSG => {
+            WAKE_RECOVERY_DIRTY.store(true, Ordering::Release);
+            let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_DROPFILES => {
@@ -592,17 +618,47 @@ pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
     });
 }
 
-unsafe fn is_explorer_process(hwnd: HWND) -> bool {
+/// Recovers DWM glass frame, topmost z-order, discrete `CompactPill` hit region,
+/// and `femtovg` surface repaint after system sleep resume or display change.
+pub fn recover_window_after_wake(window: &slint::Window) {
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    });
+    HIT_REGION_STATE.store(0, Ordering::Relaxed);
+    set_hit_region_mode(window, HitRegionMode::CompactPill);
+    window.request_redraw();
+}
+
+unsafe fn process_exe_name(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
     if pid == 0 {
-        return false;
+        return None;
     }
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
-        return false;
+        return None;
     }
     let mut path_buf = [0u16; 260];
     let mut len: u32 = path_buf.len() as u32;
@@ -611,20 +667,53 @@ unsafe fn is_explorer_process(hwnd: HWND) -> bool {
         CloseHandle(proc_handle);
     }
     if ok == 0 || len == 0 {
-        return false;
+        return None;
     }
     let full_path = String::from_utf16_lossy(&path_buf[..len as usize]);
     let exe_name = full_path
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(&full_path);
-    exe_name.eq_ignore_ascii_case("explorer.exe")
+    Some(exe_name.to_string())
+}
+
+unsafe fn is_lock_screen_process(hwnd: HWND) -> bool {
+    let Some(exe) = (unsafe { process_exe_name(hwnd) }) else {
+        return false;
+    };
+    exe.eq_ignore_ascii_case("LockApp.exe") || exe.eq_ignore_ascii_case("LogonUI.exe")
+}
+
+unsafe fn is_explorer_process(hwnd: HWND) -> bool {
+    let Some(exe) = (unsafe { process_exe_name(hwnd) }) else {
+        return false;
+    };
+    exe.eq_ignore_ascii_case("explorer.exe")
 }
 
 /// Detects whether a fullscreen game, presentation, or borderless fullscreen video
 /// (such as Firefox YouTube fullscreen) is currently active without ever disturbing DWM
-/// or falsely hiding on the desktop, taskbar, Start Menu, Search, or maximized windows.
+/// or falsely hiding on the desktop, taskbar, Start Menu, Search, Lock Screen, or maximized windows.
 pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
+    let own_hwnd = window
+        .with_winit_window(|winit_win| extract_hwnd(winit_win))
+        .flatten();
+
+    // Check 0: Never stay hidden for Windows Lock Screen / Logon UI
+    let target = unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() {
+            let root = GetAncestor(fg, GA_ROOT);
+            let t = if root.is_null() { fg } else { root };
+            if is_lock_screen_process(t) {
+                return false;
+            }
+            Some(t)
+        } else {
+            None
+        }
+    };
+
     // Check 1: Exclusive D3D / Presentation fullscreen state (never QUNS_BUSY)
     unsafe {
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
@@ -636,17 +725,10 @@ pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
     }
 
     // Check 2: Borderless fullscreen games & browser fullscreen videos
-    let own_hwnd = window
-        .with_winit_window(|winit_win| extract_hwnd(winit_win))
-        .flatten();
-
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() {
+        let Some(target) = target else {
             return false;
-        }
-        let root = GetAncestor(fg, GA_ROOT);
-        let target = if root.is_null() { fg } else { root };
+        };
 
         if target.is_null()
             || Some(target) == own_hwnd

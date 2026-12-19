@@ -3,6 +3,7 @@
 mod clipboard;
 mod config;
 mod media;
+mod power;
 mod share;
 mod shelf;
 mod stats;
@@ -136,6 +137,102 @@ fn apply_volume_update(state: volume::VolumeState) {
                 }
             });
     });
+}
+
+struct PowerPopoverController {
+    armed_action: Cell<i32>,
+    disarm_timer: Timer,
+    pulse_timer: Timer,
+    action_timer: Timer,
+}
+
+impl PowerPopoverController {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            armed_action: Cell::new(0),
+            disarm_timer: Timer::default(),
+            pulse_timer: Timer::default(),
+            action_timer: Timer::default(),
+        })
+    }
+
+    fn disarm(&self, app: &AppWindow) {
+        self.disarm_timer.stop();
+        self.pulse_timer.stop();
+        self.armed_action.set(0);
+        app.set_power_armed_action(0);
+        app.set_power_armed_pulse(false);
+    }
+
+    fn on_battery_opened(&self, app: &AppWindow) {
+        self.disarm(app);
+        if let Some(ps) = status::read_power_status() {
+            app.set_has_battery(ps.has_battery);
+            app.set_battery_charging(ps.is_charging);
+            if ps.has_battery {
+                app.set_battery_percent(ps.battery_percent as i32);
+                app.set_battery_low(!ps.is_charging && ps.battery_percent <= 20);
+            } else {
+                app.set_battery_low(false);
+            }
+        }
+        let mode = power::get_power_mode();
+        app.set_power_mode(mode);
+        app.set_power_status_note(SharedString::from(power::mode_status_label(mode)));
+    }
+
+    fn on_closed(&self, app: &AppWindow) {
+        self.disarm(app);
+        app.set_power_status_note(SharedString::from(""));
+    }
+
+    fn set_mode(&self, app: &AppWindow, mode: i32) {
+        self.disarm(app);
+        match power::set_power_mode(mode) {
+            Ok(label) => {
+                let confirmed = power::get_power_mode();
+                app.set_power_mode(if confirmed >= 0 { confirmed } else { mode });
+                app.set_power_status_note(SharedString::from(label));
+            }
+            Err(msg) => {
+                let actual = power::get_power_mode();
+                app.set_power_mode(actual);
+                app.set_power_status_note(SharedString::from(msg));
+            }
+        }
+    }
+
+    fn arm(self: &Rc<Self>, app: &AppWindow, action: i32) {
+        self.disarm_timer.stop();
+        self.pulse_timer.stop();
+        self.armed_action.set(action);
+        app.set_power_armed_action(action);
+        app.set_power_armed_pulse(true);
+
+        let weak_pulse = app.as_weak();
+        let ctrl_pulse = Rc::clone(self);
+        self.pulse_timer
+            .start(TimerMode::Repeated, Duration::from_millis(380), move || {
+                let Some(app) = weak_pulse.upgrade() else {
+                    ctrl_pulse.pulse_timer.stop();
+                    return;
+                };
+                if ctrl_pulse.armed_action.get() == 0 || !app.get_power_popover_open() {
+                    ctrl_pulse.disarm(&app);
+                    return;
+                }
+                app.set_power_armed_pulse(!app.get_power_armed_pulse());
+            });
+
+        let weak_disarm = app.as_weak();
+        let ctrl_disarm = Rc::clone(self);
+        self.disarm_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(3), move || {
+                if let Some(app) = weak_disarm.upgrade() {
+                    ctrl_disarm.disarm(&app);
+                }
+            });
+    }
 }
 
 fn format_focus_mm_ss(secs: u32) -> SharedString {
@@ -669,6 +766,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load persistent config (%LOCALAPPDATA%\notchrs\config.json) and apply saved theme before first paint
     let config_state = Rc::new(RefCell::new(config::load_config()));
+    app.set_theme_id(config_state.borrow().theme_id());
     app.set_is_glass_theme(config_state.borrow().is_glass());
     let fullscreen_auto_hide = Rc::new(Cell::new(config_state.borrow().fullscreen_auto_hide));
 
@@ -796,6 +894,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
     focus_timer_ctrl.sync_ui(&app);
+
+    // Power Options popover controller (zero background polling; 2-click safety confirm)
+    let power_ctrl = PowerPopoverController::new();
 
     // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
     let startup_trim_timer = Timer::default();
@@ -1154,9 +1255,66 @@ fn end_active_drag(
         });
     }
 
+    // Zero-flicker Fullscreen & Wake Recovery timers (declared early so cursor_poll_timer shares them)
+    let fullscreen_hide_rgn_timer = Rc::new(Timer::default());
+    let wake_followup_timer = Rc::new(Timer::default());
+
     let cursor_poll_timer = Timer::default();
     let prev_lbutton_down = Rc::new(Cell::new(false));
     let external_drag = Rc::new(Cell::new(false));
+
+    let run_wake_recovery = {
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let is_dragging = is_dragging.clone();
+        let drag_moved = drag_moved.clone();
+        let drag_started_collapsed = drag_started_collapsed.clone();
+        let drag_timer = drag_timer.clone();
+        let external_drag = external_drag.clone();
+        let prev_lbutton_down = prev_lbutton_down.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let power_ctrl = power_ctrl.clone();
+
+        Rc::new(move |app: &AppWindow| {
+            fullscreen_hide_rgn_timer.stop();
+            is_dragging.set(false);
+            drag_moved.set(false);
+            drag_started_collapsed.set(false);
+            win32::set_drag_active(false);
+            drag_timer.stop();
+            external_drag.set(false);
+            prev_lbutton_down.set(false);
+            leave_deadline.set(None);
+            region_shrink_deadline.set(None);
+            allow_mid_collapse_reenter.set(false);
+            wide_shrink_deadline.set(None);
+
+            app.set_is_dragging(false);
+            app.set_is_shelf_drop_hover(false);
+            app.set_fullscreen_hidden(false);
+            app.set_is_expanded(false);
+            app.set_battery_popover_open(false);
+            app.set_power_popover_open(false);
+            power_ctrl.on_closed(app);
+
+            win32::recover_window_after_wake(app.window());
+            region_is_collapsed.set(true);
+            region_mode.set(win32::HitRegionMode::CompactPill);
+
+            sync_wave_timer(app, &wave_timer, &wave_phase);
+            stats_ctrl.sync(app);
+            clipboard_ctrl.sync_timer(app);
+        })
+    };
+
     {
         let weak = app.as_weak();
         let configured = configured.clone();
@@ -1184,6 +1342,8 @@ fn end_active_drag(
         let drag_timer = drag_timer.clone();
         let prev_lbutton_down = prev_lbutton_down.clone();
         let external_drag = external_drag.clone();
+        let wake_followup_timer = wake_followup_timer.clone();
+        let run_wake_recovery = run_wake_recovery.clone();
 
         cursor_poll_timer.start(TimerMode::Repeated, Duration::from_millis(24), move || {
             let Some(app) = weak.upgrade() else {
@@ -1207,6 +1367,20 @@ fn end_active_drag(
                 } else {
                     return;
                 }
+            }
+            if win32::take_wake_recovery_dirty() {
+                run_wake_recovery(&app);
+                let weak_follow = app.as_weak();
+                let recover_follow = run_wake_recovery.clone();
+                wake_followup_timer.start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(700),
+                    move || {
+                        if let Some(app) = weak_follow.upgrade() {
+                            recover_follow(&app);
+                        }
+                    },
+                );
             }
             clipboard_ctrl.poll_dirty_update();
             shelf_ctrl.poll_dirty_update(&app);
@@ -1460,7 +1634,6 @@ fn end_active_drag(
     }
 
     // Zero-flicker Fullscreen & Game Auto-Hide helpers (NO SW_HIDE / SW_SHOW)
-    let fullscreen_hide_rgn_timer = Rc::new(Timer::default());
     let enter_fullscreen_hide = {
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let is_dragging = is_dragging.clone();
@@ -1802,8 +1975,10 @@ fn end_active_drag(
         let weak = app.as_weak();
         let stats_ctrl = stats_ctrl.clone();
         let clipboard_ctrl = clipboard_ctrl.clone();
+        let power_ctrl = power_ctrl.clone();
         app.on_tab_changed(move |_tab| {
             if let Some(app) = weak.upgrade() {
+                power_ctrl.on_closed(&app);
                 stats_ctrl.sync(&app);
                 clipboard_ctrl.sync_timer(&app);
             }
@@ -1814,10 +1989,25 @@ fn end_active_drag(
         let config_state = config_state.clone();
         app.on_toggle_theme(move || {
             if let Some(app) = weak.upgrade() {
-                let next_glass = !app.get_is_glass_theme();
-                app.set_is_glass_theme(next_glass);
+                let next_id = (app.get_theme_id() + 1) % 5;
+                app.set_theme_id(next_id);
+                app.set_is_glass_theme(next_id == 1);
                 let mut cfg = config_state.borrow_mut();
-                cfg.set_glass(next_glass);
+                cfg.set_theme_id(next_id);
+                config::save_config(&cfg);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let config_state = config_state.clone();
+        app.on_select_theme(move |theme_id| {
+            let clamped = theme_id.clamp(0, 4);
+            if let Some(app) = weak.upgrade() {
+                app.set_theme_id(clamped);
+                app.set_is_glass_theme(clamped == 1);
+                let mut cfg = config_state.borrow_mut();
+                cfg.set_theme_id(clamped);
                 config::save_config(&cfg);
             }
         });
@@ -1874,6 +2064,125 @@ fn end_active_drag(
         app.on_timer_reset(move || {
             if let Some(app) = weak.upgrade() {
                 focus.reset(&app);
+            }
+        });
+    }
+
+    // Battery Modes & Power Options Popover callbacks (zero background polling; 2-click safety confirm)
+    {
+        let weak = app.as_weak();
+        let power_ctrl = power_ctrl.clone();
+        app.on_battery_popover_opened(move || {
+            if let Some(app) = weak.upgrade() {
+                power_ctrl.on_battery_opened(&app);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let power_ctrl = power_ctrl.clone();
+        app.on_power_popover_closed(move || {
+            if let Some(app) = weak.upgrade() {
+                power_ctrl.on_closed(&app);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let power_ctrl = power_ctrl.clone();
+        app.on_power_disarm(move || {
+            if let Some(app) = weak.upgrade() {
+                power_ctrl.disarm(&app);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let power_ctrl = power_ctrl.clone();
+        app.on_power_set_mode(move |mode| {
+            if let Some(app) = weak.upgrade() {
+                power_ctrl.set_mode(&app, mode);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let power_ctrl = power_ctrl.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+
+        app.on_power_action_clicked(move |action| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            match action {
+                // Lock: instant 1-click — collapse first, then lock immediately
+                0 => {
+                    power_ctrl.on_closed(&app);
+                    app.set_power_popover_open(false);
+                    collapse_notch_now(
+                        &app,
+                        false,
+                        &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
+                        &morph_active_until,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                        &collapse_trim_timer,
+                    );
+                    power::lock_workstation();
+                }
+                // Sleep (1), Restart (2), Shutdown (3): 2-click safety confirmation
+                1 | 2 | 3 => {
+                    if power_ctrl.armed_action.get() != action {
+                        power_ctrl.arm(&app, action);
+                        return;
+                    }
+                    power_ctrl.on_closed(&app);
+                    app.set_power_popover_open(false);
+                    collapse_notch_now(
+                        &app,
+                        false,
+                        &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
+                        &morph_active_until,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                        &collapse_trim_timer,
+                    );
+                    match action {
+                        1 => {
+                            power_ctrl.action_timer.start(
+                                TimerMode::SingleShot,
+                                Duration::from_millis(150),
+                                || {
+                                    power::sleep();
+                                },
+                            );
+                        }
+                        2 => {
+                            power::restart();
+                        }
+                        3 => {
+                            power::shutdown();
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         });
     }
@@ -2005,10 +2314,11 @@ fn end_active_drag(
                     return;
                 } else if event.id == switch_theme_id {
                     if let Some(app) = weak.upgrade() {
-                        let next_glass = !app.get_is_glass_theme();
-                        app.set_is_glass_theme(next_glass);
+                        let next_id = (app.get_theme_id() + 1) % 5;
+                        app.set_theme_id(next_id);
+                        app.set_is_glass_theme(next_id == 1);
                         let mut cfg = config_state.borrow_mut();
-                        cfg.set_glass(next_glass);
+                        cfg.set_theme_id(next_id);
                         config::save_config(&cfg);
                     }
                 } else if event.id == screen_record_id {
