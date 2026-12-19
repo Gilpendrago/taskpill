@@ -203,6 +203,24 @@ export component AppWindow inherits Window {
     in-out property <image> share-qr-image;
     in-out property <string> share-status: "";
 
+    // Live Mic & Battery status micro-dots
+    in-out property <bool> mic-active: false;
+    in-out property <bool> battery-low: false;
+    in-out property <bool> charging-pulse: false;
+
+    // Passive inline Volume HUD
+    in-out property <int> volume-percent: 0;
+    in-out property <bool> volume-muted: false;
+    in-out property <bool> volume-hud-active: false;
+
+    // Collapsed Pill Focus Timer
+    in-out property <bool> timer-popover-open: false;
+    in-out property <int> timer-preset-mins: 25;
+    in-out property <string> timer-text: "25:00";
+    in-out property <bool> timer-running: false;
+    in-out property <bool> timer-badge-visible: false;
+    in-out property <bool> timer-done-pulse: false;
+
     // Floating hover tooltip state (rendered topmost inside expanded-layer)
     property <string> tooltip-text: "";
     property <int> tooltip-id: 0;
@@ -215,6 +233,12 @@ export component AppWindow inherits Window {
         if (!self.is-expanded) {
             self.tooltip-text = "";
             self.tooltip-id = 0;
+            self.timer-popover-open = false;
+        }
+    }
+    changed timer-running => {
+        if (self.tooltip-id == 7) {
+            self.tooltip-text = self.timer-running ? "Pause Timer" : "Start Timer";
         }
     }
     changed active-tab => {
@@ -287,6 +311,9 @@ export component AppWindow inherits Window {
     callback toggle-theme();
     callback toggle-auto-hide();
     callback trigger-screen-record();
+    callback timer-select-preset(int);
+    callback timer-toggle-run();
+    callback timer-reset();
 
     // Theme tokens (Glass upgraded to ~78% smoked contrast + brighter specular rim)
     property <color> card-bg: is-glass-theme ? #0B0B0FC7 : #0B0B0FF2;
@@ -325,8 +352,9 @@ export component AppWindow inherits Window {
         y: 4px;
         border-radius: is-expanded ? 24px : 18px;
         background: card-bg;
-        border-width: 1px;
-        border-color: (root.is-shelf-drop-hover && root.is-expanded) ? #38BDF8AA : card-border;
+        border-width: root.timer-done-pulse ? 1.5px : 1px;
+        border-color: (root.is-shelf-drop-hover && root.is-expanded) ? #38BDF8AA
+            : (root.timer-done-pulse ? #34D399CC : card-border);
         clip: true;
 
         // Smooth damped deceleration curve with zero overshoot clipping
@@ -334,7 +362,7 @@ export component AppWindow inherits Window {
             duration: 380ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
-        animate background, border-color {
+        animate background, border-color, border-width {
             duration: 220ms;
             easing: ease-out;
         }
@@ -422,49 +450,202 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Left: mini album art (22x22, radius 6px)
-            AlbumArtwork {
-                x: 7px;
-                y: 7px;
-                width: 22px;
-                height: 22px;
-                border-radius: 6px;
-                track-index: root.track-index;
-                artwork: root.track-artwork;
-                has-artwork: root.has-artwork;
-                mini: true;
-                drop-shadow-blur: 8px;
-                drop-shadow-color: #38BDF83D;
+            // Normal collapsed pill content (crossfades cleanly with Volume HUD)
+            Rectangle {
+                width: 220px;
+                height: 36px;
+                opacity: root.volume-hud-active ? 0.0 : 1.0;
+                visible: self.opacity > 0.01;
+                animate opacity { duration: 150ms; easing: ease-out; }
+
+                // Left: mini album art (22x22, radius 6px)
+                AlbumArtwork {
+                    x: 7px;
+                    y: 7px;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 6px;
+                    track-index: root.track-index;
+                    artwork: root.track-artwork;
+                    has-artwork: root.has-artwork;
+                    mini: true;
+                    drop-shadow-blur: 8px;
+                    drop-shadow-color: #38BDF83D;
+                }
+
+                // Center: crisp compact monospace Focus Timer badge (visible when running or paused mid-session)
+                if root.timer-badge-visible : Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 8px;
+                    width: 48px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: root.timer-running ? #38BDF81C : #F59E0B1A;
+                    border-width: 1px;
+                    border-color: root.timer-running ? #38BDF855 : #F59E0B55;
+                    animate background, border-color { duration: 180ms; easing: ease-out; }
+
+                    Text {
+                        text: root.timer-text;
+                        font-family: "Consolas";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: root.timer-running ? #E0F2FE : #FDE68A;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Right-edge status micro-dots (rendered ONLY when active)
+                HorizontalLayout {
+                    x: parent.width - 75px;
+                    y: 15.5px;
+                    width: 40px;
+                    height: 5px;
+                    spacing: 5px;
+                    alignment: end;
+
+                    // Subtle glowing orange Mic Privacy dot
+                    if root.mic-active : Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: #FF8A00;
+                        drop-shadow-blur: 6px;
+                        drop-shadow-color: #FF8A00CC;
+                    }
+
+                    // Brief emerald charging pulse dot when charger is newly plugged in
+                    if root.charging-pulse : Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: #10B981;
+                        drop-shadow-blur: 7px;
+                        drop-shadow-color: #10B981E6;
+                    }
+
+                    // Subtle amber/red low battery dot (hidden on desktops or while charging)
+                    if !root.charging-pulse && root.battery-low : Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: #FF4D4D;
+                        drop-shadow-blur: 6px;
+                        drop-shadow-color: #FF4D4DCC;
+                    }
+
+                    // Existing cyan QR Phone Share live dot
+                    if root.share-active : Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: #38BDF8;
+                        drop-shadow-blur: 6px;
+                        drop-shadow-color: #38BDF8CC;
+                    }
+                }
+
+                // Right: 5 animated waveform bars (active only when is_playing && collapsed && visible)
+                HorizontalLayout {
+                    x: parent.width - 30px;
+                    y: 10px;
+                    width: 20px;
+                    height: 16px;
+                    spacing: 2.5px;
+                    alignment: end;
+
+                    for bar-h in [root.wave-h0, root.wave-h1, root.wave-h2, root.wave-h3, root.wave-h4] : Rectangle {
+                        width: 2px;
+                        height: root.is-playing ? bar-h * 1px : 4px;
+                        y: (16px - self.height) / 2;
+                        border-radius: 1px;
+                        opacity: root.is-playing ? 0.94 : 0.45;
+                        background: @linear-gradient(180deg, #7DD3FC 0%, #A5B4FC 100%);
+                    }
+                }
             }
 
-            // Subtle glowing cyan dot on collapsed pill while QR Phone Share is live
-            if root.share-active : Rectangle {
-                x: parent.width - 40px;
-                y: 15.5px;
-                width: 5px;
-                height: 5px;
-                border-radius: 2.5px;
-                background: #38BDF8;
-                drop-shadow-blur: 6px;
-                drop-shadow-color: #38BDF8CC;
-            }
+            // Passive inline Volume HUD (strictly inside 220x36 collapsed pill frame)
+            Rectangle {
+                width: 220px;
+                height: 36px;
+                opacity: root.volume-hud-active ? 1.0 : 0.0;
+                visible: self.opacity > 0.01;
+                animate opacity { duration: 150ms; easing: ease-out; }
 
-            // Right: 5 animated waveform bars (active only when is_playing && collapsed && visible)
-            HorizontalLayout {
-                x: parent.width - 30px;
-                y: 10px;
-                width: 20px;
-                height: 16px;
-                spacing: 2.5px;
-                alignment: end;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    alignment: center;
 
-                for bar-h in [root.wave-h0, root.wave-h1, root.wave-h2, root.wave-h3, root.wave-h4] : Rectangle {
-                    width: 2px;
-                    height: root.is-playing ? bar-h * 1px : 4px;
-                    y: (16px - self.height) / 2;
-                    border-radius: 1px;
-                    opacity: root.is-playing ? 0.94 : 0.45;
-                    background: @linear-gradient(180deg, #7DD3FC 0%, #A5B4FC 100%);
+                    Rectangle {
+                        width: 16px;
+                        height: 36px;
+
+                        Path {
+                            width: 15px;
+                            height: 15px;
+                            x: 0.5px;
+                            y: 10.5px;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: root.volume-muted
+                                ? "M11 5L6 9H2v6h4l5 4V5z M23 9l-6 6 M17 9l6 6"
+                                : (root.volume-percent == 0
+                                    ? "M11 5L6 9H2v6h4l5 4V5z"
+                                    : (root.volume-percent < 50
+                                        ? "M11 5L6 9H2v6h4l5 4V5z M15.54 8.46a5 5 0 0 1 0 7.07"
+                                        : "M11 5L6 9H2v6h4l5 4V5z M15.54 8.46a5 5 0 0 1 0 7.07 M19.07 4.93a10 10 0 0 1 0 14.14"));
+                            fill: transparent;
+                            stroke: root.volume-muted ? #F87171 : #7DD3FC;
+                            stroke-width: 2px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 36px;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 16px;
+                            width: parent.width;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: #FFFFFF1F;
+                            clip: true;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * clamp(root.volume-percent / 100.0, 0.0, 1.0);
+                                height: 4px;
+                                border-radius: 2px;
+                                background: root.volume-muted
+                                    ? #F87171AA
+                                    : @linear-gradient(90deg, #38BDF8 0%, #7DD3FC 100%);
+                                animate width { duration: 90ms; easing: ease-out; }
+                                animate background { duration: 120ms; easing: ease-out; }
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: 31px;
+                        text: root.volume-percent + "%";
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.volume-muted ? #FCA5A5 : #F8FAFC;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -504,11 +685,11 @@ export component AppWindow inherits Window {
                 width: 520px;
                 height: 34px;
 
-                // Centered 4-tab switcher with sliding glossy highlight pill
+                // 4-tab switcher with sliding glossy highlight pill (nudged slightly left to fit Focus Timer button)
                 Rectangle {
                     width: 324px;
                     height: 34px;
-                    x: (parent.width - self.width) / 2;
+                    x: 78px;
                     y: 0px;
                     border-radius: 12px;
                     background: is-glass-theme ? #0F142099 : #FFFFFF09;
@@ -567,6 +748,57 @@ export component AppWindow inherits Window {
                         active: active-tab == 3;
                         icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
                         clicked => { active-tab = 3; root.tab-changed(3); }
+                    }
+                }
+
+                // Compact circular Focus Timer button (left of Screen Record)
+                Rectangle {
+                    x: timer-btn-ta.has-hover ? parent.width - 107px : parent.width - 106px;
+                    y: timer-btn-ta.has-hover ? 1px : 2px;
+                    width: timer-btn-ta.has-hover ? 32px : 30px;
+                    height: timer-btn-ta.has-hover ? 32px : 30px;
+                    border-radius: self.width / 2;
+                    background: timer-btn-ta.pressed ? #38BDF840
+                        : ((root.timer-popover-open || root.timer-running) ? #38BDF824
+                            : (timer-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0F142099 : #FFFFFF09)));
+                    border-width: 1px;
+                    border-color: root.timer-done-pulse ? #34D399AA
+                        : ((root.timer-popover-open || root.timer-running) ? #38BDF877
+                            : (timer-btn-ta.has-hover ? #FFFFFF2E : #FFFFFF14));
+                    animate width, height, x, y, background, border-color { duration: 140ms; easing: ease-out; }
+
+                    timer-btn-ta := TouchArea {
+                        enabled: root.is-expanded;
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.show-tip(3, "Focus Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                            } else {
+                                root.hide-tip(3);
+                            }
+                        }
+                        clicked => {
+                            root.timer-popover-open = !root.timer-popover-open;
+                        }
+                    }
+
+                    Path {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z M12 6v6l4 2";
+                        fill: transparent;
+                        stroke: root.timer-done-pulse ? #6EE7B7
+                            : ((root.timer-popover-open || root.timer-running) ? #7DD3FC
+                                : (timer-btn-ta.has-hover ? #FFFFFF : #FFFFFFA8));
+                        stroke-width: 1.8px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
                     }
                 }
 
@@ -2421,6 +2653,167 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Compact floating Focus Timer strip/popover (never adds a 5th tab)
+            if root.is-expanded && root.timer-popover-open : Rectangle {
+                x: 256px;
+                y: 54px;
+                width: 284px;
+                height: 42px;
+                border-radius: 14px;
+                background: root.is-glass-theme ? #0F172AF2 : #11131DF5;
+                border-width: 1px;
+                border-color: root.timer-done-pulse ? #34D399AA : (root.is-glass-theme ? #7DD3FC44 : #FFFFFF26);
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: #00000090;
+
+                // Absorb clicks inside the popover so they don't pass through to the tab underneath
+                TouchArea {
+                    enabled: true;
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 5px;
+                    alignment: center;
+
+                    // 3 quick preset pills: 15m, 25m, 45m
+                    for preset in [15, 25, 45] : Rectangle {
+                        width: 34px;
+                        height: 24px;
+                        y: 9px;
+                        border-radius: 8px;
+                        background: root.timer-preset-mins == preset ? #38BDF82E
+                            : (p-ta.has-hover ? #FFFFFF18 : #FFFFFF0B);
+                        border-width: 1px;
+                        border-color: root.timer-preset-mins == preset ? #38BDF866 : #FFFFFF14;
+                        animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                        p-ta := TouchArea {
+                            enabled: root.is-expanded && root.timer-popover-open;
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.show-tip(
+                                        preset == 15 ? 4 : (preset == 25 ? 5 : 6),
+                                        preset + " Minutes",
+                                        self.absolute-position.x, self.absolute-position.y, self.width, self.height
+                                    );
+                                } else {
+                                    root.hide-tip(preset == 15 ? 4 : (preset == 25 ? 5 : 6));
+                                }
+                            }
+                            clicked => { root.timer-select-preset(preset); }
+                        }
+
+                        Text {
+                            text: preset + "m";
+                            font-size: 10.5px;
+                            font-weight: root.timer-preset-mins == preset ? 600 : 500;
+                            color: root.timer-preset-mins == preset ? #E0F2FE : #CBD5E1;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Live MM:SS display
+                    Text {
+                        width: 52px;
+                        text: root.timer-text;
+                        font-family: "Consolas";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: root.timer-done-pulse ? #6EE7B7 : (root.timer-running ? #7DD3FC : #F8FAFC);
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    // Start / Pause button
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        y: 8px;
+                        border-radius: 13px;
+                        background: tp-ta.pressed ? #38BDF855
+                            : (root.timer-running ? #F59E0B2E : #38BDF82E);
+                        border-width: 1px;
+                        border-color: root.timer-running ? #F59E0B77 : #38BDF877;
+                        animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                        tp-ta := TouchArea {
+                            enabled: root.is-expanded && root.timer-popover-open;
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.show-tip(7, root.timer-running ? "Pause Timer" : "Start Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                } else {
+                                    root.hide-tip(7);
+                                }
+                            }
+                            clicked => { root.timer-toggle-run(); }
+                        }
+
+                        Path {
+                            width: 11px;
+                            height: 11px;
+                            x: root.timer-running ? 7.5px : 8.5px;
+                            y: 7.5px;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: root.timer-running
+                                ? "M6 4h4v16H6z M14 4h4v16h-4z"
+                                : "M6 4l14 8-14 8V4z";
+                            fill: root.timer-running ? #FDE68A : #E0F2FE;
+                        }
+                    }
+
+                    // Reset button
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        y: 8px;
+                        border-radius: 13px;
+                        background: tr-ta.pressed ? #FFFFFF28 : (tr-ta.has-hover ? #FFFFFF1A : #FFFFFF0D);
+                        border-width: 1px;
+                        border-color: tr-ta.has-hover ? #FFFFFF33 : #FFFFFF18;
+                        animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                        tr-ta := TouchArea {
+                            enabled: root.is-expanded && root.timer-popover-open;
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.show-tip(8, "Reset Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                } else {
+                                    root.hide-tip(8);
+                                }
+                            }
+                            clicked => { root.timer-reset(); }
+                        }
+
+                        Path {
+                            width: 12px;
+                            height: 12px;
+                            x: 7px;
+                            y: 7px;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5";
+                            fill: transparent;
+                            stroke: tr-ta.has-hover ? #FFFFFF : #CBD5E1;
+                            stroke-width: 2px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
                         }
                     }
                 }

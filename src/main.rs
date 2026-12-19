@@ -5,7 +5,9 @@ mod media;
 mod share;
 mod shelf;
 mod stats;
+mod status;
 mod tray;
+mod volume;
 mod win32;
 
 use std::cell::{Cell, RefCell};
@@ -59,8 +61,173 @@ struct MediaUiContext {
     timeline_anchor: Rc<RefCell<TimelineAnchor>>,
 }
 
+struct VolumeUiContext {
+    weak: slint::Weak<AppWindow>,
+    hide_timer: Timer,
+}
+
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
+    static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
+}
+
+fn apply_volume_update(state: volume::VolumeState) {
+    VOLUME_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+
+        app.set_volume_percent(state.percent as i32);
+        app.set_volume_muted(state.muted);
+        app.set_volume_hud_active(true);
+
+        let weak = app.as_weak();
+        ctx.hide_timer
+            .start(TimerMode::SingleShot, Duration::from_millis(1800), move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_volume_hud_active(false);
+                }
+            });
+    });
+}
+
+fn format_focus_mm_ss(secs: u32) -> SharedString {
+    let m = secs / 60;
+    let s = secs % 60;
+    SharedString::from(format!("{m:02}:{s:02}"))
+}
+
+struct FocusTimerController {
+    preset_secs: Cell<u32>,
+    remaining_secs: Cell<u32>,
+    running: Cell<bool>,
+    pulse_steps_left: Cell<u8>,
+    tick_timer: Timer,
+    pulse_timer: Timer,
+}
+
+impl FocusTimerController {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            preset_secs: Cell::new(25 * 60),
+            remaining_secs: Cell::new(25 * 60),
+            running: Cell::new(false),
+            pulse_steps_left: Cell::new(0),
+            tick_timer: Timer::default(),
+            pulse_timer: Timer::default(),
+        })
+    }
+
+    fn sync_ui(&self, app: &AppWindow) {
+        let preset = self.preset_secs.get();
+        let rem = self.remaining_secs.get();
+        let running = self.running.get();
+        app.set_timer_preset_mins((preset / 60) as i32);
+        app.set_timer_text(format_focus_mm_ss(rem));
+        app.set_timer_running(running);
+        app.set_timer_badge_visible(running || (rem > 0 && rem < preset));
+    }
+
+    fn clear_pulse(&self, app: &AppWindow) {
+        self.pulse_timer.stop();
+        self.pulse_steps_left.set(0);
+        app.set_timer_done_pulse(false);
+    }
+
+    fn start_done_pulse(self: &Rc<Self>, app: &AppWindow) {
+        self.pulse_steps_left.set(6); // 6 * 500ms = 3s subtle pulse
+        app.set_timer_done_pulse(true);
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        self.pulse_timer
+            .start(TimerMode::Repeated, Duration::from_millis(500), move || {
+                let Some(app) = weak.upgrade() else {
+                    ctrl.pulse_timer.stop();
+                    return;
+                };
+                let left = ctrl.pulse_steps_left.get().saturating_sub(1);
+                ctrl.pulse_steps_left.set(left);
+                if left == 0 {
+                    ctrl.pulse_timer.stop();
+                    app.set_timer_done_pulse(false);
+                } else {
+                    app.set_timer_done_pulse(left % 2 == 0);
+                }
+            });
+    }
+
+    fn select_preset(&self, app: &AppWindow, mins: i32) {
+        let clamped = match mins {
+            15 => 15u32,
+            25 => 25u32,
+            45 => 45u32,
+            _ => return,
+        };
+        let secs = clamped * 60;
+        self.tick_timer.stop();
+        self.running.set(false);
+        self.preset_secs.set(secs);
+        self.remaining_secs.set(secs);
+        self.clear_pulse(app);
+        self.sync_ui(app);
+    }
+
+    fn toggle_run(self: &Rc<Self>, app: &AppWindow) {
+        if self.running.get() {
+            self.running.set(false);
+            self.tick_timer.stop();
+            self.sync_ui(app);
+            return;
+        }
+
+        if self.remaining_secs.get() == 0 {
+            self.remaining_secs.set(self.preset_secs.get());
+        }
+        self.clear_pulse(app);
+        self.running.set(true);
+        self.sync_ui(app);
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        self.tick_timer
+            .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                let Some(app) = weak.upgrade() else {
+                    ctrl.tick_timer.stop();
+                    return;
+                };
+                if !ctrl.running.get() {
+                    ctrl.tick_timer.stop();
+                    return;
+                }
+                let next = ctrl.remaining_secs.get().saturating_sub(1);
+                ctrl.remaining_secs.set(next);
+                if next == 0 {
+                    ctrl.running.set(false);
+                    ctrl.tick_timer.stop();
+                    ctrl.sync_ui(&app);
+                    unsafe {
+                        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(
+                            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
+                        );
+                    }
+                    ctrl.start_done_pulse(&app);
+                } else {
+                    app.set_timer_text(format_focus_mm_ss(next));
+                }
+            });
+    }
+
+    fn reset(&self, app: &AppWindow) {
+        self.tick_timer.stop();
+        self.running.set(false);
+        self.remaining_secs.set(self.preset_secs.get());
+        self.clear_pulse(app);
+        self.sync_ui(app);
+    }
 }
 
 fn format_mm_ss(secs: u32) -> SharedString {
@@ -437,6 +604,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded + Stats tab)
     let stats_ctrl = StatsController::new(cpu_bars_model, mem_bars_model);
+
+    // Live Mic privacy dot & Battery/Charging indicator (lightweight UI-thread timers)
+    let _status_ctrl = status::StatusController::start(&app);
+
+    // Passive inline Volume HUD (polls default render endpoint, no keyboard hooks)
+    VOLUME_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(VolumeUiContext {
+            weak: app.as_weak(),
+            hide_timer: Timer::default(),
+        });
+    });
+    let _volume_handle = volume::spawn_volume_monitor(|state| {
+        let _ = slint::invoke_from_event_loop(move || {
+            apply_volume_update(state);
+        });
+    });
+
+    // Collapsed pill Focus Timer (0% CPU when idle; ticks 1s only while actively running)
+    let focus_timer_ctrl = FocusTimerController::new();
+    focus_timer_ctrl.sync_ui(&app);
 
     // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
     let startup_trim_timer = Timer::default();
@@ -994,6 +1181,35 @@ fn end_active_drag(
         });
     }
 
+    // Focus Timer callbacks
+    {
+        let weak = app.as_weak();
+        let focus = focus_timer_ctrl.clone();
+        app.on_timer_select_preset(move |mins| {
+            if let Some(app) = weak.upgrade() {
+                focus.select_preset(&app, mins);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let focus = focus_timer_ctrl.clone();
+        app.on_timer_toggle_run(move || {
+            if let Some(app) = weak.upgrade() {
+                focus.toggle_run(&app);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let focus = focus_timer_ctrl.clone();
+        app.on_timer_reset(move || {
+            if let Some(app) = weak.upgrade() {
+                focus.reset(&app);
+            }
+        });
+    }
+
     // Screen Record trigger (collapses normally without SW_HIDE, waits 200ms, triggers capture)
     let record_timer = Rc::new(Timer::default());
     let trigger_screen_record = {
@@ -1113,9 +1329,13 @@ fn end_active_drag(
     app.run()?;
     share_ctrl.stop_session(None);
     win32::unregister_clipboard_listener();
+    VOLUME_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     MEDIA_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    drop(_volume_handle);
     drop(media_cmd_tx);
     Ok(())
 }
