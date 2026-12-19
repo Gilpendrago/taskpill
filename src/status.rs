@@ -1,6 +1,6 @@
 use core::mem::size_of;
 use core::ptr::{null, null_mut};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW,
 };
 
-use crate::AppWindow;
+use crate::{AppWindow, win32};
 
 // Helper macro to keep UTF-16 literals compact without runtime allocations.
 macro_rules! wide_null {
@@ -39,6 +39,8 @@ const MIC_NONPACKAGED_SUBKEY: &[u16] = &wide_null!(
 const NONPACKAGED_NAME: &str = "NonPackaged";
 const VAL_LAST_START: &[u16] = &wide_null!("LastUsedTimeStart");
 const VAL_LAST_STOP: &[u16] = &wide_null!("LastUsedTimeStop");
+
+const BANNER_DURATION: Duration = Duration::from_millis(3500);
 
 /// Checks a single microphone ConsentStore subkey for `LastUsedTimeStart > 0 && LastUsedTimeStop == 0`.
 unsafe fn subkey_has_active_mic(parent: HKEY, name_ptr: *const u16) -> bool {
@@ -141,7 +143,7 @@ fn eq_utf16_ascii(slice: &[u16], ascii: &str) -> bool {
     slice
         .iter()
         .zip(ascii.bytes())
-        .all(|(&w, b)| (w as u8).eq_ignore_ascii_case(&b) && w < 128)
+        .all(|(&w, b)| w < 128 && (w as u8).eq_ignore_ascii_case(&b))
 }
 
 /// Returns true if any packaged or non-packaged app currently holds an active microphone session.
@@ -154,7 +156,7 @@ pub fn is_mic_active() -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct PowerStatus {
     pub is_charging: bool,
-    pub battery_low: bool,
+    pub battery_percent: u8,
     pub has_battery: bool,
 }
 
@@ -167,23 +169,30 @@ pub fn read_power_status() -> Option<PowerStatus> {
     }
     let has_battery = sps.BatteryLifePercent != 255;
     let is_charging = sps.ACLineStatus == 1;
-    let battery_low = has_battery && !is_charging && sps.BatteryLifePercent <= 20;
+    let battery_percent = if has_battery {
+        sps.BatteryLifePercent.min(100)
+    } else {
+        0
+    };
     Some(PowerStatus {
         is_charging,
-        battery_low,
+        battery_percent,
         has_battery,
     })
 }
 
-/// Lightweight UI-thread controller for live mic privacy dot & battery/charging indicators.
-/// Zero background threads, zero heap allocations per poll.
+/// Lightweight UI-thread controller for live mic privacy dot & instant iPhone-style
+/// charging / low-battery Dynamic Island banners (`WM_POWERBROADCAST` + 3s fallback).
 pub struct StatusController {
     mic_timer: Timer,
     battery_timer: Timer,
-    pulse_timer: Rc<Timer>,
+    banner_timer: Rc<Timer>,
     last_mic_active: Cell<bool>,
+    last_battery_pct: Cell<Option<u8>>,
     last_battery_low: Cell<bool>,
     prev_is_charging: Cell<Option<bool>>,
+    low_banner_shown: Cell<bool>,
+    on_live_state_changed: RefCell<Option<Rc<dyn Fn(&AppWindow)>>>,
 }
 
 impl StatusController {
@@ -191,13 +200,16 @@ impl StatusController {
         let ctrl = Rc::new(Self {
             mic_timer: Timer::default(),
             battery_timer: Timer::default(),
-            pulse_timer: Rc::new(Timer::default()),
+            banner_timer: Rc::new(Timer::default()),
             last_mic_active: Cell::new(false),
+            last_battery_pct: Cell::new(None),
             last_battery_low: Cell::new(false),
             prev_is_charging: Cell::new(None),
+            low_banner_shown: Cell::new(false),
+            on_live_state_changed: RefCell::new(None),
         });
 
-        // Perform initial read immediately so dots reflect real state right away
+        // Perform initial read immediately so dots/percent reflect real state right away
         ctrl.poll_mic(app);
         ctrl.poll_battery(app);
 
@@ -230,6 +242,24 @@ impl StatusController {
         ctrl
     }
 
+    pub fn set_on_live_state_changed(&self, cb: Rc<dyn Fn(&AppWindow)>) {
+        *self.on_live_state_changed.borrow_mut() = Some(cb);
+    }
+
+    fn notify_live_changed(&self, app: &AppWindow) {
+        if let Some(cb) = self.on_live_state_changed.borrow().as_ref() {
+            cb(app);
+        }
+    }
+
+    /// Called from the fast 24ms cursor poll loop to react immediately (0ms wait)
+    /// whenever `WM_POWERBROADCAST (PBT_APMPOWERSTATUSCHANGE)` fires.
+    pub fn poll_power_dirty(self: &Rc<Self>, app: &AppWindow) {
+        if win32::take_power_dirty() {
+            self.poll_battery(app);
+        }
+    }
+
     fn poll_mic(&self, app: &AppWindow) {
         let active = is_mic_active();
         if active != self.last_mic_active.replace(active) {
@@ -237,27 +267,63 @@ impl StatusController {
         }
     }
 
-    fn poll_battery(&self, app: &AppWindow) {
+    fn trigger_banner(self: &Rc<Self>, app: &AppWindow, charging: bool) {
+        app.set_charging_banner_active(charging);
+        app.set_low_battery_banner_active(!charging);
+        self.notify_live_changed(app);
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        self.banner_timer
+            .start(TimerMode::SingleShot, BANNER_DURATION, move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_charging_banner_active(false);
+                    app.set_low_battery_banner_active(false);
+                    ctrl.notify_live_changed(&app);
+                }
+            });
+    }
+
+    fn poll_battery(self: &Rc<Self>, app: &AppWindow) {
         let Some(status) = read_power_status() else {
             return;
         };
 
-        let low = status.has_battery && status.battery_low;
+        if !status.has_battery {
+            if self.last_battery_low.replace(false) {
+                app.set_battery_low(false);
+            }
+            self.prev_is_charging.set(Some(status.is_charging));
+            return;
+        }
+
+        if self.last_battery_pct.replace(Some(status.battery_percent))
+            != Some(status.battery_percent)
+        {
+            app.set_battery_percent(status.battery_percent as i32);
+        }
+
+        let low = !status.is_charging && status.battery_percent <= 20;
         if low != self.last_battery_low.replace(low) {
             app.set_battery_low(low);
         }
 
-        let prev = self.prev_is_charging.replace(Some(status.is_charging));
-        // Rising-edge detection only: do not pulse on startup, only when charger is newly plugged in
-        if status.has_battery && prev == Some(false) && status.is_charging {
-            app.set_charging_pulse(true);
-            let weak = app.as_weak();
-            self.pulse_timer
-                .start(TimerMode::SingleShot, Duration::from_secs(3), move || {
-                    if let Some(app) = weak.upgrade() {
-                        app.set_charging_pulse(false);
-                    }
-                });
+        let prev_charging = self.prev_is_charging.replace(Some(status.is_charging));
+
+        // Reset low-battery one-shot when plugged in or charged above 20%
+        if status.is_charging || status.battery_percent > 20 {
+            self.low_banner_shown.set(false);
+        }
+
+        // Instant rising-edge charging banner (charger newly plugged in)
+        if prev_charging == Some(false) && status.is_charging {
+            self.trigger_banner(app, true);
+            return;
+        }
+
+        // One-shot "Low Battery" banner when battery drops to <= 20% while unplugged
+        if low && !self.low_banner_shown.replace(true) {
+            self.trigger_banner(app, false);
         }
     }
 }

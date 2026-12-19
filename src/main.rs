@@ -64,11 +64,32 @@ struct MediaUiContext {
 struct VolumeUiContext {
     weak: slint::Weak<AppWindow>,
     hide_timer: Timer,
+    bounce_timer: Timer,
+    wide_shrink_deadline: Rc<Cell<Option<Instant>>>,
+    is_dragging: Rc<Cell<bool>>,
+    region_is_collapsed: Rc<Cell<bool>>,
+    region_mode: Rc<Cell<win32::HitRegionMode>>,
 }
 
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
     static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
+}
+
+fn expand_region_for_live_activity(
+    app: &AppWindow,
+    is_dragging: &Cell<bool>,
+    region_is_collapsed: &Cell<bool>,
+    region_mode: &Cell<win32::HitRegionMode>,
+    wide_shrink_deadline: &Cell<Option<Instant>>,
+) {
+    wide_shrink_deadline.set(None);
+    if !app.get_is_expanded() && !is_dragging.get() && region_is_collapsed.get() {
+        if region_mode.get() != win32::HitRegionMode::WidePill {
+            win32::set_hit_region_mode(app.window(), win32::HitRegionMode::WidePill);
+            region_mode.set(win32::HitRegionMode::WidePill);
+        }
+    }
 }
 
 fn apply_volume_update(state: volume::VolumeState) {
@@ -84,6 +105,24 @@ fn apply_volume_update(state: volume::VolumeState) {
         app.set_volume_percent(state.percent as i32);
         app.set_volume_muted(state.muted);
         app.set_volume_hud_active(true);
+        app.set_volume_bounce(true);
+
+        // Immediately switch hit region to WidePill so the expanding morph is never clipped
+        expand_region_for_live_activity(
+            &app,
+            &ctx.is_dragging,
+            &ctx.region_is_collapsed,
+            &ctx.region_mode,
+            &ctx.wide_shrink_deadline,
+        );
+
+        let weak_bounce = app.as_weak();
+        ctx.bounce_timer
+            .start(TimerMode::SingleShot, Duration::from_millis(130), move || {
+                if let Some(app) = weak_bounce.upgrade() {
+                    app.set_volume_bounce(false);
+                }
+            });
 
         let weak = app.as_weak();
         ctx.hide_timer
@@ -108,6 +147,7 @@ struct FocusTimerController {
     pulse_steps_left: Cell<u8>,
     tick_timer: Timer,
     pulse_timer: Timer,
+    on_live_state_changed: RefCell<Option<Rc<dyn Fn(&AppWindow)>>>,
 }
 
 impl FocusTimerController {
@@ -119,17 +159,38 @@ impl FocusTimerController {
             pulse_steps_left: Cell::new(0),
             tick_timer: Timer::default(),
             pulse_timer: Timer::default(),
+            on_live_state_changed: RefCell::new(None),
         })
+    }
+
+    fn set_on_live_state_changed(&self, cb: Rc<dyn Fn(&AppWindow)>) {
+        *self.on_live_state_changed.borrow_mut() = Some(cb);
+    }
+
+    fn notify_live_changed(&self, app: &AppWindow) {
+        if let Some(cb) = self.on_live_state_changed.borrow().as_ref() {
+            cb(app);
+        }
     }
 
     fn sync_ui(&self, app: &AppWindow) {
         let preset = self.preset_secs.get();
         let rem = self.remaining_secs.get();
         let running = self.running.get();
+        let progress = if preset > 0 {
+            (rem as f32 / preset as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         app.set_timer_preset_mins((preset / 60) as i32);
         app.set_timer_text(format_focus_mm_ss(rem));
+        app.set_timer_progress(progress);
         app.set_timer_running(running);
-        app.set_timer_badge_visible(running || (rem > 0 && rem < preset));
+        let badge_visible = running || (rem > 0 && rem < preset);
+        app.set_timer_badge_visible(badge_visible);
+        if badge_visible {
+            self.notify_live_changed(app);
+        }
     }
 
     fn clear_pulse(&self, app: &AppWindow) {
@@ -160,13 +221,8 @@ impl FocusTimerController {
             });
     }
 
-    fn select_preset(&self, app: &AppWindow, mins: i32) {
-        let clamped = match mins {
-            15 => 15u32,
-            25 => 25u32,
-            45 => 45u32,
-            _ => return,
-        };
+    fn set_duration_minutes(&self, app: &AppWindow, mins: i32) {
+        let clamped = mins.clamp(1, 120) as u32;
         let secs = clamped * 60;
         self.tick_timer.stop();
         self.running.set(false);
@@ -174,6 +230,18 @@ impl FocusTimerController {
         self.remaining_secs.set(secs);
         self.clear_pulse(app);
         self.sync_ui(app);
+    }
+
+    fn select_preset(&self, app: &AppWindow, mins: i32) {
+        match mins {
+            5 | 15 | 25 | 45 => self.set_duration_minutes(app, mins),
+            _ => {}
+        }
+    }
+
+    fn adjust_minutes(&self, app: &AppWindow, delta: i32) {
+        let cur_mins = self.remaining_secs.get().div_ceil(60).max(1) as i32;
+        self.set_duration_minutes(app, cur_mins + delta);
     }
 
     fn toggle_run(self: &Rc<Self>, app: &AppWindow) {
@@ -205,6 +273,7 @@ impl FocusTimerController {
                 }
                 let next = ctrl.remaining_secs.get().saturating_sub(1);
                 ctrl.remaining_secs.set(next);
+                let preset = ctrl.preset_secs.get();
                 if next == 0 {
                     ctrl.running.set(false);
                     ctrl.tick_timer.stop();
@@ -217,6 +286,12 @@ impl FocusTimerController {
                     ctrl.start_done_pulse(&app);
                 } else {
                     app.set_timer_text(format_focus_mm_ss(next));
+                    let progress = if preset > 0 {
+                        (next as f32 / preset as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    app.set_timer_progress(progress);
                 }
             });
     }
@@ -569,8 +644,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_dragging = Rc::new(Cell::new(false));
     let drag_offset = Rc::new(Cell::new((0i32, 0i32)));
     let region_is_collapsed = Rc::new(Cell::new(true));
+    let region_mode = Rc::new(Cell::new(win32::HitRegionMode::CompactPill));
     let leave_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let region_shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let wide_shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
     // Gated collapsed-pill waveform timer (paused whenever paused, expanded, or hidden)
     let wave_timer = Rc::new(Timer::default());
@@ -605,14 +682,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded + Stats tab)
     let stats_ctrl = StatsController::new(cpu_bars_model, mem_bars_model);
 
-    // Live Mic privacy dot & Battery/Charging indicator (lightweight UI-thread timers)
-    let _status_ctrl = status::StatusController::start(&app);
+    // Live Mic privacy dot & instant iPhone-style Charging/Low-Battery Dynamic Banners
+    let status_ctrl = status::StatusController::start(&app);
+    {
+        let is_dragging = is_dragging.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        status_ctrl.set_on_live_state_changed(Rc::new(move |app| {
+            if app.get_pill_live_wide() {
+                expand_region_for_live_activity(
+                    app,
+                    &is_dragging,
+                    &region_is_collapsed,
+                    &region_mode,
+                    &wide_shrink_deadline,
+                );
+            }
+        }));
+    }
 
-    // Passive inline Volume HUD (polls default render endpoint, no keyboard hooks)
+    // Passive instant Volume HUD (COM IAudioEndpointVolumeCallback + 35ms fallback, no keyboard hooks)
     VOLUME_UI_CTX.with(|cell| {
         *cell.borrow_mut() = Some(VolumeUiContext {
             weak: app.as_weak(),
             hide_timer: Timer::default(),
+            bounce_timer: Timer::default(),
+            wide_shrink_deadline: wide_shrink_deadline.clone(),
+            is_dragging: is_dragging.clone(),
+            region_is_collapsed: region_is_collapsed.clone(),
+            region_mode: region_mode.clone(),
         });
     });
     let _volume_handle = volume::spawn_volume_monitor(|state| {
@@ -623,6 +722,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Collapsed pill Focus Timer (0% CPU when idle; ticks 1s only while actively running)
     let focus_timer_ctrl = FocusTimerController::new();
+    {
+        let is_dragging = is_dragging.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        focus_timer_ctrl.set_on_live_state_changed(Rc::new(move |app| {
+            expand_region_for_live_activity(
+                app,
+                &is_dragging,
+                &region_is_collapsed,
+                &region_mode,
+                &wide_shrink_deadline,
+            );
+        }));
+    }
     focus_timer_ctrl.sync_ui(&app);
 
     // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
@@ -648,14 +762,23 @@ fn end_active_drag(
     drag_timer: &Timer,
     leave_deadline: &Cell<Option<Instant>>,
     region_is_collapsed: &Cell<bool>,
+    region_mode: &Cell<win32::HitRegionMode>,
+    wide_shrink_deadline: &Cell<Option<Instant>>,
 ) {
     is_dragging.set(false);
     win32::set_drag_active(false);
     drag_timer.stop();
     app.set_is_dragging(false);
     leave_deadline.set(None);
+    wide_shrink_deadline.set(None);
     if !app.get_is_expanded() && !region_is_collapsed.get() {
-        win32::set_collapsed_hit_region(app.window(), true);
+        let mode = if app.get_pill_live_wide() {
+            win32::HitRegionMode::WidePill
+        } else {
+            win32::HitRegionMode::CompactPill
+        };
+        win32::set_hit_region_mode(app.window(), mode);
+        region_mode.set(mode);
         region_is_collapsed.set(true);
     }
 }
@@ -670,8 +793,10 @@ fn end_active_drag(
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
         let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
 
@@ -686,9 +811,11 @@ fn end_active_drag(
                 win32::set_drag_active(true);
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
+                wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
                 if region_is_collapsed.get() {
                     win32::clear_hit_region(app.window());
+                    region_mode.set(win32::HitRegionMode::Full);
                     region_is_collapsed.set(false);
                 }
                 app.set_is_dragging(true);
@@ -698,7 +825,9 @@ fn end_active_drag(
                 let is_dragging_drag = is_dragging.clone();
                 let drag_offset_drag = drag_offset.clone();
                 let region_is_collapsed_drag = region_is_collapsed.clone();
+                let region_mode_drag = region_mode.clone();
                 let leave_deadline_drag = leave_deadline.clone();
+                let wide_shrink_deadline_drag = wide_shrink_deadline.clone();
                 let drag_timer_inner = drag_timer.clone();
 
                 drag_timer.start(TimerMode::Repeated, Duration::from_millis(10), move || {
@@ -719,6 +848,8 @@ fn end_active_drag(
                             &drag_timer_inner,
                             &leave_deadline_drag,
                             &region_is_collapsed_drag,
+                            &region_mode_drag,
+                            &wide_shrink_deadline_drag,
                         );
                         return;
                     }
@@ -741,6 +872,8 @@ fn end_active_drag(
         let drag_timer = drag_timer.clone();
         let leave_deadline = leave_deadline.clone();
         let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
 
         app.on_end_drag(move || {
             let Some(app) = weak.upgrade() else {
@@ -755,6 +888,8 @@ fn end_active_drag(
                     &drag_timer,
                     &leave_deadline,
                     &region_is_collapsed,
+                    &region_mode,
+                    &wide_shrink_deadline,
                 );
             }
         });
@@ -770,11 +905,14 @@ fn end_active_drag(
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
         let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
+        let status_ctrl = status_ctrl.clone();
         let shelf_ctrl = shelf_ctrl.clone();
         let clipboard_ctrl = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
@@ -791,12 +929,14 @@ fn end_active_drag(
                     anchor.set(init_anchor);
                     configured.set(true);
                     region_is_collapsed.set(true);
+                    region_mode.set(win32::HitRegionMode::CompactPill);
                 } else {
                     return;
                 }
             }
             clipboard_ctrl.poll_dirty_update();
             shelf_ctrl.poll_dirty_update(&app);
+            status_ctrl.poll_power_dirty(&app);
             if !app.get_is_notch_visible() {
                 is_dragging.set(false);
                 win32::set_drag_active(false);
@@ -807,6 +947,7 @@ fn end_active_drag(
                 app.set_is_shelf_drop_hover(false);
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
+                wide_shrink_deadline.set(None);
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
                 stats_ctrl.sync(&app);
                 clipboard_ctrl.sync_timer(&app);
@@ -831,6 +972,7 @@ fn end_active_drag(
             if is_dragging.get() {
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
+                wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
                 external_drag.set(false);
                 app.set_is_shelf_drop_hover(false);
@@ -842,6 +984,8 @@ fn end_active_drag(
                         &drag_timer,
                         &leave_deadline,
                         &region_is_collapsed,
+                        &region_mode,
+                        &wide_shrink_deadline,
                     );
                 } else {
                     let (ox, oy) = drag_offset.get();
@@ -859,8 +1003,9 @@ fn end_active_drag(
             let was_lbutton_down = prev_lbutton_down.replace(lbutton_down);
 
             let (ax, ay) = anchor.get();
+            let want_wide = app.get_pill_live_wide();
             let Some((collapsed_rect, expanded_rect)) =
-                win32::notch_hitboxes(app.window(), ax, ay)
+                win32::notch_hitboxes(app.window(), ax, ay, want_wide)
             else {
                 return;
             };
@@ -882,9 +1027,11 @@ fn end_active_drag(
 
             if app.get_is_expanded() {
                 region_shrink_deadline.set(None);
+                wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
                 if region_is_collapsed.get() {
                     win32::clear_hit_region(app.window());
+                    region_mode.set(win32::HitRegionMode::Full);
                     region_is_collapsed.set(false);
                 }
 
@@ -926,9 +1073,11 @@ fn end_active_drag(
 
                 if collapsed_rect.contains(cx, cy) {
                     region_shrink_deadline.set(None);
+                    wide_shrink_deadline.set(None);
                     collapse_trim_timer.stop();
                     if region_is_collapsed.get() {
-                        win32::set_collapsed_hit_region(app.window(), false);
+                        win32::clear_hit_region(app.window());
+                        region_mode.set(win32::HitRegionMode::Full);
                         region_is_collapsed.set(false);
                     }
                     if external_drag.get() {
@@ -947,9 +1096,39 @@ fn end_active_drag(
                         if let Some(deadline) = region_shrink_deadline.get() {
                             if now >= deadline {
                                 region_shrink_deadline.set(None);
-                                win32::set_collapsed_hit_region(app.window(), true);
+                                wide_shrink_deadline.set(None);
+                                let mode = if want_wide {
+                                    win32::HitRegionMode::WidePill
+                                } else {
+                                    win32::HitRegionMode::CompactPill
+                                };
+                                win32::set_hit_region_mode(app.window(), mode);
+                                region_mode.set(mode);
                                 region_is_collapsed.set(true);
                             }
+                        }
+                    } else if want_wide {
+                        // Live activity active while collapsed -> immediately widen region
+                        wide_shrink_deadline.set(None);
+                        if region_mode.get() != win32::HitRegionMode::WidePill {
+                            win32::set_hit_region_mode(app.window(), win32::HitRegionMode::WidePill);
+                            region_mode.set(win32::HitRegionMode::WidePill);
+                        }
+                    } else if region_mode.get() == win32::HitRegionMode::WidePill {
+                        // All live activities ended -> wait ~320ms (after 280ms shrink morph) before shrinking region
+                        match wide_shrink_deadline.get() {
+                            None => {
+                                wide_shrink_deadline.set(Some(now + Duration::from_millis(320)));
+                            }
+                            Some(deadline) if now >= deadline => {
+                                wide_shrink_deadline.set(None);
+                                win32::set_hit_region_mode(
+                                    app.window(),
+                                    win32::HitRegionMode::CompactPill,
+                                );
+                                region_mode.set(win32::HitRegionMode::CompactPill);
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
@@ -1181,13 +1360,31 @@ fn end_active_drag(
         });
     }
 
-    // Focus Timer callbacks
+    // Focus Timer callbacks (click/drag only — zero keyboard focus stealing)
     {
         let weak = app.as_weak();
         let focus = focus_timer_ctrl.clone();
         app.on_timer_select_preset(move |mins| {
             if let Some(app) = weak.upgrade() {
                 focus.select_preset(&app, mins);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let focus = focus_timer_ctrl.clone();
+        app.on_timer_adjust_mins(move |delta| {
+            if let Some(app) = weak.upgrade() {
+                focus.adjust_minutes(&app, delta);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let focus = focus_timer_ctrl.clone();
+        app.on_timer_set_mins(move |mins| {
+            if let Some(app) = weak.upgrade() {
+                focus.set_duration_minutes(&app, mins);
             }
         });
     }
@@ -1261,8 +1458,10 @@ fn end_active_drag(
         let anchor = anchor.clone();
         let is_dragging = is_dragging.clone();
         let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
@@ -1306,12 +1505,17 @@ fn end_active_drag(
                         app.set_is_dragging(false);
                         leave_deadline.set(None);
                         region_shrink_deadline.set(None);
+                        wide_shrink_deadline.set(None);
                         app.set_is_expanded(false);
                         app.set_is_notch_visible(next_vis);
 
                         win32::set_window_visible(app.window(), next_vis);
                         if !next_vis && !region_is_collapsed.get() {
-                            win32::set_collapsed_hit_region(app.window(), true);
+                            win32::set_hit_region_mode(
+                                app.window(),
+                                win32::HitRegionMode::CompactPill,
+                            );
+                            region_mode.set(win32::HitRegionMode::CompactPill);
                             region_is_collapsed.set(true);
                         }
                         if was_expanded {

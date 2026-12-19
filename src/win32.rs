@@ -56,10 +56,14 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub const WINDOW_W: f64 = 580.0;
 pub const WINDOW_H: f64 = 330.0;
 
-const COLLAPSED_PILL_W: f64 = 220.0;
-const COLLAPSED_PILL_H: f64 = 36.0;
-const COLLAPSED_REGION_W: f64 = 240.0;
-const COLLAPSED_REGION_H: f64 = 48.0;
+const COLLAPSED_PILL_W: f64 = 188.0;
+const COLLAPSED_PILL_H: f64 = 34.0;
+const COLLAPSED_REGION_W: f64 = 208.0;
+const COLLAPSED_REGION_H: f64 = 46.0;
+const WIDE_PILL_W: f64 = 284.0;
+const WIDE_PILL_H: f64 = 40.0;
+const WIDE_REGION_W: f64 = 304.0;
+const WIDE_REGION_H: f64 = 52.0;
 const EXPANDED_CARD_W: f64 = 560.0;
 const EXPANDED_CARD_H: f64 = 310.0;
 
@@ -175,12 +179,19 @@ static DRAG_RELEASED_SIGNAL: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELF_DIRTY: AtomicBool = AtomicBool::new(false);
+static POWER_DIRTY: AtomicBool = AtomicBool::new(false);
 static DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMPOWERSTATUSCHANGE_FLAG: usize = 0x000A;
 const MK_LBUTTON_FLAG: usize = 0x0001;
+
+pub fn take_power_dirty() -> bool {
+    POWER_DIRTY.swap(false, Ordering::AcqRel)
+}
 
 pub fn set_drag_active(active: bool) {
     DRAG_RELEASED_SIGNAL.store(false, Ordering::Release);
@@ -234,6 +245,17 @@ unsafe extern "system" fn notch_wndproc(
         WM_CLIPBOARDUPDATE => {
             CLIPBOARD_DIRTY.store(true, Ordering::Release);
             0
+        }
+        WM_POWERBROADCAST_MSG if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG => {
+            POWER_DIRTY.store(true, Ordering::Release);
+            let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                1
+            }
         }
         WM_DROPFILES => {
             let hdrop = wparam as HDROP;
@@ -404,22 +426,40 @@ pub fn position_window(window: &slint::Window, anchor_x: i32, anchor_y: i32) {
     });
 }
 
-/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = collapsed, 2 = full/cleared`)
+/// Discrete Win32 `SetWindowRgn` states so `SetWindowRgn` is never called per-frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HitRegionMode {
+    CompactPill = 1,
+    Full = 2,
+    WidePill = 3,
+}
+
+/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = compact, 2 = full, 3 = wide`)
 /// so `SetWindowRgn` is strictly invoked only on actual state transitions.
 static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
 
 /// Clears the hit-test region so the full `580x330` transparent window accepts input.
 pub fn clear_hit_region(window: &slint::Window) {
-    set_collapsed_hit_region(window, false);
+    set_hit_region_mode(window, HitRegionMode::Full);
 }
 
-/// Restricts the hit-testable Win32 window region to the `240x48` collapsed
-/// pill box (without resizing the `580x330` OpenGL surface or using `WS_EX_LAYERED`)
-/// so empty transparent space around the pill is natively click-through.
-/// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates so
-/// toggling never flashes a blank OS frame or balloons DWM/OpenGL staging memory.
+/// Backwards-compatible helper mapping `true -> CompactPill`, `false -> Full`.
 pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
-    let target_state = if collapsed_only { 1 } else { 2 };
+    set_hit_region_mode(
+        window,
+        if collapsed_only {
+            HitRegionMode::CompactPill
+        } else {
+            HitRegionMode::Full
+        },
+    );
+}
+
+/// Applies a discrete hit-test region (`CompactPill` ~208x46, `WidePill` ~304x52, or `Full`).
+/// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates.
+pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
+    let target_state = mode as u8;
     if HIT_REGION_STATE.load(Ordering::Relaxed) == target_state {
         return;
     }
@@ -430,40 +470,54 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
         };
 
         unsafe {
-            if collapsed_only {
-                let scale = winit_win.scale_factor();
-                let win_w = (WINDOW_W * scale).round() as i32;
-                let reg_w = (COLLAPSED_REGION_W * scale).round() as i32;
-                let reg_h = (COLLAPSED_REGION_H * scale).round() as i32;
-                let left = (win_w - reg_w) / 2;
-                let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
-                if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 0) == 0 {
-                    DeleteObject(rgn);
-                } else {
-                    HIT_REGION_STATE.store(1, Ordering::Relaxed);
+            match mode {
+                HitRegionMode::CompactPill | HitRegionMode::WidePill => {
+                    let scale = winit_win.scale_factor();
+                    let win_w = (WINDOW_W * scale).round() as i32;
+                    let (rw, rh) = if mode == HitRegionMode::WidePill {
+                        (WIDE_REGION_W, WIDE_REGION_H)
+                    } else {
+                        (COLLAPSED_REGION_W, COLLAPSED_REGION_H)
+                    };
+                    let reg_w = (rw * scale).round() as i32;
+                    let reg_h = (rh * scale).round() as i32;
+                    let left = (win_w - reg_w) / 2;
+                    let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
+                    if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 0) == 0 {
+                        DeleteObject(rgn);
+                    } else {
+                        HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                    }
                 }
-            } else {
-                SetWindowRgn(hwnd, null_mut(), 0);
-                HIT_REGION_STATE.store(2, Ordering::Relaxed);
+                HitRegionMode::Full => {
+                    SetWindowRgn(hwnd, null_mut(), 0);
+                    HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                }
             }
         }
     });
 }
 
 /// Computes the exact physical-pixel hitboxes centered at `(anchor_x, anchor_y)`
-/// for the collapsed pill (`220x36` + ~6px pad) and expanded card (`560x310` + ~10px pad).
+/// for the collapsed pill (compact `188x34` or wide `284x40`, + ~6px pad) and expanded card (`560x310` + ~10px pad).
 pub fn notch_hitboxes(
     window: &slint::Window,
     anchor_x: i32,
     anchor_y: i32,
+    wide_pill: bool,
 ) -> Option<(ScreenRect, ScreenRect)> {
     window.with_winit_window(|winit_win| {
         let scale = winit_win.scale_factor();
         let work = work_area_at_point(anchor_x, anchor_y, false);
         let card_top = anchor_y + (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
 
-        let pill_w = (COLLAPSED_PILL_W * scale).round() as i32;
-        let pill_h = (COLLAPSED_PILL_H * scale).round() as i32;
+        let (pw, ph) = if wide_pill {
+            (WIDE_PILL_W, WIDE_PILL_H)
+        } else {
+            (COLLAPSED_PILL_W, COLLAPSED_PILL_H)
+        };
+        let pill_w = (pw * scale).round() as i32;
+        let pill_h = (ph * scale).round() as i32;
         let pill_pad = (COLLAPSED_HITBOX_PAD * scale).round() as i32;
         let pill_left = anchor_x - pill_w / 2;
         let collapsed_rect = ScreenRect {
