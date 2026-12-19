@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod config;
 mod media;
 mod share;
 mod shelf;
@@ -84,6 +85,9 @@ fn expand_region_for_live_activity(
     wide_shrink_deadline: &Cell<Option<Instant>>,
 ) {
     wide_shrink_deadline.set(None);
+    if app.get_fullscreen_hidden() {
+        return;
+    }
     if !app.get_is_expanded() && !is_dragging.get() && region_is_collapsed.get() {
         if region_mode.get() != win32::HitRegionMode::WidePill {
             win32::set_hit_region_mode(app.window(), win32::HitRegionMode::WidePill);
@@ -433,8 +437,10 @@ fn apply_media_update(update: MediaUpdate) {
 }
 
 fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32>>) {
-    let should_animate =
-        app.get_is_playing() && !app.get_is_expanded() && app.get_is_notch_visible();
+    let should_animate = app.get_is_playing()
+        && !app.get_is_expanded()
+        && app.get_is_notch_visible()
+        && !app.get_fullscreen_hidden();
     if should_animate {
         if !wave_timer.running() {
             let weak = app.as_weak();
@@ -443,7 +449,11 @@ fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32
                 let Some(app) = weak.upgrade() else {
                     return;
                 };
-                if !app.get_is_playing() || app.get_is_expanded() || !app.get_is_notch_visible() {
+                if !app.get_is_playing()
+                    || app.get_is_expanded()
+                    || !app.get_is_notch_visible()
+                    || app.get_fullscreen_hidden()
+                {
                     return;
                 }
                 let t = phase.get() + 0.24;
@@ -620,6 +630,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = AppWindow::new()?;
 
+    // Load persistent config (%LOCALAPPDATA%\notchrs\config.json) and apply saved theme before first paint
+    let config_state = Rc::new(RefCell::new(config::load_config()));
+    app.set_is_glass_theme(config_state.borrow().is_glass());
+    let fullscreen_auto_hide = Rc::new(Cell::new(config_state.borrow().fullscreen_auto_hide));
+
     // Live Drag-and-Drop Shelf File Tray controller (zero file-content reads, persisted in shelf.txt)
     let shelf_ctrl = ShelfController::new(&app);
 
@@ -758,6 +773,8 @@ fn should_end_active_drag() -> bool {
 
 fn end_active_drag(
     app: &AppWindow,
+    anchor: &Cell<(i32, i32)>,
+    config_state: &RefCell<config::AppConfig>,
     is_dragging: &Cell<bool>,
     drag_timer: &Timer,
     leave_deadline: &Cell<Option<Instant>>,
@@ -771,7 +788,7 @@ fn end_active_drag(
     app.set_is_dragging(false);
     leave_deadline.set(None);
     wide_shrink_deadline.set(None);
-    if !app.get_is_expanded() && !region_is_collapsed.get() {
+    if !app.get_is_expanded() && !app.get_fullscreen_hidden() && !region_is_collapsed.get() {
         let mode = if app.get_pill_live_wide() {
             win32::HitRegionMode::WidePill
         } else {
@@ -781,6 +798,12 @@ fn end_active_drag(
         region_mode.set(mode);
         region_is_collapsed.set(true);
     }
+    let (ax, ay) = anchor.get();
+    let (tx, ty) = win32::anchor_to_window_top_left(app.window(), ax, ay);
+    let mut cfg = config_state.borrow_mut();
+    cfg.x = Some(tx);
+    cfg.y = Some(ty);
+    config::save_config(&cfg);
 }
 
     // Fast global drag timer (~10ms) driven by Win32 GetCursorPos;
@@ -799,11 +822,15 @@ fn end_active_drag(
         let wide_shrink_deadline = wide_shrink_deadline.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
+        let config_state = config_state.clone();
 
         app.on_start_drag(move || {
             let Some(app) = weak.upgrade() else {
                 return;
             };
+            if app.get_fullscreen_hidden() {
+                return;
+            }
             if let Some((cx, cy)) = win32::cursor_pos() {
                 let (ax, ay) = anchor.get();
                 drag_offset.set((cx - ax, cy - ay));
@@ -822,6 +849,7 @@ fn end_active_drag(
 
                 let weak_drag = app.as_weak();
                 let anchor_drag = anchor.clone();
+                let config_state_drag = config_state.clone();
                 let is_dragging_drag = is_dragging.clone();
                 let drag_offset_drag = drag_offset.clone();
                 let region_is_collapsed_drag = region_is_collapsed.clone();
@@ -844,6 +872,8 @@ fn end_active_drag(
                     if should_end_active_drag() {
                         end_active_drag(
                             &app,
+                            &anchor_drag,
+                            &config_state_drag,
                             &is_dragging_drag,
                             &drag_timer_inner,
                             &leave_deadline_drag,
@@ -868,6 +898,8 @@ fn end_active_drag(
     }
     {
         let weak = app.as_weak();
+        let anchor = anchor.clone();
+        let config_state = config_state.clone();
         let is_dragging = is_dragging.clone();
         let drag_timer = drag_timer.clone();
         let leave_deadline = leave_deadline.clone();
@@ -884,6 +916,8 @@ fn end_active_drag(
             if is_dragging.get() {
                 end_active_drag(
                     &app,
+                    &anchor,
+                    &config_state,
                     &is_dragging,
                     &drag_timer,
                     &leave_deadline,
@@ -902,6 +936,7 @@ fn end_active_drag(
         let weak = app.as_weak();
         let configured = configured.clone();
         let anchor = anchor.clone();
+        let config_state = config_state.clone();
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
         let region_is_collapsed = region_is_collapsed.clone();
@@ -925,7 +960,16 @@ fn end_active_drag(
                 return;
             };
             if !configured.get() {
-                if let Some(init_anchor) = win32::try_configure_floating_window(app.window()) {
+                let saved_top_left = {
+                    let cfg = config_state.borrow();
+                    match (cfg.x, cfg.y) {
+                        (Some(sx), Some(sy)) => Some((sx, sy)),
+                        _ => None,
+                    }
+                };
+                if let Some(init_anchor) =
+                    win32::try_configure_floating_window(app.window(), saved_top_left)
+                {
                     anchor.set(init_anchor);
                     configured.set(true);
                     region_is_collapsed.set(true);
@@ -951,6 +995,17 @@ fn end_active_drag(
                 sync_wave_timer(&app, &wave_timer, &wave_phase);
                 stats_ctrl.sync(&app);
                 clipboard_ctrl.sync_timer(&app);
+                return;
+            }
+
+            // Pause hover-to-expand and drag-over auto-expand completely while fullscreen-hidden
+            if app.get_fullscreen_hidden() {
+                external_drag.set(false);
+                prev_lbutton_down.set(false);
+                app.set_is_shelf_drop_hover(false);
+                leave_deadline.set(None);
+                region_shrink_deadline.set(None);
+                wide_shrink_deadline.set(None);
                 return;
             }
 
@@ -980,6 +1035,8 @@ fn end_active_drag(
                 if should_end_active_drag() {
                     end_active_drag(
                         &app,
+                        &anchor,
+                        &config_state,
                         &is_dragging,
                         &drag_timer,
                         &leave_deadline,
@@ -1132,6 +1189,134 @@ fn end_active_drag(
                         }
                     }
                 }
+            }
+        });
+    }
+
+    // Zero-flicker Fullscreen & Game Auto-Hide helpers (NO SW_HIDE / SW_SHOW)
+    let fullscreen_hide_rgn_timer = Rc::new(Timer::default());
+    let enter_fullscreen_hide = {
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let is_dragging = is_dragging.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let external_drag = external_drag.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+
+        Rc::new(move |app: &AppWindow| {
+            if app.get_fullscreen_hidden() {
+                return;
+            }
+            let was_expanded = app.get_is_expanded();
+            leave_deadline.set(None);
+            region_shrink_deadline.set(None);
+            wide_shrink_deadline.set(None);
+            external_drag.set(false);
+            app.set_is_shelf_drop_hover(false);
+            app.set_is_expanded(false);
+            app.set_fullscreen_hidden(true);
+            sync_wave_timer(app, &wave_timer, &wave_phase);
+            stats_ctrl.sync(app);
+            clipboard_ctrl.sync_timer(app);
+            if was_expanded {
+                schedule_collapse_trim(&collapse_trim_timer);
+            }
+
+            let weak_rgn = app.as_weak();
+            let is_dragging_rgn = is_dragging.clone();
+            let region_is_collapsed_rgn = region_is_collapsed.clone();
+            let region_mode_rgn = region_mode.clone();
+            fullscreen_hide_rgn_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(230),
+                move || {
+                    let Some(app) = weak_rgn.upgrade() else {
+                        return;
+                    };
+                    if app.get_fullscreen_hidden() && !is_dragging_rgn.get() {
+                        win32::set_hit_region_mode(app.window(), win32::HitRegionMode::Hidden);
+                        region_mode_rgn.set(win32::HitRegionMode::Hidden);
+                        region_is_collapsed_rgn.set(true);
+                    }
+                },
+            );
+        })
+    };
+
+    let exit_fullscreen_hide = {
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+
+        Rc::new(move |app: &AppWindow| {
+            fullscreen_hide_rgn_timer.stop();
+            if !app.get_fullscreen_hidden()
+                && region_mode.get() != win32::HitRegionMode::Hidden
+            {
+                return;
+            }
+            let mode = if app.get_pill_live_wide() {
+                win32::HitRegionMode::WidePill
+            } else {
+                win32::HitRegionMode::CompactPill
+            };
+            win32::set_hit_region_mode(app.window(), mode);
+            region_mode.set(mode);
+            region_is_collapsed.set(true);
+            leave_deadline.set(None);
+            region_shrink_deadline.set(None);
+            wide_shrink_deadline.set(None);
+            app.set_fullscreen_hidden(false);
+            sync_wave_timer(app, &wave_timer, &wave_phase);
+            stats_ctrl.sync(app);
+            clipboard_ctrl.sync_timer(app);
+        })
+    };
+
+    // Lightweight 500ms Fullscreen Detector (zero CPU impact, paused while actively dragging)
+    let fullscreen_poll_timer = Timer::default();
+    {
+        let weak = app.as_weak();
+        let configured = configured.clone();
+        let is_dragging = is_dragging.clone();
+        let fullscreen_auto_hide = fullscreen_auto_hide.clone();
+        let shelf_ctrl = shelf_ctrl.clone();
+        let enter_fs = enter_fullscreen_hide.clone();
+        let exit_fs = exit_fullscreen_hide.clone();
+
+        fullscreen_poll_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if !configured.get()
+                || is_dragging.get()
+                || shelf_ctrl.is_drag_out_active()
+                || !app.get_is_notch_visible()
+            {
+                return;
+            }
+            if !fullscreen_auto_hide.get() {
+                exit_fs(&app);
+                return;
+            }
+            if win32::is_fullscreen_app_active(app.window()) {
+                enter_fs(&app);
+            } else {
+                exit_fs(&app);
             }
         });
     }
@@ -1345,9 +1530,14 @@ fn end_active_drag(
     }
     {
         let weak = app.as_weak();
+        let config_state = config_state.clone();
         app.on_toggle_theme(move || {
             if let Some(app) = weak.upgrade() {
-                app.set_is_glass_theme(!app.get_is_glass_theme());
+                let next_glass = !app.get_is_glass_theme();
+                app.set_is_glass_theme(next_glass);
+                let mut cfg = config_state.borrow_mut();
+                cfg.set_glass(next_glass);
+                config::save_config(&cfg);
             }
         });
     }
@@ -1444,18 +1634,25 @@ fn end_active_drag(
     }
 
     // System tray setup & MenuEvent polling timer
-    let tray_state = tray::create_tray()?;
+    let tray_state = tray::create_tray(fullscreen_auto_hide.get())?;
     let tray_timer = Timer::default();
     {
         let weak = app.as_weak();
         let toggle_vis_id = tray_state.toggle_visibility_id.clone();
         let switch_theme_id = tray_state.switch_theme_id.clone();
         let screen_record_id = tray_state.screen_record_id.clone();
+        let fullscreen_auto_hide_item = tray_state.fullscreen_auto_hide.clone();
+        let fullscreen_auto_hide_id = tray_state.fullscreen_auto_hide_id.clone();
         let reset_pos_id = tray_state.reset_position_id.clone();
         let start_with_windows = tray_state.start_with_windows.clone();
         let start_with_windows_id = tray_state.start_with_windows_id.clone();
         let quit_id = tray_state.quit_id.clone();
         let anchor = anchor.clone();
+        let config_state = config_state.clone();
+        let fullscreen_auto_hide = fullscreen_auto_hide.clone();
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let enter_fs = enter_fullscreen_hide.clone();
+        let exit_fs = exit_fullscreen_hide.clone();
         let is_dragging = is_dragging.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
@@ -1477,10 +1674,33 @@ fn end_active_drag(
                     return;
                 } else if event.id == switch_theme_id {
                     if let Some(app) = weak.upgrade() {
-                        app.set_is_glass_theme(!app.get_is_glass_theme());
+                        let next_glass = !app.get_is_glass_theme();
+                        app.set_is_glass_theme(next_glass);
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.set_glass(next_glass);
+                        config::save_config(&cfg);
                     }
                 } else if event.id == screen_record_id {
                     trigger_screen_record();
+                } else if event.id == fullscreen_auto_hide_id {
+                    let next = !fullscreen_auto_hide.get();
+                    fullscreen_auto_hide.set(next);
+                    fullscreen_auto_hide_item.set_checked(next);
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.fullscreen_auto_hide = next;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        if !next {
+                            exit_fs(&app);
+                        } else if app.get_is_notch_visible()
+                            && !is_dragging.get()
+                            && win32::is_fullscreen_app_active(app.window())
+                        {
+                            enter_fs(&app);
+                        }
+                    }
                 } else if event.id == start_with_windows_id {
                     let next = !win32::is_autostart_enabled();
                     let _ = win32::set_autostart_enabled(next);
@@ -1494,6 +1714,12 @@ fn end_active_drag(
                         drag_timer.stop();
                         app.set_is_dragging(false);
                         win32::position_window(app.window(), def.0, def.1);
+                        let (tx, ty) =
+                            win32::anchor_to_window_top_left(app.window(), def.0, def.1);
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.x = Some(tx);
+                        cfg.y = Some(ty);
+                        config::save_config(&cfg);
                     }
                 } else if event.id == toggle_vis_id {
                     if let Some(app) = weak.upgrade() {
@@ -1502,6 +1728,7 @@ fn end_active_drag(
                         is_dragging.set(false);
                         win32::set_drag_active(false);
                         drag_timer.stop();
+                        fullscreen_hide_rgn_timer.stop();
                         app.set_is_dragging(false);
                         leave_deadline.set(None);
                         region_shrink_deadline.set(None);
@@ -1510,13 +1737,20 @@ fn end_active_drag(
                         app.set_is_notch_visible(next_vis);
 
                         win32::set_window_visible(app.window(), next_vis);
-                        if !next_vis && !region_is_collapsed.get() {
-                            win32::set_hit_region_mode(
-                                app.window(),
-                                win32::HitRegionMode::CompactPill,
-                            );
-                            region_mode.set(win32::HitRegionMode::CompactPill);
-                            region_is_collapsed.set(true);
+                        if !next_vis {
+                            app.set_fullscreen_hidden(false);
+                            if !region_is_collapsed.get() {
+                                win32::set_hit_region_mode(
+                                    app.window(),
+                                    win32::HitRegionMode::CompactPill,
+                                );
+                                region_mode.set(win32::HitRegionMode::CompactPill);
+                                region_is_collapsed.set(true);
+                            }
+                        } else if !fullscreen_auto_hide.get()
+                            || !win32::is_fullscreen_app_active(app.window())
+                        {
+                            exit_fs(&app);
                         }
                         if was_expanded {
                             schedule_collapse_trim(&collapse_trim_timer);

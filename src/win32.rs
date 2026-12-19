@@ -17,7 +17,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
+    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, SetWindowRgn,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -31,19 +32,22 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, SetProcessWorkingSetSize,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW,
+    DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHQueryUserNotificationState,
+    ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, ChangeWindowMessageFilterEx, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HWND_TOPMOST, MA_NOACTIVATE, MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN,
+    CallWindowProcW, ChangeWindowMessageFilterEx, DefWindowProcW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_WNDPROC, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN,
     SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLIPBOARDUPDATE,
     WM_DROPFILES, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION,
@@ -137,6 +141,77 @@ pub fn default_anchor(window: &slint::Window) -> (i32, i32) {
         .with_winit_window(|winit_win| {
             let (dx, dy, _) = primary_anchor_geometry(winit_win);
             (dx, dy)
+        })
+        .unwrap_or((960, 4))
+}
+
+/// Converts an internal center-top anchor `(anchor_x, anchor_y)` to the physical
+/// top-left corner `(px_x, px_y)` of the constant `580x330` OS window.
+pub fn anchor_to_window_top_left(
+    window: &slint::Window,
+    anchor_x: i32,
+    anchor_y: i32,
+) -> (i32, i32) {
+    window
+        .with_winit_window(|winit_win| {
+            let scale = winit_win.scale_factor();
+            let px_w = (WINDOW_W * scale).round() as i32;
+            (anchor_x - px_w / 2, anchor_y)
+        })
+        .unwrap_or((anchor_x - (WINDOW_W as i32) / 2, anchor_y))
+}
+
+/// Validates saved physical top-left `(saved_x, saved_y)` window coordinates against
+/// active monitor bounds (`MonitorFromPoint` + `GetMonitorInfoW` `rcMonitor` / `rcWork`).
+/// Returns a safe `(anchor_x, anchor_y)` — snapping back to primary monitor top-center
+/// if the saved position is off-screen (e.g. external monitor unplugged or DPI changed).
+pub fn resolve_saved_anchor(window: &slint::Window, saved_x: i32, saved_y: i32) -> (i32, i32) {
+    window
+        .with_winit_window(|winit_win| {
+            let (default_x, default_y, _) = primary_anchor_geometry(winit_win);
+            let scale = winit_win.scale_factor();
+            let px_w = (WINDOW_W * scale).round() as i32;
+            let anchor_x = saved_x.saturating_add(px_w / 2);
+            let anchor_y = saved_y;
+
+            let pill_w = (COLLAPSED_PILL_W * scale).round() as i32;
+            let pill_h = (COLLAPSED_PILL_H * scale).round() as i32;
+            let pill_left = anchor_x - pill_w / 2;
+            let pill_right = pill_left + pill_w;
+            let pill_top = anchor_y + (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
+            let pill_bottom = pill_top + pill_h;
+            let pill_center = POINT {
+                x: anchor_x,
+                y: pill_top + pill_h / 2,
+            };
+
+            let hmon = unsafe { MonitorFromPoint(pill_center, MONITOR_DEFAULTTONULL) };
+            if hmon.is_null() {
+                return (default_x, default_y);
+            }
+
+            let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info) } == 0 {
+                return (default_x, default_y);
+            }
+
+            let mon = info.rcMonitor;
+            let work = info.rcWork;
+            let inside_monitor = pill_left >= mon.left
+                && pill_right <= mon.right
+                && pill_top >= mon.top
+                && pill_bottom <= mon.bottom;
+            let inside_work = pill_left >= work.left
+                && pill_right <= work.right
+                && pill_top >= work.top
+                && pill_bottom <= work.bottom;
+
+            if inside_monitor && inside_work {
+                (anchor_x, anchor_y)
+            } else {
+                (default_x, default_y)
+            }
         })
         .unwrap_or((960, 4))
 }
@@ -308,7 +383,10 @@ unsafe extern "system" fn notch_wndproc(
 /// to suppress `WM_NCACTIVATE`/`WM_NCPAINT` title-bar flashes, disables Windows 11
 /// DWM border/rounding/transitions, and positions the constant-size `580x330` window.
 /// Returns `Some((anchor_x, anchor_y))` once the underlying winit window exists.
-pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32)> {
+pub fn try_configure_floating_window(
+    window: &slint::Window,
+    saved_top_left: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
     let mut configured = false;
     window.with_winit_window(|winit_win| {
         if let Some(hwnd) = extract_hwnd(winit_win) {
@@ -391,7 +469,10 @@ pub fn try_configure_floating_window(window: &slint::Window) -> Option<(i32, i32
     if !configured {
         return None;
     }
-    let anchor = default_anchor(window);
+    let anchor = match saved_top_left {
+        Some((sx, sy)) => resolve_saved_anchor(window, sx, sy),
+        None => default_anchor(window),
+    };
     position_window(window, anchor.0, anchor.1);
     set_collapsed_hit_region(window, true);
     Some(anchor)
@@ -433,9 +514,10 @@ pub enum HitRegionMode {
     CompactPill = 1,
     Full = 2,
     WidePill = 3,
+    Hidden = 4,
 }
 
-/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = compact, 2 = full, 3 = wide`)
+/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = compact, 2 = full, 3 = wide, 4 = hidden`)
 /// so `SetWindowRgn` is strictly invoked only on actual state transitions.
 static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
 
@@ -456,7 +538,7 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
     );
 }
 
-/// Applies a discrete hit-test region (`CompactPill` ~208x46, `WidePill` ~304x52, or `Full`).
+/// Applies a discrete hit-test region (`CompactPill` ~208x46, `WidePill` ~304x52, `Full`, or empty `Hidden` `0x0`).
 /// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates.
 pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
     let target_state = mode as u8;
@@ -483,19 +565,163 @@ pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
                     let reg_h = (rh * scale).round() as i32;
                     let left = (win_w - reg_w) / 2;
                     let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
-                    if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 0) == 0 {
-                        DeleteObject(rgn);
-                    } else {
-                        HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                    if !rgn.is_null() {
+                        if SetWindowRgn(hwnd, rgn, 0) == 0 {
+                            DeleteObject(rgn);
+                        } else {
+                            HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                        }
                     }
                 }
                 HitRegionMode::Full => {
                     SetWindowRgn(hwnd, null_mut(), 0);
                     HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
                 }
+                HitRegionMode::Hidden => {
+                    let rgn = CreateRectRgn(0, 0, 0, 0);
+                    if !rgn.is_null() {
+                        if SetWindowRgn(hwnd, rgn, 0) == 0 {
+                            DeleteObject(rgn);
+                        } else {
+                            HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
         }
     });
+}
+
+unsafe fn is_explorer_process(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return false;
+    }
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() {
+        return false;
+    }
+    let mut path_buf = [0u16; 260];
+    let mut len: u32 = path_buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(proc_handle);
+    }
+    if ok == 0 || len == 0 {
+        return false;
+    }
+    let full_path = String::from_utf16_lossy(&path_buf[..len as usize]);
+    let exe_name = full_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&full_path);
+    exe_name.eq_ignore_ascii_case("explorer.exe")
+}
+
+/// Detects whether a fullscreen game, presentation, or borderless fullscreen video
+/// (such as Firefox YouTube fullscreen) is currently active without ever disturbing DWM
+/// or falsely hiding on the desktop, taskbar, Start Menu, Search, or maximized windows.
+pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
+    // Check 1: Exclusive D3D / Presentation fullscreen state (never QUNS_BUSY)
+    unsafe {
+        let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+        if SHQueryUserNotificationState(&mut state) == 0
+            && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+        {
+            return true;
+        }
+    }
+
+    // Check 2: Borderless fullscreen games & browser fullscreen videos
+    let own_hwnd = window
+        .with_winit_window(|winit_win| extract_hwnd(winit_win))
+        .flatten();
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let target = if root.is_null() { fg } else { root };
+
+        if target.is_null()
+            || Some(target) == own_hwnd
+            || target == GetDesktopWindow()
+            || target == GetShellWindow()
+        {
+            return false;
+        }
+        if IsWindowVisible(target) == 0 || IsIconic(target) != 0 {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(target, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+        ) {
+            return false;
+        }
+
+        // Ignore explorer.exe shell surfaces (desktop, Start, Search, Taskbar, etc.);
+        // only allow real File Explorer app windows through to the style & rect checks below.
+        if is_explorer_process(target)
+            && !matches!(class_name.as_str(), "CabinetWClass" | "ExploreWClass")
+        {
+            return false;
+        }
+
+        // Require borderless / popup window style so normal maximized windows never trigger auto-hide.
+        let style = GetWindowLongPtrW(target, GWL_STYLE) as u32;
+        let is_popup_or_captionless = (style & WS_POPUP) != 0 || (style & WS_CAPTION) != WS_CAPTION;
+        if !is_popup_or_captionless {
+            return false;
+        }
+
+        let mut fg_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(target, &mut fg_rect) == 0 {
+            return false;
+        }
+
+        let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return false;
+        }
+
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) == 0 {
+            return false;
+        }
+
+        let mon = info.rcMonitor;
+        fg_rect.left <= mon.left
+            && fg_rect.top <= mon.top
+            && fg_rect.right >= mon.right
+            && fg_rect.bottom >= mon.bottom
+    }
 }
 
 /// Computes the exact physical-pixel hitboxes centered at `(anchor_x, anchor_y)`

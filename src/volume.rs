@@ -1,20 +1,22 @@
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::S_FALSE;
+use windows::Win32::Foundation::{PROPERTYKEY, S_FALSE};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows_core::implement;
+use windows_core::{PCWSTR, implement};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeState {
@@ -22,13 +24,18 @@ pub struct VolumeState {
     pub muted: bool,
 }
 
+enum VolThreadEvent {
+    DefaultDeviceChanged,
+    Shutdown,
+}
+
 pub struct VolumeMonitorHandle {
-    stop_flag: Arc<AtomicBool>,
+    tx: Sender<VolThreadEvent>,
 }
 
 impl Drop for VolumeMonitorHandle {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(VolThreadEvent::Shutdown);
     }
 }
 
@@ -65,6 +72,49 @@ impl IAudioEndpointVolumeCallback_Impl for EndpointVolumeCallback_Impl {
     }
 }
 
+#[implement(IMMNotificationClient)]
+struct DeviceNotificationClient {
+    tx: Sender<VolThreadEvent>,
+}
+
+impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        if flow == eRender && role == eConsole {
+            let _ = self.tx.send(VolThreadEvent::DefaultDeviceChanged);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
 fn acquire_default_endpoint(
     enumerator: &IMMDeviceEnumerator,
 ) -> windows::core::Result<(String, IAudioEndpointVolume)> {
@@ -87,16 +137,80 @@ fn read_volume(endpoint: &IAudioEndpointVolume) -> windows::core::Result<VolumeS
     }
 }
 
-/// Spawns a passive background thread that registers a COM `IAudioEndpointVolumeCallback`
-/// for instant (0ms) volume notifications, with automatic default-device re-registration
-/// on output switches and a clean 35ms polling fallback if callback registration fails.
+struct BoundEndpoint {
+    id: String,
+    endpoint: IAudioEndpointVolume,
+    callback: IAudioEndpointVolumeCallback,
+}
+
+impl BoundEndpoint {
+    fn unbind(self) {
+        let _ = unsafe { self.endpoint.UnregisterControlChangeNotify(&self.callback) };
+    }
+}
+
+fn bind_default_endpoint(
+    enumerator: &IMMDeviceEnumerator,
+    last_packed: &Arc<AtomicU16>,
+    on_change: &Arc<dyn Fn(VolumeState) + Send + Sync>,
+    current_id: Option<&str>,
+) -> Option<BoundEndpoint> {
+    let (id, endpoint) = acquire_default_endpoint(enumerator).ok()?;
+    if current_id == Some(id.as_str()) {
+        return None;
+    }
+
+    // Seed initial value without flashing HUD on startup; notify only on real device switch
+    if let Ok(initial) = read_volume(&endpoint) {
+        let packed = pack_state(initial);
+        let prev = last_packed.swap(packed, Ordering::AcqRel);
+        if prev != UNSET_STATE && prev != packed {
+            on_change(initial);
+        }
+    }
+
+    let callback: IAudioEndpointVolumeCallback = EndpointVolumeCallback {
+        last_packed: Arc::clone(last_packed),
+        on_change: Arc::clone(on_change),
+    }
+    .into();
+
+    if unsafe { endpoint.RegisterControlChangeNotify(&callback) }.is_err() {
+        return None;
+    }
+
+    Some(BoundEndpoint {
+        id,
+        endpoint,
+        callback,
+    })
+}
+
+fn wait_for_event(rx: &Receiver<VolThreadEvent>, has_active_callbacks: bool) -> VolThreadEvent {
+    if has_active_callbacks {
+        rx.recv().unwrap_or(VolThreadEvent::Shutdown)
+    } else {
+        // Rare retry backoff only if the audio service or callback registration failed
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => VolThreadEvent::DefaultDeviceChanged,
+            Err(RecvTimeoutError::Disconnected) => VolThreadEvent::Shutdown,
+        }
+    }
+}
+
+/// Spawns a 100% event-driven background COM thread that registers:
+/// - `IMMNotificationClient` on a single persistent `IMMDeviceEnumerator` for default output device swaps
+/// - `IAudioEndpointVolumeCallback` on the active endpoint for instant volume/mute notifications
+///
+/// Zero polling loops, zero enumerator recreation, and zero periodic COM traffic to `audiodg.exe`.
 /// Ignores the initial startup sample so the HUD does not flash on launch.
 pub fn spawn_volume_monitor<F>(on_change: F) -> VolumeMonitorHandle
 where
     F: Fn(VolumeState) + Send + Sync + 'static,
 {
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop_flag);
+    let (tx, rx) = mpsc::channel::<VolThreadEvent>();
+    let notif_tx = tx.clone();
     let callback_fn: Arc<dyn Fn(VolumeState) + Send + Sync> = Arc::new(on_change);
 
     let _ = thread::Builder::new()
@@ -107,118 +221,92 @@ where
 
             let last_packed = Arc::new(AtomicU16::new(UNSET_STATE));
             let mut enumerator: Option<IMMDeviceEnumerator> = None;
-            let mut endpoint: Option<IAudioEndpointVolume> = None;
-            let mut registered_cb: Option<IAudioEndpointVolumeCallback> = None;
-            let mut current_id = String::new();
-            let mut callback_active = false;
-            let mut ticks_since_id_check: u32 = 0;
+            let mut notif_cb: Option<IMMNotificationClient> = None;
+            let mut bound: Option<BoundEndpoint> = None;
 
-            const FALLBACK_POLL: Duration = Duration::from_millis(35);
-            const CALLBACK_SLEEP: Duration = Duration::from_millis(100);
-            const DEVICE_CHECK_TICKS_CB: u32 = 20; // 20 * 100ms = 2s
-            const DEVICE_CHECK_TICKS_POLL: u32 = 57; // 57 * 35ms ≈ 2s
-
-            while !thread_stop.load(Ordering::Relaxed) {
+            loop {
+                // Lazily create a single persistent IMMDeviceEnumerator + register IMMNotificationClient once
                 if enumerator.is_none() {
-                    enumerator = unsafe {
-                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
-                    };
+                    if let Ok(en) = unsafe {
+                        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    } {
+                        let cb: IMMNotificationClient = DeviceNotificationClient {
+                            tx: notif_tx.clone(),
+                        }
+                        .into();
+                        if unsafe { en.RegisterEndpointNotificationCallback(&cb) }.is_ok() {
+                            notif_cb = Some(cb);
+                        }
+                        enumerator = Some(en);
+                    }
                 }
 
-                let check_limit = if callback_active {
-                    DEVICE_CHECK_TICKS_CB
-                } else {
-                    DEVICE_CHECK_TICKS_POLL
-                };
-
-                let mut need_rebind = endpoint.is_none();
-                if !need_rebind && ticks_since_id_check >= check_limit {
-                    ticks_since_id_check = 0;
+                // Bind active endpoint if not yet bound
+                if bound.is_none() {
                     if let Some(ref en) = enumerator {
-                        if let Ok(dev) = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) } {
-                            if let Ok(id_pwstr) = unsafe { dev.GetId() } {
-                                let new_id = unsafe { id_pwstr.to_string().unwrap_or_default() };
-                                unsafe {
-                                    CoTaskMemFree(Some(id_pwstr.as_ptr().cast()));
-                                }
-                                if new_id != current_id {
-                                    need_rebind = true;
-                                }
-                            }
-                        } else {
-                            need_rebind = true;
-                        }
+                        bound = bind_default_endpoint(en, &last_packed, &callback_fn, None);
                     }
                 }
 
-                if need_rebind {
-                    // Cleanly unregister previous callback before switching devices
-                    if let (Some(ep), Some(cb)) = (endpoint.take(), registered_cb.take()) {
-                        let _ = unsafe { ep.UnregisterControlChangeNotify(&cb) };
-                    }
-                    endpoint = None;
-                    registered_cb = None;
-                    callback_active = false;
-                    current_id.clear();
-                    ticks_since_id_check = 0;
-
-                    if let Some(ref en) = enumerator {
-                        if let Ok((id, ep)) = acquire_default_endpoint(en) {
-                            // Seed initial value without flashing HUD on startup
-                            if let Ok(initial) = read_volume(&ep) {
-                                let packed = pack_state(initial);
-                                let prev = last_packed.swap(packed, Ordering::AcqRel);
-                                // If switching devices later and volume differs, notify UI
-                                if prev != UNSET_STATE && prev != packed {
-                                    callback_fn(initial);
-                                }
+                let fully_event_driven = enumerator.is_some() && notif_cb.is_some() && bound.is_some();
+                match wait_for_event(&rx, fully_event_driven) {
+                    VolThreadEvent::Shutdown => break,
+                    VolThreadEvent::DefaultDeviceChanged => {
+                        // Drain any burst of queued device-change events before rebinding once
+                        let mut shutdown = false;
+                        while let Ok(ev) = rx.try_recv() {
+                            if matches!(ev, VolThreadEvent::Shutdown) {
+                                shutdown = true;
+                                break;
                             }
-
-                            let cb: IAudioEndpointVolumeCallback = EndpointVolumeCallback {
-                                last_packed: Arc::clone(&last_packed),
-                                on_change: Arc::clone(&callback_fn),
-                            }
-                            .into();
-
-                            if unsafe { ep.RegisterControlChangeNotify(&cb) }.is_ok() {
-                                registered_cb = Some(cb);
-                                callback_active = true;
-                            }
-
-                            current_id = id;
-                            endpoint = Some(ep);
                         }
-                    }
-                } else if !callback_active {
-                    // Clean 35ms polling fallback if COM callback registration failed
-                    if let Some(ref ep) = endpoint {
-                        match read_volume(ep) {
-                            Ok(state) => {
-                                let packed = pack_state(state);
-                                let prev = last_packed.swap(packed, Ordering::AcqRel);
-                                if prev != UNSET_STATE && prev != packed {
-                                    callback_fn(state);
+                        if shutdown {
+                            break;
+                        }
+
+                        if let Some(ref en) = enumerator {
+                            // Ensure notification client is registered if an earlier transient error prevented it
+                            if notif_cb.is_none() {
+                                let cb: IMMNotificationClient = DeviceNotificationClient {
+                                    tx: notif_tx.clone(),
+                                }
+                                .into();
+                                if unsafe { en.RegisterEndpointNotificationCallback(&cb) }.is_ok() {
+                                    notif_cb = Some(cb);
                                 }
                             }
-                            Err(_) => {
-                                endpoint = None;
+
+                            let prev_id = bound.as_ref().map(|b| b.id.as_str());
+                            let new_id = unsafe {
+                                en.GetDefaultAudioEndpoint(eRender, eConsole)
+                                    .ok()
+                                    .and_then(|dev| {
+                                        let id_pwstr = dev.GetId().ok()?;
+                                        let id = id_pwstr.to_string().unwrap_or_default();
+                                        CoTaskMemFree(Some(id_pwstr.as_ptr().cast()));
+                                        Some(id)
+                                    })
+                            };
+
+                            if new_id.as_deref() != prev_id {
+                                if let Some(old) = bound.take() {
+                                    old.unbind();
+                                }
+                                if new_id.is_some() {
+                                    bound = bind_default_endpoint(en, &last_packed, &callback_fn, None);
+                                }
                             }
                         }
                     }
                 }
-
-                ticks_since_id_check += 1;
-                thread::sleep(if callback_active {
-                    CALLBACK_SLEEP
-                } else {
-                    FALLBACK_POLL
-                });
             }
 
-            if let (Some(ep), Some(cb)) = (endpoint.take(), registered_cb.take()) {
-                let _ = unsafe { ep.UnregisterControlChangeNotify(&cb) };
+            if let Some(old) = bound.take() {
+                old.unbind();
             }
-            drop(endpoint);
+            if let (Some(en), Some(cb)) = (enumerator.take(), notif_cb.take()) {
+                let _ = unsafe { en.UnregisterEndpointNotificationCallback(&cb) };
+            }
             drop(enumerator);
             if should_uninit {
                 unsafe {
@@ -227,5 +315,5 @@ where
             }
         });
 
-    VolumeMonitorHandle { stop_flag }
+    VolumeMonitorHandle { tx }
 }

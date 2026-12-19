@@ -166,6 +166,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-expanded: false;
     in-out property <bool> is-glass-theme: false;
     in-out property <bool> is-notch-visible: true;
+    in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
     in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats
 
@@ -209,6 +210,8 @@ export component AppWindow inherits Window {
     in-out property <int> battery-percent: 100;
     in-out property <bool> charging-banner-active: false;
     in-out property <bool> low-battery-banner-active: false;
+    in-out property <float> charging-display-pct: 0.0;
+    in-out property <float> charging-shimmer-pos: 0.0;
 
     // Passive instant Volume HUD
     in-out property <int> volume-percent: 0;
@@ -243,6 +246,13 @@ export component AppWindow inherits Window {
 
     changed is-expanded => {
         if (!self.is-expanded) {
+            self.tooltip-text = "";
+            self.tooltip-id = 0;
+            self.timer-popover-open = false;
+        }
+    }
+    changed fullscreen-hidden => {
+        if (self.fullscreen-hidden) {
             self.tooltip-text = "";
             self.tooltip-id = 0;
             self.timer-popover-open = false;
@@ -337,10 +347,25 @@ export component AppWindow inherits Window {
     property <color> subcard-border: is-glass-theme ? #FFFFFF2C : #FFFFFF12;
 
     // Zero-allocation layered soft shadow behind notch-card (avoids femtovg per-frame blur texture cache growth)
-    if is-notch-visible : Rectangle {
+    if is-notch-visible : notch-shell := Rectangle {
         width: parent.width;
         height: parent.height;
+        y: 0px;
+        opacity: 1.0;
         background: transparent;
+
+        states [
+            fs-hidden when root.fullscreen-hidden : {
+                notch-shell.opacity: 0.0;
+                notch-shell.y: -24px;
+                in {
+                    animate notch-shell.opacity, notch-shell.y { duration: 200ms; easing: ease-in; }
+                }
+                out {
+                    animate notch-shell.opacity, notch-shell.y { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                }
+            }
+        ]
 
         Rectangle {
             x: notch-card.x - 4px;
@@ -459,7 +484,7 @@ export component AppWindow inherits Window {
 
             // Drag handle over collapsed pill
             pill-drag-ta := TouchArea {
-                enabled: !root.is-expanded;
+                enabled: !root.is-expanded && !root.fullscreen-hidden;
                 mouse-cursor: root.is-dragging ? grabbing : grab;
                 pointer-event(ev) => {
                     if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
@@ -680,7 +705,7 @@ export component AppWindow inherits Window {
                         alignment: end;
 
                         Text {
-                            text: root.battery-percent + "%";
+                            text: (root.charging-banner-active ? Math.round(root.charging-display-pct) : root.battery-percent) + "%";
                             font-family: "Consolas";
                             font-size: 13px;
                             font-weight: 700;
@@ -704,19 +729,29 @@ export component AppWindow inherits Window {
                                 background: #00000040;
                                 clip: true;
 
-                                // Animated inner fill bar
+                                // Animated inner fill bar (sweeps smoothly from max(0, pct-25) -> pct when charging)
                                 Rectangle {
                                     x: 2px;
                                     y: 2px;
-                                    width: (parent.width - 4px) * clamp(root.battery-percent / 100.0, 0.08, 1.0);
+                                    width: (parent.width - 4px) * clamp((root.charging-banner-active ? root.charging-display-pct : root.battery-percent) / 100.0, 0.08, 1.0);
                                     height: parent.height - 4px;
                                     border-radius: 2px;
+                                    clip: true;
                                     background: root.charging-banner-active
                                         ? @linear-gradient(90deg, #16A34A 0%, #4ADE80 100%)
                                         : @linear-gradient(90deg, #DC2626 0%, #F87171 100%);
                                     drop-shadow-blur: 5px;
                                     drop-shadow-color: root.charging-banner-active ? #22C55E99 : #EF444488;
-                                    animate width { duration: 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+                                    // Subtle left-to-right glowing highlight shimmer across green fill
+                                    if root.charging-banner-active : Rectangle {
+                                        property <length> shimmer-w: max(parent.width * 0.55, 8px);
+                                        x: -self.shimmer-w + (parent.width + self.shimmer-w) * root.charging-shimmer-pos;
+                                        y: 0px;
+                                        width: self.shimmer-w;
+                                        height: parent.height;
+                                        background: @linear-gradient(90deg, transparent 0%, #FFFFFF8C 50%, transparent 100%);
+                                    }
                                 }
 
                                 // Tiny crisp lightning bolt when charging

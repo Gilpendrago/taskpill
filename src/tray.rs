@@ -10,18 +10,26 @@ pub struct TrayState {
     pub toggle_visibility_id: MenuId,
     pub switch_theme_id: MenuId,
     pub screen_record_id: MenuId,
+    pub fullscreen_auto_hide: CheckMenuItem,
+    pub fullscreen_auto_hide_id: MenuId,
     pub reset_position_id: MenuId,
     pub start_with_windows: CheckMenuItem,
     pub start_with_windows_id: MenuId,
     pub quit_id: MenuId,
 }
 
-pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
+pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn std::error::Error>> {
     let menu = Menu::new();
     let toggle_visibility = MenuItem::new("Show / Hide Notch", true, None);
     let switch_theme = MenuItem::new("Switch Theme (Obsidian / Glass)", true, None);
     let screen_record = MenuItem::new("Screen Record", true, None);
-    let reset_position = MenuItem::new("Reset Position to Top-Center", true, None);
+    let fullscreen_auto_hide = CheckMenuItem::new(
+        "Auto-Hide in Fullscreen",
+        true,
+        fullscreen_auto_hide_init,
+        None,
+    );
+    let reset_position = MenuItem::new("Reset Position", true, None);
     let start_with_windows = CheckMenuItem::new(
         "Start with Windows",
         true,
@@ -34,6 +42,7 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
     let toggle_visibility_id = toggle_visibility.id().clone();
     let switch_theme_id = switch_theme.id().clone();
     let screen_record_id = screen_record.id().clone();
+    let fullscreen_auto_hide_id = fullscreen_auto_hide.id().clone();
     let reset_position_id = reset_position.id().clone();
     let start_with_windows_id = start_with_windows.id().clone();
     let quit_id = quit.id().clone();
@@ -41,6 +50,7 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
     menu.append(&toggle_visibility)?;
     menu.append(&switch_theme)?;
     menu.append(&screen_record)?;
+    menu.append(&fullscreen_auto_hide)?;
     menu.append(&reset_position)?;
     menu.append(&start_with_windows)?;
     menu.append(&separator)?;
@@ -58,6 +68,8 @@ pub fn create_tray() -> Result<TrayState, Box<dyn std::error::Error>> {
         toggle_visibility_id,
         switch_theme_id,
         screen_record_id,
+        fullscreen_auto_hide,
+        fullscreen_auto_hide_id,
         reset_position_id,
         start_with_windows,
         start_with_windows_id,

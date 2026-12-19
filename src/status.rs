@@ -2,7 +2,7 @@ use core::mem::size_of;
 use core::ptr::{null, null_mut};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Timer, TimerMode};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -41,6 +41,33 @@ const VAL_LAST_START: &[u16] = &wide_null!("LastUsedTimeStart");
 const VAL_LAST_STOP: &[u16] = &wide_null!("LastUsedTimeStop");
 
 const BANNER_DURATION: Duration = Duration::from_millis(3500);
+const CHARGING_SWEEP_SECS: f32 = 0.85;
+const SHIMMER_CYCLE_SECS: f32 = 1.25;
+const SHIMMER_SWEEP_SECS: f32 = 0.92;
+
+/// Evaluates `cubic-bezier(0.22, 1.0, 0.36, 1.0)` for `t in [0.0, 1.0]`.
+fn cubic_bezier_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    // Solve B_x(u) = t via 6 Newton-Raphson iterations (monotone curve, converges to ~1e-6)
+    let x1 = 0.22_f32;
+    let y1 = 1.0_f32;
+    let x2 = 0.36_f32;
+    let y2 = 1.0_f32;
+
+    let mut u = t;
+    for _ in 0..6 {
+        let inv = 1.0 - u;
+        let x = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
+        let dx = 3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2);
+        if dx.abs() < 1e-5 {
+            break;
+        }
+        u = (u - (x - t) / dx).clamp(0.0, 1.0);
+    }
+
+    let inv = 1.0 - u;
+    (3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u).clamp(0.0, 1.0)
+}
 
 /// Checks a single microphone ConsentStore subkey for `LastUsedTimeStart > 0 && LastUsedTimeStop == 0`.
 unsafe fn subkey_has_active_mic(parent: HKEY, name_ptr: *const u16) -> bool {
@@ -187,6 +214,7 @@ pub struct StatusController {
     mic_timer: Timer,
     battery_timer: Timer,
     banner_timer: Rc<Timer>,
+    charging_anim_timer: Rc<Timer>,
     last_mic_active: Cell<bool>,
     last_battery_pct: Cell<Option<u8>>,
     last_battery_low: Cell<bool>,
@@ -201,6 +229,7 @@ impl StatusController {
             mic_timer: Timer::default(),
             battery_timer: Timer::default(),
             banner_timer: Rc::new(Timer::default()),
+            charging_anim_timer: Rc::new(Timer::default()),
             last_mic_active: Cell::new(false),
             last_battery_pct: Cell::new(None),
             last_battery_low: Cell::new(false),
@@ -268,17 +297,66 @@ impl StatusController {
     }
 
     fn trigger_banner(self: &Rc<Self>, app: &AppWindow, charging: bool) {
+        self.charging_anim_timer.stop();
+
+        if charging {
+            let target_pct = app.get_battery_percent().clamp(0, 100) as f32;
+            let start_pct = (target_pct - 25.0).max(0.0);
+            app.set_charging_display_pct(start_pct);
+            app.set_charging_shimmer_pos(0.0);
+        } else {
+            app.set_charging_shimmer_pos(0.0);
+        }
+
         app.set_charging_banner_active(charging);
         app.set_low_battery_banner_active(!charging);
         self.notify_live_changed(app);
+
+        if charging {
+            let start_pct = app.get_charging_display_pct();
+            let started_at = Instant::now();
+            let weak_anim = app.as_weak();
+            let anim_timer = Rc::clone(&self.charging_anim_timer);
+            self.charging_anim_timer.start(
+                TimerMode::Repeated,
+                Duration::from_millis(16),
+                move || {
+                    let Some(app) = weak_anim.upgrade() else {
+                        anim_timer.stop();
+                        return;
+                    };
+                    if !app.get_charging_banner_active() {
+                        anim_timer.stop();
+                        return;
+                    }
+                    let elapsed = started_at.elapsed().as_secs_f32();
+                    let target_pct = app.get_battery_percent().clamp(0, 100) as f32;
+                    let sweep_t = (elapsed / CHARGING_SWEEP_SECS).clamp(0.0, 1.0);
+                    let eased = cubic_bezier_ease(sweep_t);
+                    app.set_charging_display_pct(start_pct + (target_pct - start_pct) * eased);
+
+                    let cycle_pos = elapsed % SHIMMER_CYCLE_SECS;
+                    let shimmer = if cycle_pos < SHIMMER_SWEEP_SECS {
+                        let st = (cycle_pos / SHIMMER_SWEEP_SECS).clamp(0.0, 1.0);
+                        // Smooth ease-in-out glide across the green fill
+                        st * st * (3.0 - 2.0 * st)
+                    } else {
+                        0.0
+                    };
+                    app.set_charging_shimmer_pos(shimmer);
+                },
+            );
+        }
 
         let weak = app.as_weak();
         let ctrl = Rc::clone(self);
         self.banner_timer
             .start(TimerMode::SingleShot, BANNER_DURATION, move || {
+                ctrl.charging_anim_timer.stop();
                 if let Some(app) = weak.upgrade() {
                     app.set_charging_banner_active(false);
                     app.set_low_battery_banner_active(false);
+                    app.set_charging_shimmer_pos(0.0);
                     ctrl.notify_live_changed(&app);
                 }
             });
