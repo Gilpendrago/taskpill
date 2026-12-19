@@ -57,19 +57,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-pub const WINDOW_W: f64 = 580.0;
-pub const WINDOW_H: f64 = 330.0;
+pub const WINDOW_W: f64 = 740.0;
+pub const WINDOW_H: f64 = 380.0;
 
-const COLLAPSED_PILL_W: f64 = 188.0;
-const COLLAPSED_PILL_H: f64 = 34.0;
-const COLLAPSED_REGION_W: f64 = 208.0;
-const COLLAPSED_REGION_H: f64 = 46.0;
-const WIDE_PILL_W: f64 = 284.0;
-const WIDE_PILL_H: f64 = 40.0;
-const WIDE_REGION_W: f64 = 304.0;
-const WIDE_REGION_H: f64 = 52.0;
-const EXPANDED_CARD_W: f64 = 560.0;
-const EXPANDED_CARD_H: f64 = 310.0;
+const COLLAPSED_PILL_W: f64 = 256.0;
+const COLLAPSED_PILL_H: f64 = 40.0;
+const COLLAPSED_REGION_W: f64 = 276.0;
+const COLLAPSED_REGION_H: f64 = 54.0;
+const WIDE_PILL_W: f64 = 330.0;
+const WIDE_PILL_H: f64 = 44.0;
+const WIDE_REGION_W: f64 = 350.0;
+const WIDE_REGION_H: f64 = 58.0;
+const EXPANDED_CARD_W: f64 = 720.0;
+const EXPANDED_CARD_H: f64 = 360.0;
 
 const COLLAPSED_HITBOX_PAD: f64 = 6.0;
 const EXPANDED_HITBOX_PAD: f64 = 10.0;
@@ -146,7 +146,7 @@ pub fn default_anchor(window: &slint::Window) -> (i32, i32) {
 }
 
 /// Converts an internal center-top anchor `(anchor_x, anchor_y)` to the physical
-/// top-left corner `(px_x, px_y)` of the constant `580x330` OS window.
+/// top-left corner `(px_x, px_y)` of the constant `740x380` OS window.
 pub fn anchor_to_window_top_left(
     window: &slint::Window,
     anchor_x: i32,
@@ -381,7 +381,7 @@ unsafe extern "system" fn notch_wndproc(
 /// Applies `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (clears `WS_EX_APPWINDOW`),
 /// strips native caption/border styles from `GWL_STYLE`, subclasses `GWLP_WNDPROC`
 /// to suppress `WM_NCACTIVATE`/`WM_NCPAINT` title-bar flashes, disables Windows 11
-/// DWM border/rounding/transitions, and positions the constant-size `580x330` window.
+/// DWM border/rounding/transitions, and positions the constant-size `740x380` window.
 /// Returns `Some((anchor_x, anchor_y))` once the underlying winit window exists.
 pub fn try_configure_floating_window(
     window: &slint::Window,
@@ -478,9 +478,9 @@ pub fn try_configure_floating_window(
     Some(anchor)
 }
 
-/// Positions the constant `580x330` OS window centered horizontally at `anchor_x`
+/// Positions the constant `740x380` OS window centered horizontally at `anchor_x`
 /// and vertically at `anchor_y`. Only called on startup, drag, or reset—never
-/// during hover expand or collapse.
+/// during expand or collapse.
 pub fn position_window(window: &slint::Window, anchor_x: i32, anchor_y: i32) {
     window.with_winit_window(|winit_win| {
         let Some(hwnd) = extract_hwnd(winit_win) else {
@@ -521,7 +521,7 @@ pub enum HitRegionMode {
 /// so `SetWindowRgn` is strictly invoked only on actual state transitions.
 static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Clears the hit-test region so the full `580x330` transparent window accepts input.
+/// Clears the hit-test region so the full `740x380` transparent window accepts input.
 pub fn clear_hit_region(window: &slint::Window) {
     set_hit_region_mode(window, HitRegionMode::Full);
 }
@@ -538,7 +538,7 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
     );
 }
 
-/// Applies a discrete hit-test region (`CompactPill` ~208x46, `WidePill` ~304x52, `Full`, or empty `Hidden` `0x0`).
+/// Applies a discrete hit-test region (`CompactPill` ~276x54, `WidePill` ~350x58, `Full`, or empty `Hidden` `0x0`).
 /// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates.
 pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
     let target_state = mode as u8;
@@ -725,7 +725,7 @@ pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
 }
 
 /// Computes the exact physical-pixel hitboxes centered at `(anchor_x, anchor_y)`
-/// for the collapsed pill (compact `188x34` or wide `284x40`, + ~6px pad) and expanded card (`560x310` + ~10px pad).
+/// for the collapsed pill (compact `256x40` or wide `330x44`, + ~6px pad) and expanded card (`720x360` + ~10px pad).
 pub fn notch_hitboxes(
     window: &slint::Window,
     anchor_x: i32,

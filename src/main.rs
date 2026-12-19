@@ -507,9 +507,16 @@ fn apply_stats_snapshot(
 }
 
 fn schedule_collapse_trim(collapse_trim_timer: &Timer) {
-    collapse_trim_timer.start(TimerMode::SingleShot, Duration::from_millis(500), || {
+    collapse_trim_timer.start(TimerMode::SingleShot, Duration::from_millis(520), || {
         win32::trim_working_set();
     });
+}
+
+fn is_morph_active(morph_active_until: &Cell<Option<Instant>>) -> bool {
+    match morph_active_until.get() {
+        Some(until) => Instant::now() < until,
+        None => false,
+    }
 }
 
 struct StatsController {
@@ -519,10 +526,15 @@ struct StatsController {
     mem_bars_model: Rc<VecModel<f32>>,
     baseline_timer: Timer,
     refresh_timer: Timer,
+    morph_active_until: Rc<Cell<Option<Instant>>>,
 }
 
 impl StatsController {
-    fn new(cpu_bars_model: Rc<VecModel<f32>>, mem_bars_model: Rc<VecModel<f32>>) -> Rc<Self> {
+    fn new(
+        cpu_bars_model: Rc<VecModel<f32>>,
+        mem_bars_model: Rc<VecModel<f32>>,
+        morph_active_until: Rc<Cell<Option<Instant>>>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             active: Cell::new(false),
             collector: RefCell::new(StatsCollector::new()),
@@ -530,6 +542,7 @@ impl StatsController {
             mem_bars_model,
             baseline_timer: Timer::default(),
             refresh_timer: Timer::default(),
+            morph_active_until,
         })
     }
 
@@ -542,18 +555,29 @@ impl StatsController {
 
         if should_poll {
             self.active.set(true);
-            let baseline = self.collector.borrow_mut().sample_baseline();
-            apply_stats_snapshot(
-                app,
-                baseline,
-                &self.cpu_bars_model,
-                &self.mem_bars_model,
-            );
+            // If an open morph animation is playing, defer the initial Stats/PDH read
+            // until the morph completes so animation frames stay unobstructed.
+            let delay_ms = if is_morph_active(&self.morph_active_until) {
+                320
+            } else {
+                0
+            };
+            if delay_ms == 0 {
+                let baseline = self.collector.borrow_mut().sample_baseline();
+                apply_stats_snapshot(
+                    app,
+                    baseline,
+                    &self.cpu_bars_model,
+                    &self.mem_bars_model,
+                );
+            }
 
             let weak = app.as_weak();
             let ctrl = Rc::clone(self);
+            let first_delay = if delay_ms == 0 { 250 } else { delay_ms };
+            let needs_baseline = delay_ms > 0;
             self.baseline_timer
-                .start(TimerMode::SingleShot, Duration::from_millis(250), move || {
+                .start(TimerMode::SingleShot, Duration::from_millis(first_delay), move || {
                     let Some(app) = weak.upgrade() else {
                         return;
                     };
@@ -567,13 +591,23 @@ impl StatsController {
                         return;
                     }
 
-                    let snap = ctrl.collector.borrow_mut().sample_live();
-                    apply_stats_snapshot(
-                        &app,
-                        snap,
-                        &ctrl.cpu_bars_model,
-                        &ctrl.mem_bars_model,
-                    );
+                    if needs_baseline {
+                        let baseline = ctrl.collector.borrow_mut().sample_baseline();
+                        apply_stats_snapshot(
+                            &app,
+                            baseline,
+                            &ctrl.cpu_bars_model,
+                            &ctrl.mem_bars_model,
+                        );
+                    } else {
+                        let snap = ctrl.collector.borrow_mut().sample_live();
+                        apply_stats_snapshot(
+                            &app,
+                            snap,
+                            &ctrl.cpu_bars_model,
+                            &ctrl.mem_bars_model,
+                        );
+                    }
 
                     let weak_rep = app.as_weak();
                     let ctrl_rep = Rc::clone(&ctrl);
@@ -591,6 +625,9 @@ impl StatsController {
                             {
                                 ctrl_rep.active.set(false);
                                 ctrl_rep.refresh_timer.stop();
+                                return;
+                            }
+                            if is_morph_active(&ctrl_rep.morph_active_until) {
                                 return;
                             }
                             let snap = ctrl_rep.collector.borrow_mut().sample_live();
@@ -650,7 +687,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Live Windows Clipboard History controller (event-driven via WM_CLIPBOARDUPDATE)
     let clipboard_ctrl = ClipboardController::new(&app);
 
-    // Show constant-size 580x330 window; winit creates the HWND once the event
+    // Show constant-size 740x380 window; winit creates the HWND once the event
     // loop starts, so we lazily configure WS_EX_TOOLWINDOW + top-center placement.
     app.show()?;
 
@@ -658,10 +695,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let anchor = Rc::new(Cell::new((960i32, 4i32)));
     let is_dragging = Rc::new(Cell::new(false));
     let drag_offset = Rc::new(Cell::new((0i32, 0i32)));
+    let drag_start_cursor = Rc::new(Cell::new((0i32, 0i32)));
+    let drag_moved = Rc::new(Cell::new(false));
+    let drag_started_collapsed = Rc::new(Cell::new(false));
+    let morph_active_until: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let region_is_collapsed = Rc::new(Cell::new(true));
     let region_mode = Rc::new(Cell::new(win32::HitRegionMode::CompactPill));
     let leave_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let region_shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let allow_mid_collapse_reenter: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let wide_shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
     // Gated collapsed-pill waveform timer (paused whenever paused, expanded, or hidden)
@@ -695,10 +737,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_mem_bars(ModelRc::from(mem_bars_model.clone()));
 
     // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded + Stats tab)
-    let stats_ctrl = StatsController::new(cpu_bars_model, mem_bars_model);
+    let stats_ctrl = StatsController::new(cpu_bars_model, mem_bars_model, morph_active_until.clone());
 
-    // Live Mic privacy dot & instant iPhone-style Charging/Low-Battery Dynamic Banners
+    // Live Mic privacy dot, live 12-hour clock, & instant iPhone-style Charging/Low-Battery Dynamic Banners
     let status_ctrl = status::StatusController::start(&app);
+    status_ctrl.set_morph_guard(morph_active_until.clone());
     {
         let is_dragging = is_dragging.clone();
         let region_is_collapsed = region_is_collapsed.clone();
@@ -761,6 +804,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let collapse_trim_timer = Rc::new(Timer::default());
 
+const DRAG_CLICK_THRESHOLD_PX: i32 = 5;
+
 fn should_end_active_drag() -> bool {
     if win32::take_drag_released_signal() {
         return true;
@@ -771,43 +816,163 @@ fn should_end_active_drag() -> bool {
     false
 }
 
+fn drag_exceeded_threshold(start: (i32, i32), cur: (i32, i32)) -> bool {
+    let dx = cur.0 - start.0;
+    let dy = cur.1 - start.1;
+    dx.abs() >= DRAG_CLICK_THRESHOLD_PX || dy.abs() >= DRAG_CLICK_THRESHOLD_PX
+}
+
+fn collapse_notch_now(
+    app: &AppWindow,
+    allow_reenter: bool,
+    leave_deadline: &Cell<Option<Instant>>,
+    region_shrink_deadline: &Cell<Option<Instant>>,
+    allow_mid_collapse_reenter: &Cell<bool>,
+    morph_active_until: &Cell<Option<Instant>>,
+    wave_timer: &Timer,
+    wave_phase: &Rc<Cell<f32>>,
+    stats_ctrl: &Rc<StatsController>,
+    clipboard_ctrl: &Rc<ClipboardController>,
+    collapse_trim_timer: &Timer,
+) {
+    let now = Instant::now();
+    leave_deadline.set(None);
+    allow_mid_collapse_reenter.set(allow_reenter);
+    morph_active_until.set(Some(now + Duration::from_millis(460)));
+    app.set_is_shelf_drop_hover(false);
+    app.set_shelf_copied_index(-1);
+    app.set_copied_row_index(-1);
+    app.set_is_expanded(false);
+    sync_wave_timer(app, wave_timer, wave_phase);
+    stats_ctrl.sync(app);
+    clipboard_ctrl.sync_timer(app);
+    region_shrink_deadline.set(Some(now + Duration::from_millis(460)));
+    schedule_collapse_trim(collapse_trim_timer);
+}
+
+fn open_notch_now(
+    app: &AppWindow,
+    region_is_collapsed: &Cell<bool>,
+    region_mode: &Cell<win32::HitRegionMode>,
+    leave_deadline: &Cell<Option<Instant>>,
+    region_shrink_deadline: &Cell<Option<Instant>>,
+    allow_mid_collapse_reenter: &Cell<bool>,
+    wide_shrink_deadline: &Cell<Option<Instant>>,
+    morph_active_until: &Cell<Option<Instant>>,
+    collapse_trim_timer: &Timer,
+    wave_timer: &Timer,
+    wave_phase: &Rc<Cell<f32>>,
+    stats_ctrl: &Rc<StatsController>,
+    clipboard_ctrl: &Rc<ClipboardController>,
+) {
+    let was_expanded = app.get_is_expanded();
+    allow_mid_collapse_reenter.set(false);
+    leave_deadline.set(None);
+    region_shrink_deadline.set(None);
+    wide_shrink_deadline.set(None);
+    collapse_trim_timer.stop();
+    if region_is_collapsed.get() {
+        win32::clear_hit_region(app.window());
+        region_mode.set(win32::HitRegionMode::Full);
+        region_is_collapsed.set(false);
+    }
+    if !was_expanded {
+        morph_active_until.set(Some(Instant::now() + Duration::from_millis(300)));
+    }
+    app.set_is_expanded(true);
+    sync_wave_timer(app, wave_timer, wave_phase);
+    stats_ctrl.sync(app);
+    clipboard_ctrl.sync_timer(app);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn end_active_drag(
     app: &AppWindow,
     anchor: &Cell<(i32, i32)>,
     config_state: &RefCell<config::AppConfig>,
     is_dragging: &Cell<bool>,
+    drag_moved: &Cell<bool>,
+    drag_started_collapsed: &Cell<bool>,
     drag_timer: &Timer,
     leave_deadline: &Cell<Option<Instant>>,
+    region_shrink_deadline: &Cell<Option<Instant>>,
+    allow_mid_collapse_reenter: &Cell<bool>,
     region_is_collapsed: &Cell<bool>,
     region_mode: &Cell<win32::HitRegionMode>,
     wide_shrink_deadline: &Cell<Option<Instant>>,
+    morph_active_until: &Cell<Option<Instant>>,
+    wave_timer: &Timer,
+    wave_phase: &Rc<Cell<f32>>,
+    stats_ctrl: &Rc<StatsController>,
+    clipboard_ctrl: &Rc<ClipboardController>,
+    collapse_trim_timer: &Timer,
 ) {
+    let did_move = drag_moved.replace(false);
+    let started_collapsed = drag_started_collapsed.replace(false);
+
     is_dragging.set(false);
     win32::set_drag_active(false);
     drag_timer.stop();
     app.set_is_dragging(false);
     leave_deadline.set(None);
     wide_shrink_deadline.set(None);
-    if !app.get_is_expanded() && !app.get_fullscreen_hidden() && !region_is_collapsed.get() {
-        let mode = if app.get_pill_live_wide() {
-            win32::HitRegionMode::WidePill
-        } else {
-            win32::HitRegionMode::CompactPill
-        };
-        win32::set_hit_region_mode(app.window(), mode);
-        region_mode.set(mode);
-        region_is_collapsed.set(true);
+
+    if did_move {
+        // Real drag finished: save position, never toggle open/closed on release.
+        if !app.get_is_expanded() && !app.get_fullscreen_hidden() && !region_is_collapsed.get() {
+            let mode = if app.get_pill_live_wide() {
+                win32::HitRegionMode::WidePill
+            } else {
+                win32::HitRegionMode::CompactPill
+            };
+            win32::set_hit_region_mode(app.window(), mode);
+            region_mode.set(mode);
+            region_is_collapsed.set(true);
+        }
+        let (ax, ay) = anchor.get();
+        let (tx, ty) = win32::anchor_to_window_top_left(app.window(), ax, ay);
+        let mut cfg = config_state.borrow_mut();
+        cfg.x = Some(tx);
+        cfg.y = Some(ty);
+        config::save_config(&cfg);
+    } else if started_collapsed {
+        // Clean click (< 5px movement) on collapsed pill: open the expanded card!
+        open_notch_now(
+            app,
+            region_is_collapsed,
+            region_mode,
+            leave_deadline,
+            region_shrink_deadline,
+            allow_mid_collapse_reenter,
+            wide_shrink_deadline,
+            morph_active_until,
+            collapse_trim_timer,
+            wave_timer,
+            wave_phase,
+            stats_ctrl,
+            clipboard_ctrl,
+        );
+    } else if app.get_is_expanded() {
+        // Clean click (< 5px movement) on expanded header drag bar: collapse smoothly.
+        collapse_notch_now(
+            app,
+            false,
+            leave_deadline,
+            region_shrink_deadline,
+            allow_mid_collapse_reenter,
+            morph_active_until,
+            wave_timer,
+            wave_phase,
+            stats_ctrl,
+            clipboard_ctrl,
+            collapse_trim_timer,
+        );
     }
-    let (ax, ay) = anchor.get();
-    let (tx, ty) = win32::anchor_to_window_top_left(app.window(), ax, ay);
-    let mut cfg = config_state.borrow_mut();
-    cfg.x = Some(tx);
-    cfg.y = Some(ty);
-    config::save_config(&cfg);
 }
 
     // Fast global drag timer (~10ms) driven by Win32 GetCursorPos;
-    // when an elevated window holds focus (UIPI blocks GetAsyncKeyState), release is
+    // discriminates clean click (< 5px) from drag (>= 5px).
+    // When an elevated window holds focus (UIPI blocks GetAsyncKeyState), release is
     // detected via Slint TouchArea release/cancel or custom_wndproc WM_LBUTTONUP / WM_MOUSEMOVE.
     let drag_timer = Rc::new(Timer::default());
     {
@@ -815,11 +980,20 @@ fn end_active_drag(
         let anchor = anchor.clone();
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
+        let drag_start_cursor = drag_start_cursor.clone();
+        let drag_moved = drag_moved.clone();
+        let drag_started_collapsed = drag_started_collapsed.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
         let config_state = config_state.clone();
@@ -834,6 +1008,9 @@ fn end_active_drag(
             if let Some((cx, cy)) = win32::cursor_pos() {
                 let (ax, ay) = anchor.get();
                 drag_offset.set((cx - ax, cy - ay));
+                drag_start_cursor.set((cx, cy));
+                drag_moved.set(false);
+                drag_started_collapsed.set(!app.get_is_expanded());
                 is_dragging.set(true);
                 win32::set_drag_active(true);
                 leave_deadline.set(None);
@@ -845,17 +1022,27 @@ fn end_active_drag(
                     region_mode.set(win32::HitRegionMode::Full);
                     region_is_collapsed.set(false);
                 }
-                app.set_is_dragging(true);
 
                 let weak_drag = app.as_weak();
                 let anchor_drag = anchor.clone();
                 let config_state_drag = config_state.clone();
                 let is_dragging_drag = is_dragging.clone();
                 let drag_offset_drag = drag_offset.clone();
+                let drag_start_drag = drag_start_cursor.clone();
+                let drag_moved_drag = drag_moved.clone();
+                let drag_started_collapsed_drag = drag_started_collapsed.clone();
                 let region_is_collapsed_drag = region_is_collapsed.clone();
                 let region_mode_drag = region_mode.clone();
                 let leave_deadline_drag = leave_deadline.clone();
+                let region_shrink_drag = region_shrink_deadline.clone();
+                let allow_reenter_drag = allow_mid_collapse_reenter.clone();
                 let wide_shrink_deadline_drag = wide_shrink_deadline.clone();
+                let morph_drag = morph_active_until.clone();
+                let wave_timer_drag = wave_timer.clone();
+                let wave_phase_drag = wave_phase.clone();
+                let stats_drag = stats_ctrl.clone();
+                let clip_drag = clipboard_ctrl.clone();
+                let trim_drag = collapse_trim_timer.clone();
                 let drag_timer_inner = drag_timer.clone();
 
                 drag_timer.start(TimerMode::Repeated, Duration::from_millis(10), move || {
@@ -875,15 +1062,33 @@ fn end_active_drag(
                             &anchor_drag,
                             &config_state_drag,
                             &is_dragging_drag,
+                            &drag_moved_drag,
+                            &drag_started_collapsed_drag,
                             &drag_timer_inner,
                             &leave_deadline_drag,
+                            &region_shrink_drag,
+                            &allow_reenter_drag,
                             &region_is_collapsed_drag,
                             &region_mode_drag,
                             &wide_shrink_deadline_drag,
+                            &morph_drag,
+                            &wave_timer_drag,
+                            &wave_phase_drag,
+                            &stats_drag,
+                            &clip_drag,
+                            &trim_drag,
                         );
                         return;
                     }
                     if let Some((cx, cy)) = win32::cursor_pos() {
+                        if !drag_moved_drag.get() {
+                            if drag_exceeded_threshold(drag_start_drag.get(), (cx, cy)) {
+                                drag_moved_drag.set(true);
+                                app.set_is_dragging(true);
+                            } else {
+                                return;
+                            }
+                        }
                         let (ox, oy) = drag_offset_drag.get();
                         let next_anchor =
                             win32::clamp_and_snap_anchor(app.window(), cx - ox, cy - oy);
@@ -901,11 +1106,21 @@ fn end_active_drag(
         let anchor = anchor.clone();
         let config_state = config_state.clone();
         let is_dragging = is_dragging.clone();
+        let drag_moved = drag_moved.clone();
+        let drag_started_collapsed = drag_started_collapsed.clone();
         let drag_timer = drag_timer.clone();
         let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
 
         app.on_end_drag(move || {
             let Some(app) = weak.upgrade() else {
@@ -919,11 +1134,21 @@ fn end_active_drag(
                     &anchor,
                     &config_state,
                     &is_dragging,
+                    &drag_moved,
+                    &drag_started_collapsed,
                     &drag_timer,
                     &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
                     &region_is_collapsed,
                     &region_mode,
                     &wide_shrink_deadline,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl,
+                    &collapse_trim_timer,
                 );
             }
         });
@@ -939,11 +1164,16 @@ fn end_active_drag(
         let config_state = config_state.clone();
         let is_dragging = is_dragging.clone();
         let drag_offset = drag_offset.clone();
+        let drag_start_cursor = drag_start_cursor.clone();
+        let drag_moved = drag_moved.clone();
+        let drag_started_collapsed = drag_started_collapsed.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let morph_active_until = morph_active_until.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
@@ -983,6 +1213,8 @@ fn end_active_drag(
             status_ctrl.poll_power_dirty(&app);
             if !app.get_is_notch_visible() {
                 is_dragging.set(false);
+                drag_moved.set(false);
+                drag_started_collapsed.set(false);
                 win32::set_drag_active(false);
                 drag_timer.stop();
                 app.set_is_dragging(false);
@@ -998,7 +1230,7 @@ fn end_active_drag(
                 return;
             }
 
-            // Pause hover-to-expand and drag-over auto-expand completely while fullscreen-hidden
+            // Pause auto-expand and drag-over auto-expand completely while fullscreen-hidden
             if app.get_fullscreen_hidden() {
                 external_drag.set(false);
                 prev_lbutton_down.set(false);
@@ -1009,7 +1241,7 @@ fn end_active_drag(
                 return;
             }
 
-            // Pause hover-collapse while native OLE drag-out (DoDragDrop) is active
+            // Pause auto-collapse while native OLE drag-out (DoDragDrop) is active
             if shelf_ctrl.is_drag_out_active() {
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
@@ -1023,7 +1255,7 @@ fn end_active_drag(
                 return;
             };
 
-            // Pause auto-hide and hover-collapse completely while global drag is active
+            // Pause auto-hide and auto-collapse completely while press/drag is active
             if is_dragging.get() {
                 leave_deadline.set(None);
                 region_shrink_deadline.set(None);
@@ -1038,13 +1270,32 @@ fn end_active_drag(
                         &anchor,
                         &config_state,
                         &is_dragging,
+                        &drag_moved,
+                        &drag_started_collapsed,
                         &drag_timer,
                         &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
                         &region_is_collapsed,
                         &region_mode,
                         &wide_shrink_deadline,
+                        &morph_active_until,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                        &collapse_trim_timer,
                     );
+                    return;
                 } else {
+                    if !drag_moved.get() {
+                        if drag_exceeded_threshold(drag_start_cursor.get(), (cx, cy)) {
+                            drag_moved.set(true);
+                            app.set_is_dragging(true);
+                        } else {
+                            return;
+                        }
+                    }
                     let (ox, oy) = drag_offset.get();
                     let next_anchor =
                         win32::clamp_and_snap_anchor(app.window(), cx - ox, cy - oy);
@@ -1108,19 +1359,22 @@ fn end_active_drag(
                 } else {
                     match leave_deadline.get() {
                         None => {
-                            leave_deadline.set(Some(now + Duration::from_millis(250)));
+                            leave_deadline.set(Some(now + Duration::from_millis(1500)));
                         }
                         Some(deadline) if now >= deadline => {
-                            leave_deadline.set(None);
-                            app.set_is_shelf_drop_hover(false);
-                            app.set_shelf_copied_index(-1);
-                            app.set_is_expanded(false);
-                            sync_wave_timer(&app, &wave_timer, &wave_phase);
-                            stats_ctrl.sync(&app);
-                            clipboard_ctrl.sync_timer(&app);
-                            region_shrink_deadline
-                                .set(Some(now + Duration::from_millis(480)));
-                            schedule_collapse_trim(&collapse_trim_timer);
+                            collapse_notch_now(
+                                &app,
+                                true,
+                                &leave_deadline,
+                                &region_shrink_deadline,
+                                &allow_mid_collapse_reenter,
+                                &morph_active_until,
+                                &wave_timer,
+                                &wave_phase,
+                                &stats_ctrl,
+                                &clipboard_ctrl,
+                                &collapse_trim_timer,
+                            );
                         }
                         Some(_) => {}
                     }
@@ -1128,30 +1382,42 @@ fn end_active_drag(
             } else {
                 leave_deadline.set(None);
 
-                if collapsed_rect.contains(cx, cy) {
-                    region_shrink_deadline.set(None);
-                    wide_shrink_deadline.set(None);
-                    collapse_trim_timer.stop();
-                    if region_is_collapsed.get() {
-                        win32::clear_hit_region(app.window());
-                        region_mode.set(win32::HitRegionMode::Full);
-                        region_is_collapsed.set(false);
-                    }
-                    if external_drag.get() {
+                // Hover-to-open is DISABLED. Only auto-expand on:
+                // 1) External file drag from Explorer over the collapsed pill (opens Shelf tab)
+                // 2) Cursor re-entering during the 420ms collapse glide-back
+                let external_drag_over = external_drag.get() && collapsed_rect.contains(cx, cy);
+                let mid_collapse_reenter = allow_mid_collapse_reenter.get()
+                    && region_shrink_deadline.get().is_some()
+                    && expanded_rect.contains(cx, cy);
+
+                if external_drag_over || mid_collapse_reenter {
+                    if external_drag_over {
                         app.set_active_tab(1);
                         app.set_is_shelf_drop_hover(true);
                     } else {
                         app.set_is_shelf_drop_hover(false);
                     }
-                    app.set_is_expanded(true);
-                    sync_wave_timer(&app, &wave_timer, &wave_phase);
-                    stats_ctrl.sync(&app);
-                    clipboard_ctrl.sync_timer(&app);
+                    open_notch_now(
+                        &app,
+                        &region_is_collapsed,
+                        &region_mode,
+                        &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
+                        &wide_shrink_deadline,
+                        &morph_active_until,
+                        &collapse_trim_timer,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                    );
                 } else {
                     app.set_is_shelf_drop_hover(false);
                     if !region_is_collapsed.get() {
                         if let Some(deadline) = region_shrink_deadline.get() {
                             if now >= deadline {
+                                allow_mid_collapse_reenter.set(false);
                                 region_shrink_deadline.set(None);
                                 wide_shrink_deadline.set(None);
                                 let mode = if want_wide {
@@ -1172,7 +1438,7 @@ fn end_active_drag(
                             region_mode.set(win32::HitRegionMode::WidePill);
                         }
                     } else if region_mode.get() == win32::HitRegionMode::WidePill {
-                        // All live activities ended -> wait ~320ms (after 280ms shrink morph) before shrinking region
+                        // All live activities ended -> wait ~320ms (after 260ms shrink morph) before shrinking region
                         match wide_shrink_deadline.get() {
                             None => {
                                 wide_shrink_deadline.set(Some(now + Duration::from_millis(320)));
@@ -1202,6 +1468,7 @@ fn end_active_drag(
         let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
         let external_drag = external_drag.clone();
         let wave_timer = wave_timer.clone();
@@ -1209,6 +1476,7 @@ fn end_active_drag(
         let stats_ctrl = stats_ctrl.clone();
         let clipboard_ctrl = clipboard_ctrl.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
+        let morph_active_until = morph_active_until.clone();
 
         Rc::new(move |app: &AppWindow| {
             if app.get_fullscreen_hidden() {
@@ -1217,7 +1485,9 @@ fn end_active_drag(
             let was_expanded = app.get_is_expanded();
             leave_deadline.set(None);
             region_shrink_deadline.set(None);
+            allow_mid_collapse_reenter.set(false);
             wide_shrink_deadline.set(None);
+            morph_active_until.set(Some(Instant::now() + Duration::from_millis(260)));
             external_drag.set(false);
             app.set_is_shelf_drop_hover(false);
             app.set_is_expanded(false);
@@ -1256,6 +1526,7 @@ fn end_active_drag(
         let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
@@ -1279,6 +1550,7 @@ fn end_active_drag(
             region_is_collapsed.set(true);
             leave_deadline.set(None);
             region_shrink_deadline.set(None);
+            allow_mid_collapse_reenter.set(false);
             wide_shrink_deadline.set(None);
             app.set_fullscreen_hidden(false);
             sync_wave_timer(app, &wave_timer, &wave_phase);
@@ -1287,12 +1559,13 @@ fn end_active_drag(
         })
     };
 
-    // Lightweight 500ms Fullscreen Detector (zero CPU impact, paused while actively dragging)
+    // Lightweight 500ms Fullscreen Detector (zero CPU impact, paused while actively dragging or morphing)
     let fullscreen_poll_timer = Timer::default();
     {
         let weak = app.as_weak();
         let configured = configured.clone();
         let is_dragging = is_dragging.clone();
+        let morph_active_until = morph_active_until.clone();
         let fullscreen_auto_hide = fullscreen_auto_hide.clone();
         let shelf_ctrl = shelf_ctrl.clone();
         let enter_fs = enter_fullscreen_hide.clone();
@@ -1304,6 +1577,7 @@ fn end_active_drag(
             };
             if !configured.get()
                 || is_dragging.get()
+                || is_morph_active(&morph_active_until)
                 || shelf_ctrl.is_drag_out_active()
                 || !app.get_is_notch_visible()
             {
@@ -1467,6 +1741,8 @@ fn end_active_drag(
         let clipboard_ctrl = clipboard_ctrl.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
@@ -1480,14 +1756,19 @@ fn end_active_drag(
                 return;
             }
             if let Some(app) = weak.upgrade() {
-                leave_deadline.set(None);
-                app.set_copied_row_index(-1);
-                app.set_is_expanded(false);
-                sync_wave_timer(&app, &wave_timer, &wave_phase);
-                stats_ctrl.sync(&app);
-                clipboard_ctrl.sync_timer(&app);
-                region_shrink_deadline.set(Some(Instant::now() + Duration::from_millis(480)));
-                schedule_collapse_trim(&collapse_trim_timer);
+                collapse_notch_now(
+                    &app,
+                    false,
+                    &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl,
+                    &collapse_trim_timer,
+                );
             }
             win32::trigger_ctrl_v_paste();
         });
@@ -1603,6 +1884,8 @@ fn end_active_drag(
         let weak = app.as_weak();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
         let stats_ctrl = stats_ctrl.clone();
@@ -1612,13 +1895,19 @@ fn end_active_drag(
 
         move || {
             if let Some(app) = weak.upgrade() {
-                leave_deadline.set(None);
-                app.set_is_expanded(false);
-                sync_wave_timer(&app, &wave_timer, &wave_phase);
-                stats_ctrl.sync(&app);
-                clipboard_ctrl_rec.sync_timer(&app);
-                region_shrink_deadline.set(Some(Instant::now() + Duration::from_millis(480)));
-                schedule_collapse_trim(&collapse_trim_timer);
+                collapse_notch_now(
+                    &app,
+                    false,
+                    &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl_rec,
+                    &collapse_trim_timer,
+                );
             }
             record_timer.start(TimerMode::SingleShot, Duration::from_millis(200), move || {
                 win32::trigger_screen_record_capture();
@@ -1632,6 +1921,43 @@ fn end_active_drag(
             trigger_screen_record();
         });
     }
+
+    // Explicit header collapse button (glides shut immediately without 1500ms wait)
+    {
+        let weak = app.as_weak();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+
+        app.on_collapse_notch(move || {
+            if let Some(app) = weak.upgrade() {
+                collapse_notch_now(
+                    &app,
+                    false,
+                    &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl,
+                    &collapse_trim_timer,
+                );
+            }
+        });
+    }
+
+    // In-notch Quit button (uses the exact same clean shutdown path as Tray -> Quit)
+    app.on_request_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
 
     // System tray setup & MenuEvent polling timer
     let tray_state = tray::create_tray(fullscreen_auto_hide.get())?;
@@ -1658,6 +1984,7 @@ fn end_active_drag(
         let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
         let wave_timer = wave_timer.clone();
         let wave_phase = wave_phase.clone();
@@ -1666,8 +1993,12 @@ fn end_active_drag(
         let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
         let trigger_screen_record = trigger_screen_record.clone();
+        let morph_active_until = morph_active_until.clone();
 
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
+            if is_morph_active(&morph_active_until) {
+                return;
+            }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == quit_id {
                     let _ = slint::quit_event_loop();
@@ -1732,6 +2063,7 @@ fn end_active_drag(
                         app.set_is_dragging(false);
                         leave_deadline.set(None);
                         region_shrink_deadline.set(None);
+                        allow_mid_collapse_reenter.set(false);
                         wide_shrink_deadline.set(None);
                         app.set_is_expanded(false);
                         app.set_is_notch_visible(next_vis);

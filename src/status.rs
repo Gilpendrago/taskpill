@@ -4,13 +4,14 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Timer, TimerMode};
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use slint::{ComponentHandle, SharedString, Timer, TimerMode};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, SYSTEMTIME};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_QWORD, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW,
     RegOpenKeyExW, RegQueryValueExW,
 };
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::{AppWindow, win32};
 
@@ -208,19 +209,35 @@ pub fn read_power_status() -> Option<PowerStatus> {
     })
 }
 
-/// Lightweight UI-thread controller for live mic privacy dot & instant iPhone-style
+/// Formats the current local time in 12-hour format (e.g. `"10:32 PM"`) using Win32 `GetLocalTime`.
+pub fn format_local_clock() -> String {
+    let mut st = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut st) };
+    let (hour12, suffix) = match st.wHour {
+        0 => (12, "AM"),
+        1..=11 => (st.wHour, "AM"),
+        12 => (12, "PM"),
+        h => (h - 12, "PM"),
+    };
+    format!("{hour12}:{:02} {suffix}", st.wMinute)
+}
+
+/// Lightweight UI-thread controller for live mic privacy dot, live local clock, & instant iPhone-style
 /// charging / low-battery Dynamic Island banners (`WM_POWERBROADCAST` + 3s fallback).
 pub struct StatusController {
     mic_timer: Timer,
     battery_timer: Timer,
+    clock_timer: Timer,
     banner_timer: Rc<Timer>,
     charging_anim_timer: Rc<Timer>,
     last_mic_active: Cell<bool>,
     last_battery_pct: Cell<Option<u8>>,
     last_battery_low: Cell<bool>,
+    last_clock_text: RefCell<String>,
     prev_is_charging: Cell<Option<bool>>,
     low_banner_shown: Cell<bool>,
     on_live_state_changed: RefCell<Option<Rc<dyn Fn(&AppWindow)>>>,
+    morph_active_until: RefCell<Option<Rc<Cell<Option<Instant>>>>>,
 }
 
 impl StatusController {
@@ -228,19 +245,36 @@ impl StatusController {
         let ctrl = Rc::new(Self {
             mic_timer: Timer::default(),
             battery_timer: Timer::default(),
+            clock_timer: Timer::default(),
             banner_timer: Rc::new(Timer::default()),
             charging_anim_timer: Rc::new(Timer::default()),
             last_mic_active: Cell::new(false),
             last_battery_pct: Cell::new(None),
             last_battery_low: Cell::new(false),
+            last_clock_text: RefCell::new(String::new()),
             prev_is_charging: Cell::new(None),
             low_banner_shown: Cell::new(false),
             on_live_state_changed: RefCell::new(None),
+            morph_active_until: RefCell::new(None),
         });
 
-        // Perform initial read immediately so dots/percent reflect real state right away
+        // Perform initial read immediately so clock/dots/percent reflect real state right away
+        ctrl.poll_clock(app);
         ctrl.poll_mic(app);
         ctrl.poll_battery(app);
+
+        {
+            let weak = app.as_weak();
+            let c = Rc::clone(&ctrl);
+            ctrl.clock_timer
+                .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                    if let Some(app) = weak.upgrade() {
+                        if app.get_is_notch_visible() && !c.is_morphing() {
+                            c.poll_clock(&app);
+                        }
+                    }
+                });
+        }
 
         {
             let weak = app.as_weak();
@@ -248,7 +282,7 @@ impl StatusController {
             ctrl.mic_timer
                 .start(TimerMode::Repeated, Duration::from_millis(1500), move || {
                     if let Some(app) = weak.upgrade() {
-                        if app.get_is_notch_visible() {
+                        if app.get_is_notch_visible() && !c.is_morphing() {
                             c.poll_mic(&app);
                         }
                     }
@@ -261,7 +295,7 @@ impl StatusController {
             ctrl.battery_timer
                 .start(TimerMode::Repeated, Duration::from_secs(3), move || {
                     if let Some(app) = weak.upgrade() {
-                        if app.get_is_notch_visible() {
+                        if app.get_is_notch_visible() && !c.is_morphing() {
                             c.poll_battery(&app);
                         }
                     }
@@ -269,6 +303,29 @@ impl StatusController {
         }
 
         ctrl
+    }
+
+    pub fn set_morph_guard(&self, guard: Rc<Cell<Option<Instant>>>) {
+        *self.morph_active_until.borrow_mut() = Some(guard);
+    }
+
+    fn is_morphing(&self) -> bool {
+        if let Some(guard) = self.morph_active_until.borrow().as_ref() {
+            if let Some(until) = guard.get() {
+                if Instant::now() < until {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn poll_clock(&self, app: &AppWindow) {
+        let now_str = format_local_clock();
+        if *self.last_clock_text.borrow() != now_str {
+            *self.last_clock_text.borrow_mut() = now_str.clone();
+            app.set_clock_text(SharedString::from(now_str));
+        }
     }
 
     pub fn set_on_live_state_changed(&self, cb: Rc<dyn Fn(&AppWindow)>) {
@@ -368,12 +425,14 @@ impl StatusController {
         };
 
         if !status.has_battery {
+            app.set_has_battery(false);
             if self.last_battery_low.replace(false) {
                 app.set_battery_low(false);
             }
             self.prev_is_charging.set(Some(status.is_charging));
             return;
         }
+        app.set_has_battery(true);
 
         if self.last_battery_pct.replace(Some(status.battery_percent))
             != Some(status.battery_percent)
