@@ -1,11 +1,11 @@
 use core::ffi::c_void;
-use core::mem::size_of;
+use core::mem::{size_of, transmute};
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
@@ -27,6 +27,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -46,14 +47,17 @@ use windows_sys::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, ChangeWindowMessageFilterEx, DefWindowProcW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_WNDPROC, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
+    AppendMenuW, CallWindowProcW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+    GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLIPBOARDUPDATE,
-    WM_DROPFILES, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, MF_STRING, MSGFLT_ALLOW, PostMessageW,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLIPBOARDUPDATE, WM_DROPFILES,
+    WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WNDCLASSW, WNDPROC, WS_BORDER,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     WS_VISIBLE,
 };
@@ -255,23 +259,244 @@ static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_RELEASED_SIGNAL: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static WTS_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static POWER_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static MENU_HELPER_HWND: AtomicIsize = AtomicIsize::new(0);
+static CONTEXT_MENU_DIRTY: AtomicBool = AtomicBool::new(false);
+static CONTEXT_MENU_X: AtomicI32 = AtomicI32::new(0);
+static CONTEXT_MENU_Y: AtomicI32 = AtomicI32::new(0);
 static SHELF_DIRTY: AtomicBool = AtomicBool::new(false);
 static POWER_DIRTY: AtomicBool = AtomicBool::new(false);
+static SESSION_LOCKED_DIRTY: AtomicBool = AtomicBool::new(false);
 static WAKE_RECOVERY_DIRTY: AtomicBool = AtomicBool::new(false);
 static DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// {E00958C0-C213-4ACE-AC77-FECCED2EEEA5}
+const GUID_POWER_SAVING_STATUS: WinGuid = WinGuid {
+    data1: 0xE009_58C0,
+    data2: 0xC213,
+    data3: 0x4ACE,
+    data4: [0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5],
+};
+
+type WtsRegisterSessionNotificationFn = unsafe extern "system" fn(HWND, u32) -> i32;
+type WtsUnRegisterSessionNotificationFn = unsafe extern "system" fn(HWND) -> i32;
+type RegisterPowerSettingNotificationFn =
+    unsafe extern "system" fn(HANDLE, *const WinGuid, u32) -> HANDLE;
+type UnregisterPowerSettingNotificationFn = unsafe extern "system" fn(HANDLE) -> i32;
+type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+type FlushMenuThemesFn = unsafe extern "system" fn();
+
+struct WtsApiFns {
+    register: Option<WtsRegisterSessionNotificationFn>,
+    unregister: Option<WtsUnRegisterSessionNotificationFn>,
+}
+
+struct PowerNotifyFns {
+    register: Option<RegisterPowerSettingNotificationFn>,
+    unregister: Option<UnregisterPowerSettingNotificationFn>,
+}
+
+fn wts_api() -> &'static WtsApiFns {
+    static FNS: OnceLock<WtsApiFns> = OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        const WTSAPI32: [u16; 13] = [
+            b'w' as u16, b't' as u16, b's' as u16, b'a' as u16, b'p' as u16, b'i' as u16,
+            b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = LoadLibraryW(WTSAPI32.as_ptr());
+        if module.is_null() {
+            return WtsApiFns {
+                register: None,
+                unregister: None,
+            };
+        }
+        let register = GetProcAddress(module, c"WTSRegisterSessionNotification".as_ptr().cast())
+            .map(|p| transmute::<_, WtsRegisterSessionNotificationFn>(p));
+        let unregister =
+            GetProcAddress(module, c"WTSUnRegisterSessionNotification".as_ptr().cast())
+                .map(|p| transmute::<_, WtsUnRegisterSessionNotificationFn>(p));
+        WtsApiFns {
+            register,
+            unregister,
+        }
+    })
+}
+
+fn power_notify_api() -> &'static PowerNotifyFns {
+    static FNS: OnceLock<PowerNotifyFns> = OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        const USER32: [u16; 11] = [
+            b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
+            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = LoadLibraryW(USER32.as_ptr());
+        if module.is_null() {
+            return PowerNotifyFns {
+                register: None,
+                unregister: None,
+            };
+        }
+        let register = GetProcAddress(module, c"RegisterPowerSettingNotification".as_ptr().cast())
+            .map(|p| transmute::<_, RegisterPowerSettingNotificationFn>(p));
+        let unregister =
+            GetProcAddress(module, c"UnregisterPowerSettingNotification".as_ptr().cast())
+                .map(|p| transmute::<_, UnregisterPowerSettingNotificationFn>(p));
+        PowerNotifyFns {
+            register,
+            unregister,
+        }
+    })
+}
+
+/// Enables Windows 10/11 dark-mode native popup menus via `uxtheme.dll` ordinals 135 & 136.
+/// Safely ignored if unavailable.
+pub fn enable_dark_mode_menus() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| unsafe {
+        const UXTHEME: [u16; 12] = [
+            b'u' as u16, b'x' as u16, b't' as u16, b'h' as u16, b'e' as u16, b'm' as u16,
+            b'e' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = LoadLibraryW(UXTHEME.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        if let Some(p) = GetProcAddress(module, 135usize as *const u8) {
+            let set_mode: SetPreferredAppModeFn = transmute(p);
+            let _ = set_mode(2); // ForceDark
+        }
+        if let Some(p) = GetProcAddress(module, 136usize as *const u8) {
+            let flush: FlushMenuThemesFn = transmute(p);
+            flush();
+        }
+    });
+}
+
+fn ensure_menu_helper_hwnd() -> HWND {
+    let existing = MENU_HELPER_HWND.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as HWND;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let class_name = to_wide_null("notchrs_menu_owner");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if !hwnd.is_null() {
+            MENU_HELPER_HWND.store(hwnd as isize, Ordering::Release);
+        }
+        hwnd
+    }
+}
+
+pub fn destroy_menu_helper() {
+    let raw = MENU_HELPER_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = DestroyWindow(raw as HWND);
+        }
+    }
+}
+
+pub fn take_context_menu_request() -> Option<(i32, i32)> {
+    if !CONTEXT_MENU_DIRTY.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    Some((
+        CONTEXT_MENU_X.load(Ordering::Acquire),
+        CONTEXT_MENU_Y.load(Ordering::Acquire),
+    ))
+}
+
+/// Shows a native dark-mode Win32 context menu at `(x, y)` owned by a hidden 0x0 helper HWND
+/// so the visible `WS_EX_NOACTIVATE` notch window never activates or flashes.
+/// Returns `true` if the user clicked `"Quit notchrs"`.
+pub fn show_quit_context_menu(x: i32, y: i32) -> bool {
+    let helper = ensure_menu_helper_hwnd();
+    if helper.is_null() {
+        return false;
+    }
+    unsafe {
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return false;
+        }
+        let label = to_wide_null("Quit notchrs");
+        let _ = AppendMenuW(hmenu, MF_STRING, 1, label.as_ptr());
+        let _ = SetForegroundWindow(helper);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            x,
+            y,
+            helper,
+            null(),
+        );
+        let _ = PostMessageW(helper, WM_NULL, 0, 0);
+        let _ = DestroyMenu(hmenu);
+        cmd == 1
+    }
+}
+
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+const WM_ERASEBKGND_MSG: u32 = 0x0014;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
+const WM_RBUTTONUP_MSG: u32 = 0x0205;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+const WTS_SESSION_LOCK_FLAG: usize = 0x7;
+const WTS_SESSION_UNLOCK_FLAG: usize = 0x8;
 const PBT_APMRESUMESUSPEND_FLAG: usize = 0x0007;
 const PBT_APMPOWERSTATUSCHANGE_FLAG: usize = 0x000A;
 const PBT_APMRESUMEAUTOMATIC_FLAG: usize = 0x0012;
+const PBT_POWERSETTINGCHANGE_FLAG: usize = 0x8013;
 const MK_LBUTTON_FLAG: usize = 0x0001;
 
 pub fn take_power_dirty() -> bool {
     POWER_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_session_locked_dirty() -> bool {
+    SESSION_LOCKED_DIRTY.swap(false, Ordering::AcqRel)
 }
 
 pub fn take_wake_recovery_dirty() -> bool {
@@ -317,6 +542,28 @@ pub fn unregister_clipboard_listener() {
     }
 }
 
+pub fn unregister_session_notification() {
+    let raw = WTS_LISTENER_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        if let Some(unregister) = wts_api().unregister {
+            unsafe {
+                let _ = unregister(raw as HWND);
+            }
+        }
+    }
+}
+
+pub fn unregister_power_setting_notification() {
+    let raw = POWER_NOTIFY_HANDLE.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        if let Some(unregister) = power_notify_api().unregister {
+            unsafe {
+                let _ = unregister(raw as HANDLE);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn notch_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -324,15 +571,25 @@ unsafe extern "system" fn notch_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND_MSG => 1,
         WM_NCACTIVATE => 1,
         WM_NCPAINT => 0,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_RBUTTONUP_MSG => {
+            let mut pt = POINT { x: 0, y: 0 };
+            if unsafe { GetCursorPos(&mut pt) } != 0 {
+                CONTEXT_MENU_X.store(pt.x, Ordering::Release);
+                CONTEXT_MENU_Y.store(pt.y, Ordering::Release);
+                CONTEXT_MENU_DIRTY.store(true, Ordering::Release);
+            }
+            0
+        }
         WM_CLIPBOARDUPDATE => {
             CLIPBOARD_DIRTY.store(true, Ordering::Release);
             0
         }
         WM_POWERBROADCAST_MSG => {
-            if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG {
+            if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG || wparam == PBT_POWERSETTINGCHANGE_FLAG {
                 POWER_DIRTY.store(true, Ordering::Release);
             } else if wparam == PBT_APMRESUMEAUTOMATIC_FLAG || wparam == PBT_APMRESUMESUSPEND_FLAG {
                 WAKE_RECOVERY_DIRTY.store(true, Ordering::Release);
@@ -345,6 +602,22 @@ unsafe extern "system" fn notch_wndproc(
                 unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
             } else {
                 1
+            }
+        }
+        WM_WTSSESSION_CHANGE_MSG => {
+            if wparam == WTS_SESSION_LOCK_FLAG {
+                SESSION_LOCKED_DIRTY.store(true, Ordering::Release);
+            } else if wparam == WTS_SESSION_UNLOCK_FLAG {
+                WAKE_RECOVERY_DIRTY.store(true, Ordering::Release);
+                POWER_DIRTY.store(true, Ordering::Release);
+            }
+            let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_DISPLAYCHANGE_MSG => {
@@ -462,6 +735,30 @@ pub fn try_configure_floating_window(
                     CLIPBOARD_LISTENER_HWND.store(hwnd as isize, Ordering::Release);
                 }
 
+                // Register Windows session lock/unlock notification once at startup
+                if WTS_LISTENER_HWND.load(Ordering::Relaxed) == 0 {
+                    if let Some(register) = wts_api().register {
+                        if register(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 {
+                            WTS_LISTENER_HWND.store(hwnd as isize, Ordering::Release);
+                        }
+                    }
+                }
+
+                // Register real-time Energy/Battery Saver status change notification once at startup
+                if POWER_NOTIFY_HANDLE.load(Ordering::Relaxed) == 0 {
+                    if let Some(register) = power_notify_api().register {
+                        let handle =
+                            register(hwnd, &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+                        if !handle.is_null() {
+                            POWER_NOTIFY_HANDLE.store(handle as isize, Ordering::Release);
+                        }
+                    }
+                }
+
+                // Pre-create hidden 0x0 context-menu owner window and enable dark-mode menus once
+                enable_dark_mode_menus();
+                let _ = ensure_menu_helper_hwnd();
+
                 // Enable native WM_DROPFILES intake + UIPI-safe message filter
                 DragAcceptFiles(hwnd, 1);
                 ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
@@ -547,9 +844,10 @@ pub enum HitRegionMode {
 /// so `SetWindowRgn` is strictly invoked only on actual state transitions.
 static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Clears the hit-test region so the full `740x380` transparent window accepts input.
+/// Clears the hit-test region so the full `740x380` transparent window accepts input,
+/// passing `bRedraw = 1` so an expanding card is never clipped to a stale pill strip.
 pub fn clear_hit_region(window: &slint::Window) {
-    set_hit_region_mode(window, HitRegionMode::Full);
+    set_hit_region_mode_ex(window, HitRegionMode::Full, true);
 }
 
 /// Backwards-compatible helper mapping `true -> CompactPill`, `false -> Full`.
@@ -567,10 +865,21 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
 /// Applies a discrete hit-test region (`CompactPill` ~276x54, `WidePill` ~350x58, `Full`, or empty `Hidden` `0x0`).
 /// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates.
 pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
+    set_hit_region_mode_ex(window, mode, false);
+}
+
+/// Forces `SetWindowRgn` even if the cached state already matches `mode`, passing `bRedraw = redraw`.
+pub fn apply_hit_region_force(window: &slint::Window, mode: HitRegionMode, redraw: bool) {
+    HIT_REGION_STATE.store(0, Ordering::Relaxed);
+    set_hit_region_mode_ex(window, mode, redraw);
+}
+
+fn set_hit_region_mode_ex(window: &slint::Window, mode: HitRegionMode, redraw: bool) {
     let target_state = mode as u8;
     if HIT_REGION_STATE.load(Ordering::Relaxed) == target_state {
         return;
     }
+    let b_redraw = if redraw { 1 } else { 0 };
 
     window.with_winit_window(|winit_win| {
         let Some(hwnd) = extract_hwnd(winit_win) else {
@@ -592,7 +901,7 @@ pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
                     let left = (win_w - reg_w) / 2;
                     let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
                     if !rgn.is_null() {
-                        if SetWindowRgn(hwnd, rgn, 0) == 0 {
+                        if SetWindowRgn(hwnd, rgn, b_redraw) == 0 {
                             DeleteObject(rgn);
                         } else {
                             HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
@@ -600,13 +909,13 @@ pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
                     }
                 }
                 HitRegionMode::Full => {
-                    SetWindowRgn(hwnd, null_mut(), 0);
+                    SetWindowRgn(hwnd, null_mut(), b_redraw);
                     HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
                 }
                 HitRegionMode::Hidden => {
                     let rgn = CreateRectRgn(0, 0, 0, 0);
                     if !rgn.is_null() {
-                        if SetWindowRgn(hwnd, rgn, 0) == 0 {
+                        if SetWindowRgn(hwnd, rgn, b_redraw) == 0 {
                             DeleteObject(rgn);
                         } else {
                             HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
@@ -618,9 +927,20 @@ pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
     });
 }
 
-/// Recovers DWM glass frame, topmost z-order, discrete `CompactPill` hit region,
-/// and `femtovg` surface repaint after system sleep resume or display change.
-pub fn recover_window_after_wake(window: &slint::Window) {
+/// Requests a non-erasing Slint + `femtovg` repaint (zero `RDW_ERASE` square flash).
+pub fn force_redraw_now(window: &slint::Window) {
+    window.request_redraw();
+}
+
+/// Atomically recovers the window after unlock / sleep / display change with zero square flash:
+/// - Never clears the region with `SetWindowRgn(hwnd, null, 1)`.
+/// - Never passes `SWP_FRAMECHANGED` or `RDW_ERASE`.
+/// - Applies the exact `CompactPill` or `WidePill` region in ONE call (`bRedraw = 0`),
+///   re-asserts topmost silently (`SWP_NOREDRAW`), re-extends DWM margins, and requests repaint.
+pub fn recover_window_after_wake(window: &slint::Window, mode: HitRegionMode) {
+    HIT_REGION_STATE.store(0, Ordering::Relaxed);
+    set_hit_region_mode_ex(window, mode, false);
+
     window.with_winit_window(|winit_win| {
         if let Some(hwnd) = extract_hwnd(winit_win) {
             unsafe {
@@ -638,13 +958,11 @@ pub fn recover_window_after_wake(window: &slint::Window) {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
                 );
             }
         }
     });
-    HIT_REGION_STATE.store(0, Ordering::Relaxed);
-    set_hit_region_mode(window, HitRegionMode::CompactPill);
     window.request_redraw();
 }
 

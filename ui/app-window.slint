@@ -170,6 +170,7 @@ export component AppWindow inherits Window {
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
     in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats, 4: Tools
+    in-out property <int> redraw-nonce: 0;
 
     // Live 12-hour local clock (updated via Win32 GetLocalTime)
     in-out property <string> clock-text: "10:32 PM";
@@ -236,8 +237,8 @@ export component AppWindow inherits Window {
     // Header Popovers (mutually exclusive; zero background polling)
     in-out property <bool> battery-popover-open: false;
     in-out property <bool> power-popover-open: false;
-    in-out property <int> power-mode: -1; // 0 = Efficiency, 1 = Balanced, 2 = Performance, -1 = custom/unknown
-    in-out property <string> power-status-note: "";
+    in-out property <bool> battery-saver-on: false;
+    in-out property <string> battery-saver-note: "";
     in-out property <int> power-armed-action: 0; // 0 = none, 1 = Sleep, 2 = Restart, 3 = Shutdown
     in-out property <bool> power-armed-pulse: false;
 
@@ -372,7 +373,7 @@ export component AppWindow inherits Window {
     callback timer-reset();
     callback battery-popover-opened();
     callback power-popover-closed();
-    callback power-set-mode(int);
+    callback toggle-battery-saver();
     callback power-action-clicked(int);
     callback power-disarm();
 
@@ -429,6 +430,16 @@ export component AppWindow inherits Window {
         y: 0px;
         opacity: 1.0;
         background: transparent;
+        clip: true;
+
+        // Invisible redraw-nonce anchor so post-lock/post-wake recovery always forces a full femtovg repaint
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 1px;
+            height: 1px;
+            background: Math.mod(root.redraw-nonce, 2) == 0 ? #00000001 : #00000002;
+        }
 
         states [
             fs-hidden when root.fullscreen-hidden : {
@@ -593,7 +604,7 @@ export component AppWindow inherits Window {
                 x: (parent.width - self.width) / 2;
                 y: 0px;
                 opacity: 1.0;
-                visible: self.opacity > 0.01;
+                visible: !root.is-expanded && self.opacity > 0.01;
                 animate width, height {
                     duration: 260ms;
                     easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
@@ -681,10 +692,10 @@ export component AppWindow inherits Window {
                         }
 
                         if root.has-battery : HorizontalLayout {
-                            spacing: 5px;
+                            spacing: 4px;
                             alignment: center;
 
-                            Rectangle {
+                            if !root.battery-saver-on : Rectangle {
                                 width: 7px;
                                 height: 7px;
                                 y: (parent.height - self.height) / 2;
@@ -692,11 +703,32 @@ export component AppWindow inherits Window {
                                 background: root.battery-low ? #F87171 : (root.battery-percent <= 35 ? #FBBF24 : #4ADE80);
                             }
 
+                            if root.battery-saver-on : Rectangle {
+                                width: 11px;
+                                height: 11px;
+                                y: (parent.height - self.height) / 2;
+
+                                Path {
+                                    width: 11px;
+                                    height: 11px;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
+                                    fill: #22C55E55;
+                                    stroke: #4ADE80;
+                                    stroke-width: 2.2px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                }
+                            }
+
                             Text {
                                 text: root.battery-percent + "%";
                                 font-size: 12.5px;
-                                font-weight: 500;
-                                color: root.battery-low ? #FCA5A5 : #CBD5E1;
+                                font-weight: root.battery-saver-on ? 600 : 500;
+                                color: root.battery-saver-on ? #86EFAC : (root.battery-low ? #FCA5A5 : #CBD5E1);
                                 vertical-alignment: center;
                             }
                         }
@@ -753,7 +785,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             alignment: end;
 
-                            if root.mic-active || root.battery-low || root.share-active : HorizontalLayout {
+                            if root.mic-active || root.battery-low || root.battery-saver-on || root.share-active : HorizontalLayout {
                                 spacing: 5px;
                                 alignment: center;
 
@@ -771,6 +803,27 @@ export component AppWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 3px;
                                     background: #FF4D4D;
+                                }
+
+                                if root.battery-saver-on : Rectangle {
+                                    width: 10px;
+                                    height: 10px;
+                                    y: (parent.height - self.height) / 2;
+
+                                    Path {
+                                        width: 10px;
+                                        height: 10px;
+                                        viewbox-x: 0;
+                                        viewbox-y: 0;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
+                                        fill: #22C55E55;
+                                        stroke: #4ADE80;
+                                        stroke-width: 2.3px;
+                                        stroke-line-cap: round;
+                                        stroke-line-join: round;
+                                    }
                                 }
 
                                 if root.share-active : Rectangle {
@@ -1201,7 +1254,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Right: ONLY 3 circular icon buttons (Battery Modes, Power Options, Collapse)
+                    // Right: ONLY 3 circular icon buttons (Battery Saver, Power Options, Collapse)
                     HorizontalLayout {
                         x: parent.width - 118px;
                         y: 2px;
@@ -1210,18 +1263,20 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         alignment: end;
 
-                        // 1. Battery Modes button
+                        // 1. Battery Saver button
                         Rectangle {
                             width: 34px;
                             height: 34px;
                             border-radius: 17px;
                             background: bat-btn-ta.pressed ? root.theme-accent-soft
                                 : (root.battery-popover-open ? root.theme-accent-soft
-                                    : (bat-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A)));
+                                    : (root.battery-saver-on ? #10B98126
+                                        : (bat-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A))));
                             border-width: 1px;
                             border-color: root.battery-popover-open ? root.theme-accent-border
                                 : (root.battery-low ? #F8717188
-                                    : (bat-btn-ta.has-hover ? #FFFFFF33 : #FFFFFF16));
+                                    : (root.battery-saver-on ? #34D39988
+                                        : (bat-btn-ta.has-hover ? #FFFFFF33 : #FFFFFF16)));
                             animate background, border-color { duration: 140ms; easing: ease-out; }
 
                             bat-btn-ta := TouchArea {
@@ -1229,7 +1284,7 @@ export component AppWindow inherits Window {
                                 mouse-cursor: pointer;
                                 changed has-hover => {
                                     if (self.has-hover) {
-                                        root.show-tip(43, "Battery Modes", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        root.show-tip(43, "Battery Saver", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                     } else {
                                         root.hide-tip(43);
                                     }
@@ -1256,10 +1311,11 @@ export component AppWindow inherits Window {
                                 y: 12px;
                                 border-radius: 2.5px;
                                 border-width: 1.5px;
-                                border-color: root.battery-popover-open ? root.theme-accent
-                                    : (root.battery-low ? #F87171
-                                        : (root.battery-charging ? #4ADE80
-                                            : (bat-btn-ta.has-hover ? #FFFFFF : #FFFFFFB8)));
+                                border-color: root.battery-saver-on ? #4ADE80
+                                    : (root.battery-popover-open ? root.theme-accent
+                                        : (root.battery-low ? #F87171
+                                            : (root.battery-charging ? #4ADE80
+                                                : (bat-btn-ta.has-hover ? #FFFFFF : #FFFFFFB8))));
                                 background: transparent;
 
                                 Rectangle {
@@ -1268,9 +1324,10 @@ export component AppWindow inherits Window {
                                     width: max(2px, (parent.width - 4px) * (root.has-battery ? clamp(root.battery-percent / 100.0, 0.15, 1.0) : 1.0));
                                     height: parent.height - 4px;
                                     border-radius: 1px;
-                                    background: root.battery-low ? #F87171
-                                        : (root.battery-charging ? #4ADE80
-                                            : (root.battery-popover-open ? root.theme-accent : #FFFFFFCC));
+                                    background: root.battery-saver-on ? #22C55E
+                                        : (root.battery-low ? #F87171
+                                            : (root.battery-charging ? #4ADE80
+                                                : (root.battery-popover-open ? root.theme-accent : #FFFFFFCC)));
                                 }
                             }
                             Rectangle {
@@ -1279,10 +1336,11 @@ export component AppWindow inherits Window {
                                 x: 25.5px;
                                 y: 15px;
                                 border-radius: 1px;
-                                background: root.battery-popover-open ? root.theme-accent
-                                    : (root.battery-low ? #F87171
-                                        : (root.battery-charging ? #4ADE80
-                                            : (bat-btn-ta.has-hover ? #FFFFFF : #FFFFFFB8)));
+                                background: root.battery-saver-on ? #4ADE80
+                                    : (root.battery-popover-open ? root.theme-accent
+                                        : (root.battery-low ? #F87171
+                                            : (root.battery-charging ? #4ADE80
+                                                : (bat-btn-ta.has-hover ? #FFFFFF : #FFFFFFB8))));
                             }
                         }
 
@@ -3815,18 +3873,18 @@ export component AppWindow inherits Window {
                     clicked => { root.power-disarm(); }
                 }
 
-                // Popover 1: Battery Modes (live battery %/charging + 3 clickable Windows power modes)
+                // Popover 1: Windows Battery Saver toggle (live battery %/status + crisp ON/OFF switch)
                 if root.is-expanded && root.battery-popover-open : Rectangle {
-                    x: 332px;
+                    x: 400px;
                     y: 58px;
-                    width: 364px;
-                    height: root.power-status-note != "" ? 124px : 102px;
+                    width: 296px;
+                    height: root.battery-saver-note != "" ? 124px : 102px;
                     border-radius: 18px;
                     background: root.theme-popover-bg;
                     border-width: 1px;
-                    border-color: root.theme-accent-border;
+                    border-color: root.battery-saver-on ? #34D39988 : root.theme-accent-border;
                     clip: true;
-                    animate height { duration: 150ms; easing: ease-out; }
+                    animate height, border-color { duration: 150ms; easing: ease-out; }
 
                     Rectangle {
                         x: 12px;
@@ -3841,16 +3899,18 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         padding: 13px;
-                        spacing: 9px;
+                        spacing: 10px;
 
+                        // Top row: Live battery percentage + Charging / On Battery status
                         HorizontalLayout {
                             alignment: space-between;
 
                             Text {
-                                text: "BATTERY MODES";
-                                font-size: 10px;
+                                text: root.has-battery ? (root.battery-percent + "%") : "AC Power";
+                                font-family: "Consolas";
+                                font-size: 13px;
                                 font-weight: 700;
-                                color: #FFFFFF80;
+                                color: root.battery-low ? #FCA5A5 : #F8FAFC;
                                 vertical-alignment: center;
                             }
 
@@ -3880,9 +3940,8 @@ export component AppWindow inherits Window {
 
                                     Text {
                                         text: root.has-battery
-                                            ? (root.battery-charging ? root.battery-percent + "% · Charging" : root.battery-percent + "%")
-                                            : "AC Power";
-                                        font-family: "Consolas";
+                                            ? (root.battery-charging ? "Charging" : "On Battery")
+                                            : "Plugged In";
                                         font-size: 10.5px;
                                         font-weight: 600;
                                         color: root.battery-charging ? #BBF7D0
@@ -3893,200 +3952,105 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        // Main control: Sleek Battery Saver ON/OFF toggle row
                         Rectangle {
-                            height: 36px;
-                            border-radius: 11px;
-                            background: #FFFFFF0A;
+                            height: 44px;
+                            border-radius: 12px;
+                            background: root.battery-saver-on
+                                ? (bs-ta.has-hover ? #10B9812E : #10B98120)
+                                : (bs-ta.has-hover ? #FFFFFF16 : #FFFFFF0B);
                             border-width: 1px;
-                            border-color: #FFFFFF14;
+                            border-color: root.battery-saver-on
+                                ? #34D39999
+                                : (bs-ta.has-hover ? #FFFFFF2E : #FFFFFF16);
+                            animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                            bs-ta := TouchArea {
+                                enabled: root.is-expanded && root.battery-popover-open;
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-battery-saver(); }
+                            }
 
                             HorizontalLayout {
-                                padding: 3px;
-                                spacing: 4px;
+                                padding-left: 12px;
+                                padding-right: 11px;
+                                alignment: space-between;
 
-                                // Efficiency (0)
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 8px;
-                                    background: root.power-mode == 0 ? #10B9813C
-                                        : (pm0-ta.has-hover ? #FFFFFF16 : transparent);
-                                    border-width: 1px;
-                                    border-color: root.power-mode == 0 ? #34D399BB
-                                        : (pm0-ta.has-hover ? #FFFFFF28 : transparent);
-                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+                                HorizontalLayout {
+                                    spacing: 9px;
+                                    alignment: start;
 
-                                    pm0-ta := TouchArea {
-                                        enabled: root.is-expanded && root.battery-popover-open;
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.show-tip(50, "Best Power Efficiency", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                            } else {
-                                                root.hide-tip(50);
-                                            }
+                                    // Leaf icon badge
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        y: 10px;
+                                        border-radius: 8px;
+                                        background: root.battery-saver-on ? #10B9813A : #FFFFFF12;
+                                        animate background { duration: 150ms; easing: ease-out; }
+
+                                        Path {
+                                            width: 14px;
+                                            height: 14px;
+                                            x: 5px;
+                                            y: 5px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
+                                            fill: transparent;
+                                            stroke: root.battery-saver-on ? #6EE7B7 : #CBD5E1;
+                                            stroke-width: 1.9px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
                                         }
-                                        clicked => { root.power-set-mode(0); }
                                     }
 
-                                    HorizontalLayout {
-                                        spacing: 5px;
-                                        alignment: center;
-
-                                        Rectangle {
-                                            width: 13px;
-                                            height: 28px;
-                                            Path {
-                                                width: 13px;
-                                                height: 13px;
-                                                y: 7.5px;
-                                                viewbox-x: 0;
-                                                viewbox-y: 0;
-                                                viewbox-width: 24;
-                                                viewbox-height: 24;
-                                                commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
-                                                fill: transparent;
-                                                stroke: root.power-mode == 0 ? #6EE7B7 : (pm0-ta.has-hover ? #E2E8F0 : #94A3B8);
-                                                stroke-width: 1.9px;
-                                                stroke-line-cap: round;
-                                                stroke-line-join: round;
-                                            }
-                                        }
-
-                                        Text {
-                                            text: "Efficiency";
-                                            font-size: 11px;
-                                            font-weight: root.power-mode == 0 ? 700 : 500;
-                                            color: root.power-mode == 0 ? #D1FAE5 : (pm0-ta.has-hover ? #F8FAFC : #CBD5E1);
-                                            vertical-alignment: center;
-                                        }
+                                    Text {
+                                        text: "Battery Saver";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: root.battery-saver-on ? #ECFDF5 : #F8FAFC;
+                                        vertical-alignment: center;
                                     }
                                 }
 
-                                // Balanced (1)
+                                // Crisp animated ON/OFF toggle pill
                                 Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 8px;
-                                    background: root.power-mode == 1 ? #38BDF83A
-                                        : (pm1-ta.has-hover ? #FFFFFF16 : transparent);
+                                    width: 44px;
+                                    height: 24px;
+                                    y: 10px;
+                                    border-radius: 12px;
+                                    background: root.battery-saver-on ? #22C55E : #334155;
                                     border-width: 1px;
-                                    border-color: root.power-mode == 1 ? #7DD3FCBB
-                                        : (pm1-ta.has-hover ? #FFFFFF28 : transparent);
-                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+                                    border-color: root.battery-saver-on ? #4ADE80EE : #FFFFFF28;
+                                    animate background, border-color { duration: 180ms; easing: ease-out; }
 
-                                    pm1-ta := TouchArea {
-                                        enabled: root.is-expanded && root.battery-popover-open;
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.show-tip(51, "Balanced", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                            } else {
-                                                root.hide-tip(51);
-                                            }
-                                        }
-                                        clicked => { root.power-set-mode(1); }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 5px;
-                                        alignment: center;
-
-                                        Rectangle {
-                                            width: 13px;
-                                            height: 28px;
-                                            Path {
-                                                width: 13px;
-                                                height: 13px;
-                                                y: 7.5px;
-                                                viewbox-x: 0;
-                                                viewbox-y: 0;
-                                                viewbox-width: 24;
-                                                viewbox-height: 24;
-                                                commands: "M12 14l4-4 M3.34 19a10 10 0 1 1 17.32 0";
-                                                fill: transparent;
-                                                stroke: root.power-mode == 1 ? #7DD3FC : (pm1-ta.has-hover ? #E2E8F0 : #94A3B8);
-                                                stroke-width: 1.9px;
-                                                stroke-line-cap: round;
-                                                stroke-line-join: round;
-                                            }
-                                        }
-
-                                        Text {
-                                            text: "Balanced";
-                                            font-size: 11px;
-                                            font-weight: root.power-mode == 1 ? 700 : 500;
-                                            color: root.power-mode == 1 ? #E0F2FE : (pm1-ta.has-hover ? #F8FAFC : #CBD5E1);
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-
-                                // Performance (2)
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 8px;
-                                    background: root.power-mode == 2 ? #06B6D440
-                                        : (pm2-ta.has-hover ? #FFFFFF16 : transparent);
-                                    border-width: 1px;
-                                    border-color: root.power-mode == 2 ? #22D3EECC
-                                        : (pm2-ta.has-hover ? #FFFFFF28 : transparent);
-                                    animate background, border-color { duration: 140ms; easing: ease-out; }
-
-                                    pm2-ta := TouchArea {
-                                        enabled: root.is-expanded && root.battery-popover-open;
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.show-tip(52, "Best Performance", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                            } else {
-                                                root.hide-tip(52);
-                                            }
-                                        }
-                                        clicked => { root.power-set-mode(2); }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 5px;
-                                        alignment: center;
-
-                                        Rectangle {
-                                            width: 12px;
-                                            height: 28px;
-                                            Path {
-                                                width: 12px;
-                                                height: 12px;
-                                                y: 8px;
-                                                viewbox-x: 0;
-                                                viewbox-y: 0;
-                                                viewbox-width: 24;
-                                                viewbox-height: 24;
-                                                commands: "M13 2L4 14h7l-1 8 9-12h-7l1-8z";
-                                                fill: root.power-mode == 2 ? #67E8F944 : transparent;
-                                                stroke: root.power-mode == 2 ? #67E8F9 : (pm2-ta.has-hover ? #E2E8F0 : #94A3B8);
-                                                stroke-width: 1.9px;
-                                                stroke-line-cap: round;
-                                                stroke-line-join: round;
-                                            }
-                                        }
-
-                                        Text {
-                                            text: "Performance";
-                                            font-size: 11px;
-                                            font-weight: root.power-mode == 2 ? 700 : 500;
-                                            color: root.power-mode == 2 ? #CFFAFE : (pm2-ta.has-hover ? #F8FAFC : #CBD5E1);
-                                            vertical-alignment: center;
+                                    Rectangle {
+                                        x: root.battery-saver-on ? parent.width - self.width - 3px : 3px;
+                                        y: 3px;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 9px;
+                                        background: #FFFFFF;
+                                        animate x {
+                                            duration: 180ms;
+                                            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
                                         }
                                     }
                                 }
                             }
                         }
 
-                        if root.power-status-note != "" : Text {
-                            text: root.power-status-note;
+                        if root.battery-saver-note != "" : Text {
+                            text: root.battery-saver-note;
                             font-size: 10.5px;
                             font-weight: 500;
-                            color: root.power-mode == -1 ? #FDE68A : root.theme-accent;
+                            color: root.battery-saver-on ? #4ADE80 : #94A3B8;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
                 }

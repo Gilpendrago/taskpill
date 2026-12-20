@@ -1,140 +1,100 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Power::SetSuspendState;
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState};
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const UNSET_THRESHOLD: u32 = u32::MAX;
+const DEFAULT_ES_THRESHOLD: u32 = 20;
+
+static SAVED_ES_THRESHOLD: AtomicU32 = AtomicU32::new(UNSET_THRESHOLD);
+static BATTERY_SAVER_BUSY: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Guid {
-    pub data1: u32,
-    pub data2: u16,
-    pub data3: u16,
-    pub data4: [u8; 8],
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
 }
 
-// Official Windows 11 Power Mode Overlay GUIDs:
-// Best Power Efficiency: {961CC777-2547-4F9D-8174-7D86181B8A7A}
-const GUID_OVERLAY_EFFICIENCY: Guid = Guid {
-    data1: 0x961CC777,
-    data2: 0x2547,
-    data3: 0x4F9D,
-    data4: [0x81, 0x74, 0x7D, 0x86, 0x18, 0x1B, 0x8A, 0x7A],
+// {de830923-a562-41af-a086-e3a2c6bad2da}
+const GUID_ENERGY_SAVER_SUBGROUP: Guid = Guid {
+    data1: 0xDE83_0923,
+    data2: 0xA562,
+    data3: 0x41AF,
+    data4: [0xA0, 0x86, 0xE3, 0xA2, 0xC6, 0xBA, 0xD2, 0xDA],
 };
 
-// Balanced overlay (primary): {381B4222-F694-41F0-9685-FF5BB260DF2E}
-const GUID_OVERLAY_BALANCED_PRIMARY: Guid = Guid {
-    data1: 0x381B4222,
-    data2: 0xF694,
-    data3: 0x41F0,
-    data4: [0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E],
+// {e69653ca-cf7f-4f05-aa73-cb833fa90ad4}
+const GUID_ENERGY_SAVER_BATTERY_THRESHOLD: Guid = Guid {
+    data1: 0xE696_53CA,
+    data2: 0xCF7F,
+    data3: 0x4F05,
+    data4: [0xAA, 0x73, 0xCB, 0x83, 0x3F, 0xA9, 0x0A, 0xD4],
 };
 
-// Balanced overlay (secondary fallback): {00000000-0000-0000-0000-000000000000}
-const GUID_OVERLAY_BALANCED_ZERO: Guid = Guid {
-    data1: 0x00000000,
-    data2: 0x0000,
-    data3: 0x0000,
-    data4: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-};
-
-// Best Performance: {DED574B5-45A0-4F42-8737-46345C09C238}
-const GUID_OVERLAY_PERFORMANCE: Guid = Guid {
-    data1: 0xDED574B5,
-    data2: 0x45A0,
-    data3: 0x4F42,
-    data4: [0x87, 0x37, 0x46, 0x34, 0x5C, 0x09, 0xC2, 0x38],
-};
-
-// Classic Windows Base Power Scheme GUIDs (fallback for OEM / non-overlay machines):
-// Power Saver: {A1841308-3541-4FAB-BC81-F71556F20B4A}
-const GUID_SCHEME_POWER_SAVER: Guid = Guid {
-    data1: 0xA1841308,
-    data2: 0x3541,
-    data3: 0x4FAB,
-    data4: [0xBC, 0x81, 0xF7, 0x15, 0x56, 0xF2, 0x0B, 0x4A],
-};
-
-// Balanced: {381B4222-F694-41F0-9685-FF5BB260DF2E}
-const GUID_SCHEME_BALANCED: Guid = GUID_OVERLAY_BALANCED_PRIMARY;
-
-// High Performance: {8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C}
-const GUID_SCHEME_HIGH_PERFORMANCE: Guid = Guid {
-    data1: 0x8C5E7FDA,
-    data2: 0xE8BF,
-    data3: 0x4A96,
-    data4: [0x9A, 0x85, 0xA6, 0xE2, 0x3A, 0x8C, 0x63, 0x5C],
-};
-
-type PowerGetEffectiveOverlaySchemeFn = unsafe extern "system" fn(*mut Guid) -> u32;
-type PowerSetActiveOverlaySchemeFn = unsafe extern "system" fn(*const Guid) -> u32;
 type PowerGetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *mut *mut Guid) -> u32;
 type PowerSetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *const Guid) -> u32;
+type PowerReadDCValueIndexFn =
+    unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *const Guid, *mut u32) -> u32;
+type PowerWriteValueIndexFn =
+    unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *const Guid, u32) -> u32;
 
-struct PowerApiFns {
-    get_overlay: Option<PowerGetEffectiveOverlaySchemeFn>,
-    set_overlay: Option<PowerSetActiveOverlaySchemeFn>,
-    get_scheme: Option<PowerGetActiveSchemeFn>,
-    set_scheme: Option<PowerSetActiveSchemeFn>,
+struct PowrProfApi {
+    get_active_scheme: Option<PowerGetActiveSchemeFn>,
+    set_active_scheme: Option<PowerSetActiveSchemeFn>,
+    read_dc_index: Option<PowerReadDCValueIndexFn>,
+    write_dc_index: Option<PowerWriteValueIndexFn>,
+    write_ac_index: Option<PowerWriteValueIndexFn>,
 }
 
-unsafe fn load_power_api_fns() -> PowerApiFns {
-    const POWRPROF: [u16; 13] = [
-        b'p' as u16, b'o' as u16, b'w' as u16, b'r' as u16, b'p' as u16, b'r' as u16, b'o' as u16,
-        b'f' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-    ];
-    let module = unsafe { LoadLibraryW(POWRPROF.as_ptr()) };
-    if module.is_null() {
-        return PowerApiFns {
-            get_overlay: None,
-            set_overlay: None,
-            get_scheme: None,
-            set_scheme: None,
-        };
-    }
-
-    let get_overlay = unsafe {
-        GetProcAddress(module, c"PowerGetEffectiveOverlayScheme".as_ptr().cast())
-            .map(|p| transmute::<_, PowerGetEffectiveOverlaySchemeFn>(p))
-    };
-    let set_overlay = unsafe {
-        GetProcAddress(module, c"PowerSetActiveOverlayScheme".as_ptr().cast())
-            .map(|p| transmute::<_, PowerSetActiveOverlaySchemeFn>(p))
-    };
-    let get_scheme = unsafe {
-        GetProcAddress(module, c"PowerGetActiveScheme".as_ptr().cast())
-            .map(|p| transmute::<_, PowerGetActiveSchemeFn>(p))
-    };
-    let set_scheme = unsafe {
-        GetProcAddress(module, c"PowerSetActiveScheme".as_ptr().cast())
-            .map(|p| transmute::<_, PowerSetActiveSchemeFn>(p))
-    };
-
-    PowerApiFns {
-        get_overlay,
-        set_overlay,
-        get_scheme,
-        set_scheme,
-    }
+fn powrprof_api() -> &'static PowrProfApi {
+    static API: OnceLock<PowrProfApi> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        const POWRPROF: [u16; 13] = [
+            b'p' as u16, b'o' as u16, b'w' as u16, b'r' as u16, b'p' as u16, b'r' as u16,
+            b'o' as u16, b'f' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = LoadLibraryW(POWRPROF.as_ptr());
+        if module.is_null() {
+            return PowrProfApi {
+                get_active_scheme: None,
+                set_active_scheme: None,
+                read_dc_index: None,
+                write_dc_index: None,
+                write_ac_index: None,
+            };
+        }
+        PowrProfApi {
+            get_active_scheme: GetProcAddress(module, c"PowerGetActiveScheme".as_ptr().cast())
+                .map(|p| transmute::<_, PowerGetActiveSchemeFn>(p)),
+            set_active_scheme: GetProcAddress(module, c"PowerSetActiveScheme".as_ptr().cast())
+                .map(|p| transmute::<_, PowerSetActiveSchemeFn>(p)),
+            read_dc_index: GetProcAddress(module, c"PowerReadDCValueIndex".as_ptr().cast())
+                .map(|p| transmute::<_, PowerReadDCValueIndexFn>(p)),
+            write_dc_index: GetProcAddress(module, c"PowerWriteDCValueIndex".as_ptr().cast())
+                .map(|p| transmute::<_, PowerWriteValueIndexFn>(p)),
+            write_ac_index: GetProcAddress(module, c"PowerWriteACValueIndex".as_ptr().cast())
+                .map(|p| transmute::<_, PowerWriteValueIndexFn>(p)),
+        }
+    })
 }
 
-fn power_api() -> &'static PowerApiFns {
-    static FNS: OnceLock<PowerApiFns> = OnceLock::new();
-    FNS.get_or_init(|| unsafe { load_power_api_fns() })
-}
-
-fn read_active_scheme_guid(fns: &PowerApiFns) -> Option<Guid> {
-    let get_scheme = fns.get_scheme?;
+fn read_active_scheme(api: &PowrProfApi) -> Option<Guid> {
+    let get_fn = api.get_active_scheme?;
     let mut ptr: *mut Guid = null_mut();
-    let status = unsafe { get_scheme(null_mut(), &mut ptr) };
+    let status = unsafe { get_fn(null_mut(), &mut ptr) };
     if status != 0 || ptr.is_null() {
         return None;
     }
@@ -145,139 +105,241 @@ fn read_active_scheme_guid(fns: &PowerApiFns) -> Option<Guid> {
     Some(guid)
 }
 
-fn read_effective_overlay_mode(fns: &PowerApiFns) -> Option<i32> {
-    let get_overlay = fns.get_overlay?;
-    let mut active = GUID_OVERLAY_BALANCED_ZERO;
-    let status = unsafe { get_overlay(&mut active) };
-    if status != 0 {
+fn read_es_threshold_native(api: &PowrProfApi, scheme: &Guid) -> Option<u32> {
+    let read_dc = api.read_dc_index?;
+    let mut val: u32 = 0;
+    let status = unsafe {
+        read_dc(
+            null_mut(),
+            scheme,
+            &GUID_ENERGY_SAVER_SUBGROUP,
+            &GUID_ENERGY_SAVER_BATTERY_THRESHOLD,
+            &mut val,
+        )
+    };
+    if status == 0 { Some(val.min(100)) } else { None }
+}
+
+fn apply_es_threshold_native(api: &PowrProfApi, scheme: &Guid, target: u32) -> bool {
+    let (Some(write_dc), Some(write_ac), Some(set_active)) =
+        (api.write_dc_index, api.write_ac_index, api.set_active_scheme)
+    else {
+        return false;
+    };
+    let dc_rc = unsafe {
+        write_dc(
+            null_mut(),
+            scheme,
+            &GUID_ENERGY_SAVER_SUBGROUP,
+            &GUID_ENERGY_SAVER_BATTERY_THRESHOLD,
+            target,
+        )
+    };
+    let ac_rc = unsafe {
+        write_ac(
+            null_mut(),
+            scheme,
+            &GUID_ENERGY_SAVER_SUBGROUP,
+            &GUID_ENERGY_SAVER_BATTERY_THRESHOLD,
+            target,
+        )
+    };
+    if dc_rc != 0 && ac_rc != 0 {
+        return false;
+    }
+    let active_rc = unsafe { set_active(null_mut(), scheme) };
+    active_rc == 0
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BatterySaverStatus {
+    pub is_on: bool,
+    pub ac_online: bool,
+    pub has_battery: bool,
+    pub battery_percent: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatterySaverApplyResult {
+    pub is_on: bool,
+    pub ac_online: bool,
+    pub has_battery: bool,
+    pub battery_percent: u8,
+    pub status_note: &'static str,
+}
+
+/// Reads real Windows Battery Saver / Energy Saver status via `GetSystemPowerStatus`.
+pub fn read_battery_saver_status() -> Option<BatterySaverStatus> {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    let ok = unsafe { GetSystemPowerStatus(&mut sps) };
+    if ok == 0 {
         return None;
     }
-    if active == GUID_OVERLAY_EFFICIENCY {
-        Some(0)
-    } else if active == GUID_OVERLAY_BALANCED_PRIMARY || active == GUID_OVERLAY_BALANCED_ZERO {
-        Some(1)
-    } else if active == GUID_OVERLAY_PERFORMANCE {
-        Some(2)
+    let has_battery = sps.BatteryLifePercent != 255;
+    let battery_percent = if has_battery {
+        sps.BatteryLifePercent.min(100)
     } else {
-        None
-    }
-}
-
-/// Human-readable active status text for the Battery Modes popover.
-pub fn mode_status_label(mode: i32) -> &'static str {
-    match mode {
-        0 => "Active: Best Power Efficiency",
-        1 => "Active: Balanced",
-        2 => "Active: Best Performance",
-        _ => "Active: Custom Power Plan",
-    }
-}
-
-/// Reads the current Windows power mode by combining the active overlay scheme
-/// (`PowerGetEffectiveOverlayScheme`) and base power plan (`PowerGetActiveScheme`).
-/// Returns `0` (Efficiency), `1` (Balanced), `2` (Performance), or `-1` (custom/unknown).
-pub fn get_power_mode() -> i32 {
-    let fns = power_api();
-
-    if let Some(scheme) = read_active_scheme_guid(fns) {
-        if scheme == GUID_SCHEME_POWER_SAVER {
-            return 0;
-        }
-        if scheme == GUID_SCHEME_HIGH_PERFORMANCE {
-            return 2;
-        }
-        if scheme == GUID_SCHEME_BALANCED {
-            return read_effective_overlay_mode(fns).unwrap_or(1);
-        }
-        // Custom OEM base scheme: still trust known overlay GUID if reported
-        return read_effective_overlay_mode(fns).unwrap_or(-1);
-    }
-
-    // If PowerGetActiveScheme isn't available, fall back directly to overlay query
-    read_effective_overlay_mode(fns).unwrap_or(-1)
-}
-
-fn try_set_overlay(set_overlay: PowerSetActiveOverlaySchemeFn, mode: i32) -> Result<(), u32> {
-    match mode {
-        0 => {
-            let status = unsafe { set_overlay(&GUID_OVERLAY_EFFICIENCY) };
-            if status == 0 { Ok(()) } else { Err(status) }
-        }
-        1 => {
-            // Try Windows Balanced GUID first, then zero GUID fallback for older/newer builds
-            let status1 = unsafe { set_overlay(&GUID_OVERLAY_BALANCED_PRIMARY) };
-            if status1 == 0 {
-                return Ok(());
-            }
-            let status2 = unsafe { set_overlay(&GUID_OVERLAY_BALANCED_ZERO) };
-            if status2 == 0 {
-                Ok(())
-            } else {
-                Err(status1)
-            }
-        }
-        2 => {
-            let status = unsafe { set_overlay(&GUID_OVERLAY_PERFORMANCE) };
-            if status == 0 { Ok(()) } else { Err(status) }
-        }
-        _ => Err(87), // ERROR_INVALID_PARAMETER
-    }
-}
-
-/// Switches the active Windows power mode (`0` = Efficiency, `1` = Balanced, `2` = Performance).
-///
-/// Strategy for full Windows 11 + OEM laptop compatibility:
-/// 1. Try `PowerSetActiveOverlayScheme` (passing `*const Guid`).
-/// 2. If non-zero (e.g., OEM custom base plan overriding overlays), activate Windows' Balanced
-///    base scheme via `PowerSetActiveScheme(null, &GUID_SCHEME_BALANCED)` and retry overlay.
-/// 3. If overlays still fail, fall back to classic `PowerSetActiveScheme` (Power Saver / Balanced /
-///    High Performance).
-pub fn set_power_mode(mode: i32) -> Result<String, String> {
-    let classic_guid = match mode {
-        0 => &GUID_SCHEME_POWER_SAVER,
-        1 => &GUID_SCHEME_BALANCED,
-        2 => &GUID_SCHEME_HIGH_PERFORMANCE,
-        _ => return Err("Invalid power mode".to_string()),
+        0
     };
+    Some(BatterySaverStatus {
+        is_on: sps.SystemStatusFlag != 0,
+        ac_online: sps.ACLineStatus == 1,
+        has_battery,
+        battery_percent,
+    })
+}
 
-    let fns = power_api();
-    let mut last_err: u32 = 0;
+fn run_powercfg(args: &[&str]) -> bool {
+    Command::new("powercfg")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
 
-    if let Some(set_overlay) = fns.set_overlay {
-        // Attempt 1: direct overlay switch
-        match try_set_overlay(set_overlay, mode) {
-            Ok(()) => return Ok(mode_status_label(mode).to_string()),
-            Err(status) => last_err = status,
-        }
-
-        // Attempt 2: switch base scheme to Windows Balanced, then retry overlay
-        if let Some(set_scheme) = fns.set_scheme {
-            let base_status = unsafe { set_scheme(null_mut(), &GUID_SCHEME_BALANCED) };
-            if base_status == 0 {
-                match try_set_overlay(set_overlay, mode) {
-                    Ok(()) => return Ok(mode_status_label(mode).to_string()),
-                    Err(status) => last_err = status,
+fn query_es_dc_threshold_powercfg() -> Option<u32> {
+    let out = Command::new("powercfg")
+        .args(["/query", "SCHEME_CURRENT", "SUB_ENERGYSAVER", "ESBATTTHRESHOLD"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("dc") && lower.contains("0x") {
+            if let Some(hex_start) = line.rfind("0x").or_else(|| line.rfind("0X")) {
+                let hex_str = line[hex_start + 2..].trim();
+                if let Ok(val) = u32::from_str_radix(hex_str, 16) {
+                    return Some(val.min(100));
                 }
-            } else {
-                last_err = base_status;
             }
         }
     }
+    None
+}
 
-    // Attempt 3: classic base scheme fallback
-    if let Some(set_scheme) = fns.set_scheme {
-        let status = unsafe { set_scheme(null_mut(), classic_guid) };
-        if status == 0 {
-            return Ok(mode_status_label(mode).to_string());
-        }
-        last_err = status;
+fn apply_es_threshold_powercfg(target: u32) -> Result<(), String> {
+    let target_str = target.to_string();
+    let dc_ok = run_powercfg(&[
+        "/setdcvalueindex",
+        "SCHEME_CURRENT",
+        "SUB_ENERGYSAVER",
+        "ESBATTTHRESHOLD",
+        &target_str,
+    ]);
+    let ac_ok = run_powercfg(&[
+        "/setacvalueindex",
+        "SCHEME_CURRENT",
+        "SUB_ENERGYSAVER",
+        "ESBATTTHRESHOLD",
+        &target_str,
+    ]);
+    let active_ok = run_powercfg(&["/setactive", "SCHEME_CURRENT"]);
+
+    if !dc_ok && !ac_ok {
+        return Err("Could not update Battery Saver setting".to_string());
+    }
+    if !active_ok {
+        return Err("Could not apply active power scheme".to_string());
+    }
+    Ok(())
+}
+
+/// Toggles native Windows Battery Saver / Energy Saver on a background thread:
+/// - Prefers direct `powrprof.dll` calls (`PowerGetActiveScheme`, `PowerReadDCValueIndex`,
+///   `PowerWriteDCValueIndex`, `PowerWriteACValueIndex`, `PowerSetActiveScheme`, `LocalFree`),
+///   falling back to silent `powercfg` (`CREATE_NO_WINDOW`) only if Win32 fails.
+/// - Polls `GetSystemPowerStatus()` every `100ms` up to `1200ms` until `SystemStatusFlag`
+///   matches the requested state, then reports the verified state back through `on_done`.
+pub fn set_battery_saver_async(
+    enable: bool,
+    on_done: impl FnOnce(Result<BatterySaverApplyResult, String>) + Send + 'static,
+) {
+    if BATTERY_SAVER_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
     }
 
-    if last_err != 0 {
-        Err(format!("Power mode blocked (error {last_err})"))
-    } else {
-        Err("Managed by custom power plan".to_string())
-    }
+    std::thread::spawn(move || {
+        let result = (|| -> Result<BatterySaverApplyResult, String> {
+            let api = powrprof_api();
+            let active_scheme = read_active_scheme(api);
+
+            let target: u32 = if enable {
+                // Save existing non-100 DC threshold once (default 20)
+                if SAVED_ES_THRESHOLD.load(Ordering::Acquire) == UNSET_THRESHOLD {
+                    let prev = active_scheme
+                        .as_ref()
+                        .and_then(|s| read_es_threshold_native(api, s))
+                        .or_else(query_es_dc_threshold_powercfg)
+                        .unwrap_or(DEFAULT_ES_THRESHOLD);
+                    if prev < 100 {
+                        SAVED_ES_THRESHOLD.store(prev, Ordering::Release);
+                    } else {
+                        SAVED_ES_THRESHOLD.store(DEFAULT_ES_THRESHOLD, Ordering::Release);
+                    }
+                }
+                100
+            } else {
+                let cur_pct = read_battery_saver_status()
+                    .filter(|s| s.has_battery)
+                    .map(|s| s.battery_percent)
+                    .unwrap_or(100);
+                let saved = SAVED_ES_THRESHOLD.load(Ordering::Acquire);
+                let base = if saved == UNSET_THRESHOLD {
+                    DEFAULT_ES_THRESHOLD
+                } else {
+                    saved
+                };
+                if cur_pct <= 20 { 0 } else { base.clamp(0, 20) }
+            };
+
+            let native_ok = active_scheme
+                .as_ref()
+                .map(|s| apply_es_threshold_native(api, s, target))
+                .unwrap_or(false);
+
+            if !native_ok {
+                apply_es_threshold_powercfg(target)?;
+            }
+
+            // Poll GetSystemPowerStatus() every 100ms up to 1200ms until real flag matches target
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            let mut real = read_battery_saver_status()
+                .ok_or_else(|| "Could not read system power status".to_string())?;
+            while real.is_on != enable && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Some(next) = read_battery_saver_status() {
+                    real = next;
+                }
+            }
+
+            let status_note = if real.is_on {
+                "Active"
+            } else if enable && real.ac_online {
+                "Plugged in — applies on battery"
+            } else {
+                "Off"
+            };
+
+            Ok(BatterySaverApplyResult {
+                is_on: real.is_on,
+                ac_online: real.ac_online,
+                has_battery: real.has_battery,
+                battery_percent: real.battery_percent,
+                status_note,
+            })
+        })();
+
+        BATTERY_SAVER_BUSY.store(false, Ordering::Release);
+        on_done(result);
+    });
 }
 
 /// Locks the Windows session immediately.

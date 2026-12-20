@@ -143,7 +143,6 @@ struct PowerPopoverController {
     armed_action: Cell<i32>,
     disarm_timer: Timer,
     pulse_timer: Timer,
-    action_timer: Timer,
 }
 
 impl PowerPopoverController {
@@ -152,7 +151,6 @@ impl PowerPopoverController {
             armed_action: Cell::new(0),
             disarm_timer: Timer::default(),
             pulse_timer: Timer::default(),
-            action_timer: Timer::default(),
         })
     }
 
@@ -166,40 +164,66 @@ impl PowerPopoverController {
 
     fn on_battery_opened(&self, app: &AppWindow) {
         self.disarm(app);
-        if let Some(ps) = status::read_power_status() {
+        if let Some(ps) = power::read_battery_saver_status() {
             app.set_has_battery(ps.has_battery);
-            app.set_battery_charging(ps.is_charging);
+            app.set_battery_charging(ps.ac_online);
+            app.set_battery_saver_on(ps.is_on);
             if ps.has_battery {
                 app.set_battery_percent(ps.battery_percent as i32);
-                app.set_battery_low(!ps.is_charging && ps.battery_percent <= 20);
+                app.set_battery_low(!ps.ac_online && ps.battery_percent <= 20);
             } else {
                 app.set_battery_low(false);
             }
+            let note = if ps.is_on {
+                "Active"
+            } else {
+                "Off"
+            };
+            app.set_battery_saver_note(SharedString::from(note));
         }
-        let mode = power::get_power_mode();
-        app.set_power_mode(mode);
-        app.set_power_status_note(SharedString::from(power::mode_status_label(mode)));
     }
 
     fn on_closed(&self, app: &AppWindow) {
         self.disarm(app);
-        app.set_power_status_note(SharedString::from(""));
+        app.set_battery_saver_note(SharedString::from(""));
     }
 
-    fn set_mode(&self, app: &AppWindow, mode: i32) {
+    fn toggle_battery_saver(&self, app: &AppWindow) {
         self.disarm(app);
-        match power::set_power_mode(mode) {
-            Ok(label) => {
-                let confirmed = power::get_power_mode();
-                app.set_power_mode(if confirmed >= 0 { confirmed } else { mode });
-                app.set_power_status_note(SharedString::from(label));
-            }
-            Err(msg) => {
-                let actual = power::get_power_mode();
-                app.set_power_mode(actual);
-                app.set_power_status_note(SharedString::from(msg));
-            }
-        }
+        let target_on = !app.get_battery_saver_on();
+        app.set_battery_saver_note(SharedString::from(if target_on {
+            "Turning on…"
+        } else {
+            "Turning off…"
+        }));
+        let weak = app.as_weak();
+        power::set_battery_saver_async(target_on, move |res| {
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                match res {
+                    Ok(state) => {
+                        app.set_battery_saver_on(state.is_on);
+                        app.set_has_battery(state.has_battery);
+                        app.set_battery_charging(state.ac_online);
+                        if state.has_battery {
+                            app.set_battery_percent(state.battery_percent as i32);
+                            app.set_battery_low(!state.ac_online && state.battery_percent <= 20);
+                        } else {
+                            app.set_battery_low(false);
+                        }
+                        app.set_battery_saver_note(SharedString::from(state.status_note));
+                    }
+                    Err(msg) => {
+                        if let Some(real) = power::read_battery_saver_status() {
+                            app.set_battery_saver_on(real.is_on);
+                        }
+                        app.set_battery_saver_note(SharedString::from(msg));
+                    }
+                }
+            });
+        });
     }
 
     fn arm(self: &Rc<Self>, app: &AppWindow, action: i32) {
@@ -972,7 +996,7 @@ fn open_notch_now(
     region_shrink_deadline.set(None);
     wide_shrink_deadline.set(None);
     collapse_trim_timer.stop();
-    if region_is_collapsed.get() {
+    if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
         win32::clear_hit_region(app.window());
         region_mode.set(win32::HitRegionMode::Full);
         region_is_collapsed.set(false);
@@ -1118,7 +1142,7 @@ fn end_active_drag(
                 region_shrink_deadline.set(None);
                 wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
-                if region_is_collapsed.get() {
+                if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
                     win32::clear_hit_region(app.window());
                     region_mode.set(win32::HitRegionMode::Full);
                     region_is_collapsed.set(false);
@@ -1255,7 +1279,7 @@ fn end_active_drag(
         });
     }
 
-    // Zero-flicker Fullscreen & Wake Recovery timers (declared early so cursor_poll_timer shares them)
+    // Zero-flicker Fullscreen & Atomic Wake Recovery timers (declared early so cursor_poll_timer shares them)
     let fullscreen_hide_rgn_timer = Rc::new(Timer::default());
     let wake_followup_timer = Rc::new(Timer::default());
 
@@ -1263,7 +1287,7 @@ fn end_active_drag(
     let prev_lbutton_down = Rc::new(Cell::new(false));
     let external_drag = Rc::new(Cell::new(false));
 
-    let run_wake_recovery = {
+    let settle_before_lock_or_sleep = {
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let is_dragging = is_dragging.clone();
         let drag_moved = drag_moved.clone();
@@ -1275,6 +1299,7 @@ fn end_active_drag(
         let region_shrink_deadline = region_shrink_deadline.clone();
         let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
         let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
         let wave_timer = wave_timer.clone();
@@ -1285,6 +1310,7 @@ fn end_active_drag(
 
         Rc::new(move |app: &AppWindow| {
             fullscreen_hide_rgn_timer.stop();
+            collapse_trim_timer.stop();
             is_dragging.set(false);
             drag_moved.set(false);
             drag_started_collapsed.set(false);
@@ -1305,10 +1331,77 @@ fn end_active_drag(
             app.set_power_popover_open(false);
             power_ctrl.on_closed(app);
 
-            win32::recover_window_after_wake(app.window());
+            win32::apply_hit_region_force(app.window(), win32::HitRegionMode::CompactPill, false);
             region_is_collapsed.set(true);
             region_mode.set(win32::HitRegionMode::CompactPill);
 
+            app.set_redraw_nonce(app.get_redraw_nonce().wrapping_add(1));
+            win32::force_redraw_now(app.window());
+
+            sync_wave_timer(app, &wave_timer, &wave_phase);
+            stats_ctrl.sync(app);
+            clipboard_ctrl.sync_timer(app);
+        })
+    };
+
+    let run_wake_recovery = {
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        let is_dragging = is_dragging.clone();
+        let drag_moved = drag_moved.clone();
+        let drag_started_collapsed = drag_started_collapsed.clone();
+        let drag_timer = drag_timer.clone();
+        let external_drag = external_drag.clone();
+        let prev_lbutton_down = prev_lbutton_down.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let status_ctrl = status_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let power_ctrl = power_ctrl.clone();
+
+        Rc::new(move |app: &AppWindow| {
+            fullscreen_hide_rgn_timer.stop();
+            collapse_trim_timer.stop();
+            is_dragging.set(false);
+            drag_moved.set(false);
+            drag_started_collapsed.set(false);
+            win32::set_drag_active(false);
+            drag_timer.stop();
+            external_drag.set(false);
+            prev_lbutton_down.set(false);
+            leave_deadline.set(None);
+            region_shrink_deadline.set(None);
+            allow_mid_collapse_reenter.set(false);
+            wide_shrink_deadline.set(None);
+
+            app.set_is_dragging(false);
+            app.set_is_shelf_drop_hover(false);
+            app.set_fullscreen_hidden(false);
+            app.set_is_expanded(false);
+            app.set_battery_popover_open(false);
+            app.set_power_popover_open(false);
+            power_ctrl.on_closed(app);
+
+            let target_mode = if app.get_pill_live_wide() {
+                win32::HitRegionMode::WidePill
+            } else {
+                win32::HitRegionMode::CompactPill
+            };
+            win32::recover_window_after_wake(app.window(), target_mode);
+            region_is_collapsed.set(true);
+            region_mode.set(target_mode);
+
+            app.set_redraw_nonce(app.get_redraw_nonce().wrapping_add(1));
+            app.window().request_redraw();
+
+            status_ctrl.refresh_battery_now(app);
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
@@ -1343,6 +1436,7 @@ fn end_active_drag(
         let prev_lbutton_down = prev_lbutton_down.clone();
         let external_drag = external_drag.clone();
         let wake_followup_timer = wake_followup_timer.clone();
+        let settle_before_lock = settle_before_lock_or_sleep.clone();
         let run_wake_recovery = run_wake_recovery.clone();
 
         cursor_poll_timer.start(TimerMode::Repeated, Duration::from_millis(24), move || {
@@ -1368,16 +1462,30 @@ fn end_active_drag(
                     return;
                 }
             }
+            if let Some((mx, my)) = win32::take_context_menu_request() {
+                // Pause the 1.5s hover-leave collapse timer while the context menu is open
+                leave_deadline.set(None);
+                let quit = win32::show_quit_context_menu(mx, my);
+                leave_deadline.set(None);
+                if quit {
+                    let _ = slint::quit_event_loop();
+                    return;
+                }
+            }
+            if win32::take_session_locked_dirty() {
+                settle_before_lock(&app);
+            }
             if win32::take_wake_recovery_dirty() {
+                // Atomic recovery once immediately on unlock/resume, plus one soft pass at +350ms
                 run_wake_recovery(&app);
-                let weak_follow = app.as_weak();
-                let recover_follow = run_wake_recovery.clone();
+                let weak_pass = app.as_weak();
+                let recover_pass = run_wake_recovery.clone();
                 wake_followup_timer.start(
                     TimerMode::SingleShot,
-                    Duration::from_millis(700),
+                    Duration::from_millis(350),
                     move || {
-                        if let Some(app) = weak_follow.upgrade() {
-                            recover_follow(&app);
+                        if let Some(app) = weak_pass.upgrade() {
+                            recover_pass(&app);
                         }
                     },
                 );
@@ -1511,7 +1619,7 @@ fn end_active_drag(
                 region_shrink_deadline.set(None);
                 wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
-                if region_is_collapsed.get() {
+                if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
                     win32::clear_hit_region(app.window());
                     region_mode.set(win32::HitRegionMode::Full);
                     region_is_collapsed.set(false);
@@ -2068,7 +2176,7 @@ fn end_active_drag(
         });
     }
 
-    // Battery Modes & Power Options Popover callbacks (zero background polling; 2-click safety confirm)
+    // Battery Saver & Power Options Popover callbacks (zero background polling; 2-click safety confirm)
     {
         let weak = app.as_weak();
         let power_ctrl = power_ctrl.clone();
@@ -2099,15 +2207,16 @@ fn end_active_drag(
     {
         let weak = app.as_weak();
         let power_ctrl = power_ctrl.clone();
-        app.on_power_set_mode(move |mode| {
+        app.on_toggle_battery_saver(move || {
             if let Some(app) = weak.upgrade() {
-                power_ctrl.set_mode(&app, mode);
+                power_ctrl.toggle_battery_saver(&app);
             }
         });
     }
     {
         let weak = app.as_weak();
         let power_ctrl = power_ctrl.clone();
+        let settle_before_lock_or_sleep = settle_before_lock_or_sleep.clone();
         let leave_deadline = leave_deadline.clone();
         let region_shrink_deadline = region_shrink_deadline.clone();
         let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
@@ -2123,24 +2232,13 @@ fn end_active_drag(
                 return;
             };
             match action {
-                // Lock: instant 1-click — collapse first, then lock immediately
+                // Lock: instant 1-click — settle UI & compact region, redraw, wait ~220ms on bg thread, then lock
                 0 => {
-                    power_ctrl.on_closed(&app);
-                    app.set_power_popover_open(false);
-                    collapse_notch_now(
-                        &app,
-                        false,
-                        &leave_deadline,
-                        &region_shrink_deadline,
-                        &allow_mid_collapse_reenter,
-                        &morph_active_until,
-                        &wave_timer,
-                        &wave_phase,
-                        &stats_ctrl,
-                        &clipboard_ctrl,
-                        &collapse_trim_timer,
-                    );
-                    power::lock_workstation();
+                    settle_before_lock_or_sleep(&app);
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(220));
+                        power::lock_workstation();
+                    });
                 }
                 // Sleep (1), Restart (2), Shutdown (3): 2-click safety confirmation
                 1 | 2 | 3 => {
@@ -2148,35 +2246,48 @@ fn end_active_drag(
                         power_ctrl.arm(&app, action);
                         return;
                     }
-                    power_ctrl.on_closed(&app);
-                    app.set_power_popover_open(false);
-                    collapse_notch_now(
-                        &app,
-                        false,
-                        &leave_deadline,
-                        &region_shrink_deadline,
-                        &allow_mid_collapse_reenter,
-                        &morph_active_until,
-                        &wave_timer,
-                        &wave_phase,
-                        &stats_ctrl,
-                        &clipboard_ctrl,
-                        &collapse_trim_timer,
-                    );
                     match action {
                         1 => {
-                            power_ctrl.action_timer.start(
-                                TimerMode::SingleShot,
-                                Duration::from_millis(150),
-                                || {
-                                    power::sleep();
-                                },
-                            );
+                            settle_before_lock_or_sleep(&app);
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(220));
+                                power::sleep();
+                            });
                         }
                         2 => {
+                            power_ctrl.on_closed(&app);
+                            app.set_power_popover_open(false);
+                            collapse_notch_now(
+                                &app,
+                                false,
+                                &leave_deadline,
+                                &region_shrink_deadline,
+                                &allow_mid_collapse_reenter,
+                                &morph_active_until,
+                                &wave_timer,
+                                &wave_phase,
+                                &stats_ctrl,
+                                &clipboard_ctrl,
+                                &collapse_trim_timer,
+                            );
                             power::restart();
                         }
                         3 => {
+                            power_ctrl.on_closed(&app);
+                            app.set_power_popover_open(false);
+                            collapse_notch_now(
+                                &app,
+                                false,
+                                &leave_deadline,
+                                &region_shrink_deadline,
+                                &allow_mid_collapse_reenter,
+                                &morph_active_until,
+                                &wave_timer,
+                                &wave_phase,
+                                &stats_ctrl,
+                                &clipboard_ctrl,
+                                &collapse_trim_timer,
+                            );
                             power::shutdown();
                         }
                         _ => {}
@@ -2408,7 +2519,10 @@ fn end_active_drag(
 
     app.run()?;
     share_ctrl.stop_session(None);
+    win32::unregister_power_setting_notification();
+    win32::unregister_session_notification();
     win32::unregister_clipboard_listener();
+    win32::destroy_menu_helper();
     VOLUME_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });

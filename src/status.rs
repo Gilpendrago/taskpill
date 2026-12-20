@@ -186,9 +186,10 @@ pub struct PowerStatus {
     pub is_charging: bool,
     pub battery_percent: u8,
     pub has_battery: bool,
+    pub battery_saver_on: bool,
 }
 
-/// Reads Windows AC & battery state with zero overhead.
+/// Reads Windows AC, battery, and Energy/Battery Saver state with zero overhead.
 pub fn read_power_status() -> Option<PowerStatus> {
     let mut sps = SYSTEM_POWER_STATUS::default();
     let ok = unsafe { GetSystemPowerStatus(&mut sps) };
@@ -202,10 +203,12 @@ pub fn read_power_status() -> Option<PowerStatus> {
     } else {
         0
     };
+    let battery_saver_on = sps.SystemStatusFlag != 0;
     Some(PowerStatus {
         is_charging,
         battery_percent,
         has_battery,
+        battery_saver_on,
     })
 }
 
@@ -233,6 +236,7 @@ pub struct StatusController {
     last_mic_active: Cell<bool>,
     last_battery_pct: Cell<Option<u8>>,
     last_battery_low: Cell<bool>,
+    last_battery_saver_on: Cell<bool>,
     last_clock_text: RefCell<String>,
     prev_is_charging: Cell<Option<bool>>,
     low_banner_shown: Cell<bool>,
@@ -251,6 +255,7 @@ impl StatusController {
             last_mic_active: Cell::new(false),
             last_battery_pct: Cell::new(None),
             last_battery_low: Cell::new(false),
+            last_battery_saver_on: Cell::new(false),
             last_clock_text: RefCell::new(String::new()),
             prev_is_charging: Cell::new(None),
             low_banner_shown: Cell::new(false),
@@ -346,6 +351,11 @@ impl StatusController {
         }
     }
 
+    /// Forces an immediate refresh of battery, charging, and Battery Saver status.
+    pub fn refresh_battery_now(self: &Rc<Self>, app: &AppWindow) {
+        self.poll_battery(app);
+    }
+
     fn poll_mic(&self, app: &AppWindow) {
         let active = is_mic_active();
         if active != self.last_mic_active.replace(active) {
@@ -423,6 +433,17 @@ impl StatusController {
         let Some(status) = read_power_status() else {
             return;
         };
+
+        if status.battery_saver_on != self.last_battery_saver_on.replace(status.battery_saver_on) {
+            app.set_battery_saver_on(status.battery_saver_on);
+            if app.get_battery_popover_open() {
+                app.set_battery_saver_note(SharedString::from(if status.battery_saver_on {
+                    "Active"
+                } else {
+                    "Off"
+                }));
+            }
+        }
 
         if !status.has_battery {
             app.set_has_battery(false);
