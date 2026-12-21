@@ -267,17 +267,25 @@ static CONTEXT_MENU_X: AtomicI32 = AtomicI32::new(0);
 static CONTEXT_MENU_Y: AtomicI32 = AtomicI32::new(0);
 static SHELF_DIRTY: AtomicBool = AtomicBool::new(false);
 static POWER_DIRTY: AtomicBool = AtomicBool::new(false);
+static POWER_SAVING_NOTIFY_STATE: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = OFF, 2 = ON
 static SESSION_LOCKED_DIRTY: AtomicBool = AtomicBool::new(false);
 static WAKE_RECOVERY_DIRTY: AtomicBool = AtomicBool::new(false);
 static DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct WinGuid {
     data1: u32,
     data2: u16,
     data3: u16,
     data4: [u8; 8],
+}
+
+#[repr(C)]
+struct PowerBroadcastSetting {
+    power_setting: WinGuid,
+    data_length: u32,
+    data: [u8; 4],
 }
 
 // {E00958C0-C213-4ACE-AC77-FECCED2EEEA5}
@@ -495,6 +503,16 @@ pub fn take_power_dirty() -> bool {
     POWER_DIRTY.swap(false, Ordering::AcqRel)
 }
 
+/// Returns the latest Energy/Battery Saver payload delivered by `GUID_POWER_SAVING_STATUS`:
+/// `Some(true)` = ON, `Some(false)` = OFF, `None` = not yet received.
+pub fn power_saving_notify_state() -> Option<bool> {
+    match POWER_SAVING_NOTIFY_STATE.load(Ordering::Acquire) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
 pub fn take_session_locked_dirty() -> bool {
     SESSION_LOCKED_DIRTY.swap(false, Ordering::AcqRel)
 }
@@ -589,7 +607,16 @@ unsafe extern "system" fn notch_wndproc(
             0
         }
         WM_POWERBROADCAST_MSG => {
-            if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG || wparam == PBT_POWERSETTINGCHANGE_FLAG {
+            if wparam == PBT_POWERSETTINGCHANGE_FLAG {
+                if lparam != 0 {
+                    let pbs = unsafe { &*(lparam as *const PowerBroadcastSetting) };
+                    if pbs.power_setting == GUID_POWER_SAVING_STATUS && pbs.data_length >= 1 {
+                        let encoded = if pbs.data[0] != 0 { 2 } else { 1 };
+                        POWER_SAVING_NOTIFY_STATE.store(encoded, Ordering::Release);
+                    }
+                }
+                POWER_DIRTY.store(true, Ordering::Release);
+            } else if wparam == PBT_APMPOWERSTATUSCHANGE_FLAG {
                 POWER_DIRTY.store(true, Ordering::Release);
             } else if wparam == PBT_APMRESUMEAUTOMATIC_FLAG || wparam == PBT_APMRESUMESUSPEND_FLAG {
                 WAKE_RECOVERY_DIRTY.store(true, Ordering::Release);

@@ -1,11 +1,11 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -13,11 +13,12 @@ use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATU
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const UNSET_THRESHOLD: u32 = u32::MAX;
-const DEFAULT_ES_THRESHOLD: u32 = 20;
 
-static SAVED_ES_THRESHOLD: AtomicU32 = AtomicU32::new(UNSET_THRESHOLD);
-static BATTERY_SAVER_BUSY: AtomicBool = AtomicBool::new(false);
+static TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_toggle_in_flight() -> bool {
+    TOGGLE_IN_FLIGHT.load(Ordering::Acquire)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -46,7 +47,7 @@ const GUID_ENERGY_SAVER_BATTERY_THRESHOLD: Guid = Guid {
 
 type PowerGetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *mut *mut Guid) -> u32;
 type PowerSetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *const Guid) -> u32;
-type PowerReadDCValueIndexFn =
+type PowerReadValueIndexFn =
     unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *const Guid, *mut u32) -> u32;
 type PowerWriteValueIndexFn =
     unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *const Guid, u32) -> u32;
@@ -54,7 +55,8 @@ type PowerWriteValueIndexFn =
 struct PowrProfApi {
     get_active_scheme: Option<PowerGetActiveSchemeFn>,
     set_active_scheme: Option<PowerSetActiveSchemeFn>,
-    read_dc_index: Option<PowerReadDCValueIndexFn>,
+    read_dc_index: Option<PowerReadValueIndexFn>,
+    read_ac_index: Option<PowerReadValueIndexFn>,
     write_dc_index: Option<PowerWriteValueIndexFn>,
     write_ac_index: Option<PowerWriteValueIndexFn>,
 }
@@ -72,6 +74,7 @@ fn powrprof_api() -> &'static PowrProfApi {
                 get_active_scheme: None,
                 set_active_scheme: None,
                 read_dc_index: None,
+                read_ac_index: None,
                 write_dc_index: None,
                 write_ac_index: None,
             };
@@ -82,7 +85,9 @@ fn powrprof_api() -> &'static PowrProfApi {
             set_active_scheme: GetProcAddress(module, c"PowerSetActiveScheme".as_ptr().cast())
                 .map(|p| transmute::<_, PowerSetActiveSchemeFn>(p)),
             read_dc_index: GetProcAddress(module, c"PowerReadDCValueIndex".as_ptr().cast())
-                .map(|p| transmute::<_, PowerReadDCValueIndexFn>(p)),
+                .map(|p| transmute::<_, PowerReadValueIndexFn>(p)),
+            read_ac_index: GetProcAddress(module, c"PowerReadACValueIndex".as_ptr().cast())
+                .map(|p| transmute::<_, PowerReadValueIndexFn>(p)),
             write_dc_index: GetProcAddress(module, c"PowerWriteDCValueIndex".as_ptr().cast())
                 .map(|p| transmute::<_, PowerWriteValueIndexFn>(p)),
             write_ac_index: GetProcAddress(module, c"PowerWriteACValueIndex".as_ptr().cast())
@@ -105,11 +110,15 @@ fn read_active_scheme(api: &PowrProfApi) -> Option<Guid> {
     Some(guid)
 }
 
-fn read_es_threshold_native(api: &PowrProfApi, scheme: &Guid) -> Option<u32> {
-    let read_dc = api.read_dc_index?;
+fn read_es_threshold_for_source(api: &PowrProfApi, scheme: &Guid, ac_online: bool) -> Option<u32> {
+    let read_fn = if ac_online {
+        api.read_ac_index?
+    } else {
+        api.read_dc_index?
+    };
     let mut val: u32 = 0;
     let status = unsafe {
-        read_dc(
+        read_fn(
             null_mut(),
             scheme,
             &GUID_ENERGY_SAVER_SUBGROUP,
@@ -144,11 +153,8 @@ fn apply_es_threshold_native(api: &PowrProfApi, scheme: &Guid, target: u32) -> b
             target,
         )
     };
-    if dc_rc != 0 && ac_rc != 0 {
-        return false;
-    }
     let active_rc = unsafe { set_active(null_mut(), scheme) };
-    active_rc == 0
+    dc_rc == 0 && ac_rc == 0 && active_rc == 0
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,13 +174,53 @@ pub struct BatterySaverApplyResult {
     pub status_note: &'static str,
 }
 
-/// Reads real Windows Battery Saver / Energy Saver status via `GetSystemPowerStatus`.
-pub fn read_battery_saver_status() -> Option<BatterySaverStatus> {
+fn read_raw_system_power() -> Option<SYSTEM_POWER_STATUS> {
     let mut sps = SYSTEM_POWER_STATUS::default();
     let ok = unsafe { GetSystemPowerStatus(&mut sps) };
-    if ok == 0 {
-        return None;
+    if ok == 0 { None } else { Some(sps) }
+}
+
+/// Single authoritative source of truth for Windows Battery Saver / Energy Saver state:
+/// (a) `GUID_POWER_SAVING_STATUS` kernel notification payload (`win32::power_saving_notify_state()`),
+/// (b) `GetSystemPowerStatus().SystemStatusFlag != 0`,
+/// (c) active scheme's actual `ESBATTTHRESHOLD` for the current power source (AC or DC):
+///     ON if `threshold == 100` (Always On) OR (`ACLineStatus == 0 && threshold > 0 && battery_pct <= threshold`).
+/// Returns `true` if ANY of (a), (b), or (c) reports active.
+pub fn is_battery_saver_active() -> bool {
+    if crate::win32::power_saving_notify_state() == Some(true) {
+        return true;
     }
+
+    let Some(sps) = read_raw_system_power() else {
+        return false;
+    };
+    if sps.SystemStatusFlag != 0 {
+        return true;
+    }
+
+    let ac_online = sps.ACLineStatus == 1;
+    let has_battery = sps.BatteryLifePercent != 255;
+    let battery_pct = if has_battery {
+        sps.BatteryLifePercent.min(100) as u32
+    } else {
+        100
+    };
+
+    let api = powrprof_api();
+    if let Some(scheme) = read_active_scheme(api) {
+        if let Some(threshold) = read_es_threshold_for_source(api, &scheme, ac_online) {
+            if threshold == 100 || (!ac_online && threshold > 0 && battery_pct <= threshold) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Reads real Windows Battery Saver / Energy Saver status using `is_battery_saver_active()`.
+pub fn read_battery_saver_status() -> Option<BatterySaverStatus> {
+    let sps = read_raw_system_power()?;
     let has_battery = sps.BatteryLifePercent != 255;
     let battery_percent = if has_battery {
         sps.BatteryLifePercent.min(100)
@@ -182,7 +228,7 @@ pub fn read_battery_saver_status() -> Option<BatterySaverStatus> {
         0
     };
     Some(BatterySaverStatus {
-        is_on: sps.SystemStatusFlag != 0,
+        is_on: is_battery_saver_active(),
         ac_online: sps.ACLineStatus == 1,
         has_battery,
         battery_percent,
@@ -196,30 +242,6 @@ fn run_powercfg(args: &[&str]) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-fn query_es_dc_threshold_powercfg() -> Option<u32> {
-    let out = Command::new("powercfg")
-        .args(["/query", "SCHEME_CURRENT", "SUB_ENERGYSAVER", "ESBATTTHRESHOLD"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("dc") && lower.contains("0x") {
-            if let Some(hex_start) = line.rfind("0x").or_else(|| line.rfind("0X")) {
-                let hex_str = line[hex_start + 2..].trim();
-                if let Ok(val) = u32::from_str_radix(hex_str, 16) {
-                    return Some(val.min(100));
-                }
-            }
-        }
-    }
-    None
 }
 
 fn apply_es_threshold_powercfg(target: u32) -> Result<(), String> {
@@ -240,7 +262,7 @@ fn apply_es_threshold_powercfg(target: u32) -> Result<(), String> {
     ]);
     let active_ok = run_powercfg(&["/setactive", "SCHEME_CURRENT"]);
 
-    if !dc_ok && !ac_ok {
+    if !dc_ok || !ac_ok {
         return Err("Could not update Battery Saver setting".to_string());
     }
     if !active_ok {
@@ -249,17 +271,16 @@ fn apply_es_threshold_powercfg(target: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Toggles native Windows Battery Saver / Energy Saver on a background thread:
-/// - Prefers direct `powrprof.dll` calls (`PowerGetActiveScheme`, `PowerReadDCValueIndex`,
-///   `PowerWriteDCValueIndex`, `PowerWriteACValueIndex`, `PowerSetActiveScheme`, `LocalFree`),
-///   falling back to silent `powercfg` (`CREATE_NO_WINDOW`) only if Win32 fails.
-/// - Polls `GetSystemPowerStatus()` every `100ms` up to `1200ms` until `SystemStatusFlag`
-///   matches the requested state, then reports the verified state back through `on_done`.
+/// Toggles native Windows Battery Saver / Energy Saver on a background worker thread:
+/// - Guards against concurrent toggles and periodic poll overwrites via `TOGGLE_IN_FLIGHT`.
+/// - ON writes `100` to both DC and AC `ESBATTTHRESHOLD`; OFF writes `0` (or `20` only if `battery_pct > 25`).
+/// - Prefers direct `powrprof.dll` calls, falling back to silent `powercfg` if any Win32 call returns non-zero.
+/// - Waits ~250ms, re-reads `is_battery_saver_active()`, clears `TOGGLE_IN_FLIGHT`, and reports verified state.
 pub fn set_battery_saver_async(
     enable: bool,
     on_done: impl FnOnce(Result<BatterySaverApplyResult, String>) + Send + 'static,
 ) {
-    if BATTERY_SAVER_BUSY
+    if TOGGLE_IN_FLIGHT
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -272,32 +293,13 @@ pub fn set_battery_saver_async(
             let active_scheme = read_active_scheme(api);
 
             let target: u32 = if enable {
-                // Save existing non-100 DC threshold once (default 20)
-                if SAVED_ES_THRESHOLD.load(Ordering::Acquire) == UNSET_THRESHOLD {
-                    let prev = active_scheme
-                        .as_ref()
-                        .and_then(|s| read_es_threshold_native(api, s))
-                        .or_else(query_es_dc_threshold_powercfg)
-                        .unwrap_or(DEFAULT_ES_THRESHOLD);
-                    if prev < 100 {
-                        SAVED_ES_THRESHOLD.store(prev, Ordering::Release);
-                    } else {
-                        SAVED_ES_THRESHOLD.store(DEFAULT_ES_THRESHOLD, Ordering::Release);
-                    }
-                }
                 100
             } else {
-                let cur_pct = read_battery_saver_status()
-                    .filter(|s| s.has_battery)
-                    .map(|s| s.battery_percent)
+                let cur_pct = read_raw_system_power()
+                    .filter(|s| s.BatteryLifePercent != 255)
+                    .map(|s| s.BatteryLifePercent.min(100))
                     .unwrap_or(100);
-                let saved = SAVED_ES_THRESHOLD.load(Ordering::Acquire);
-                let base = if saved == UNSET_THRESHOLD {
-                    DEFAULT_ES_THRESHOLD
-                } else {
-                    saved
-                };
-                if cur_pct <= 20 { 0 } else { base.clamp(0, 20) }
+                if cur_pct > 25 { 20 } else { 0 }
             };
 
             let native_ok = active_scheme
@@ -309,35 +311,29 @@ pub fn set_battery_saver_async(
                 apply_es_threshold_powercfg(target)?;
             }
 
-            // Poll GetSystemPowerStatus() every 100ms up to 1200ms until real flag matches target
-            let deadline = Instant::now() + Duration::from_millis(1200);
-            let mut real = read_battery_saver_status()
-                .ok_or_else(|| "Could not read system power status".to_string())?;
-            while real.is_on != enable && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(100));
-                if let Some(next) = read_battery_saver_status() {
-                    real = next;
-                }
-            }
+            std::thread::sleep(Duration::from_millis(250));
 
-            let status_note = if real.is_on {
-                "Active"
-            } else if enable && real.ac_online {
-                "Plugged in — applies on battery"
+            let sps = read_raw_system_power()
+                .ok_or_else(|| "Could not read system power status".to_string())?;
+            let is_on = is_battery_saver_active();
+            let has_battery = sps.BatteryLifePercent != 255;
+            let battery_percent = if has_battery {
+                sps.BatteryLifePercent.min(100)
             } else {
-                "Off"
+                0
             };
+            let status_note = if is_on { "Active" } else { "Off" };
 
             Ok(BatterySaverApplyResult {
-                is_on: real.is_on,
-                ac_online: real.ac_online,
-                has_battery: real.has_battery,
-                battery_percent: real.battery_percent,
+                is_on,
+                ac_online: sps.ACLineStatus == 1,
+                has_battery,
+                battery_percent,
                 status_note,
             })
         })();
 
-        BATTERY_SAVER_BUSY.store(false, Ordering::Release);
+        TOGGLE_IN_FLIGHT.store(false, Ordering::Release);
         on_done(result);
     });
 }

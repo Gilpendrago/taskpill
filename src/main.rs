@@ -167,19 +167,20 @@ impl PowerPopoverController {
         if let Some(ps) = power::read_battery_saver_status() {
             app.set_has_battery(ps.has_battery);
             app.set_battery_charging(ps.ac_online);
-            app.set_battery_saver_on(ps.is_on);
+            if !power::is_toggle_in_flight() {
+                app.set_battery_saver_on(ps.is_on);
+                app.set_battery_saver_note(SharedString::from(if ps.is_on {
+                    "Active"
+                } else {
+                    "Off"
+                }));
+            }
             if ps.has_battery {
                 app.set_battery_percent(ps.battery_percent as i32);
                 app.set_battery_low(!ps.ac_online && ps.battery_percent <= 20);
             } else {
                 app.set_battery_low(false);
             }
-            let note = if ps.is_on {
-                "Active"
-            } else {
-                "Off"
-            };
-            app.set_battery_saver_note(SharedString::from(note));
         }
     }
 
@@ -190,11 +191,16 @@ impl PowerPopoverController {
 
     fn toggle_battery_saver(&self, app: &AppWindow) {
         self.disarm(app);
+        if power::is_toggle_in_flight() {
+            return;
+        }
         let target_on = !app.get_battery_saver_on();
+        // Optimistic update so the switch glides immediately without lag
+        app.set_battery_saver_on(target_on);
         app.set_battery_saver_note(SharedString::from(if target_on {
-            "Turning on…"
+            "Active"
         } else {
-            "Turning off…"
+            "Off"
         }));
         let weak = app.as_weak();
         power::set_battery_saver_async(target_on, move |res| {
@@ -216,9 +222,8 @@ impl PowerPopoverController {
                         app.set_battery_saver_note(SharedString::from(state.status_note));
                     }
                     Err(msg) => {
-                        if let Some(real) = power::read_battery_saver_status() {
-                            app.set_battery_saver_on(real.is_on);
-                        }
+                        let real_on = power::is_battery_saver_active();
+                        app.set_battery_saver_on(real_on);
                         app.set_battery_saver_note(SharedString::from(msg));
                     }
                 }

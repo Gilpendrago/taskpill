@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::{AppWindow, win32};
+use crate::{AppWindow, power, win32};
 
 // Helper macro to keep UTF-16 literals compact without runtime allocations.
 macro_rules! wide_null {
@@ -41,33 +41,15 @@ const NONPACKAGED_NAME: &str = "NonPackaged";
 const VAL_LAST_START: &[u16] = &wide_null!("LastUsedTimeStart");
 const VAL_LAST_STOP: &[u16] = &wide_null!("LastUsedTimeStop");
 
-const BANNER_DURATION: Duration = Duration::from_millis(3500);
-const CHARGING_SWEEP_SECS: f32 = 0.85;
-const SHIMMER_CYCLE_SECS: f32 = 1.25;
-const SHIMMER_SWEEP_SECS: f32 = 0.92;
+const BANNER_DURATION: Duration = Duration::from_millis(3900);
+const CHARGING_SWEEP_SECS: f32 = 2.0;
+const SHIMMER_CYCLE_SECS: f32 = 1.45;
+const SHIMMER_SWEEP_SECS: f32 = 1.0;
 
-/// Evaluates `cubic-bezier(0.22, 1.0, 0.36, 1.0)` for `t in [0.0, 1.0]`.
-fn cubic_bezier_ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    // Solve B_x(u) = t via 6 Newton-Raphson iterations (monotone curve, converges to ~1e-6)
-    let x1 = 0.22_f32;
-    let y1 = 1.0_f32;
-    let x2 = 0.36_f32;
-    let y2 = 1.0_f32;
-
-    let mut u = t;
-    for _ in 0..6 {
-        let inv = 1.0 - u;
-        let x = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
-        let dx = 3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2);
-        if dx.abs() < 1e-5 {
-            break;
-        }
-        u = (u - (x - t) / dx).clamp(0.0, 1.0);
-    }
-
-    let inv = 1.0 - u;
-    (3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u).clamp(0.0, 1.0)
+/// Cubic ease-out (`1 - (1 - t)^3`): fast start, graceful slow-down near the final charge %.
+fn cubic_ease_out(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
 }
 
 /// Checks a single microphone ConsentStore subkey for `LastUsedTimeStart > 0 && LastUsedTimeStop == 0`.
@@ -186,10 +168,9 @@ pub struct PowerStatus {
     pub is_charging: bool,
     pub battery_percent: u8,
     pub has_battery: bool,
-    pub battery_saver_on: bool,
 }
 
-/// Reads Windows AC, battery, and Energy/Battery Saver state with zero overhead.
+/// Reads Windows AC and battery state with zero overhead.
 pub fn read_power_status() -> Option<PowerStatus> {
     let mut sps = SYSTEM_POWER_STATUS::default();
     let ok = unsafe { GetSystemPowerStatus(&mut sps) };
@@ -203,12 +184,10 @@ pub fn read_power_status() -> Option<PowerStatus> {
     } else {
         0
     };
-    let battery_saver_on = sps.SystemStatusFlag != 0;
     Some(PowerStatus {
         is_charging,
         battery_percent,
         has_battery,
-        battery_saver_on,
     })
 }
 
@@ -364,23 +343,26 @@ impl StatusController {
     }
 
     fn trigger_banner(self: &Rc<Self>, app: &AppWindow, charging: bool) {
-        self.charging_anim_timer.stop();
-
-        if charging {
-            let target_pct = app.get_battery_percent().clamp(0, 100) as f32;
-            let start_pct = (target_pct - 25.0).max(0.0);
-            app.set_charging_display_pct(start_pct);
-            app.set_charging_shimmer_pos(0.0);
-        } else {
-            app.set_charging_shimmer_pos(0.0);
+        if !charging && (app.get_battery_charging() || app.get_battery_percent() > 20) {
+            return;
         }
 
-        app.set_charging_banner_active(charging);
-        app.set_low_battery_banner_active(!charging);
+        self.charging_anim_timer.stop();
+        app.set_banner_is_charging(charging);
+
+        if charging {
+            app.set_charging_display_pct(0.0);
+            app.set_charging_shimmer_pos(0.0);
+            app.set_low_battery_banner_active(false);
+            app.set_charging_banner_active(true);
+        } else {
+            app.set_charging_shimmer_pos(0.0);
+            app.set_charging_banner_active(false);
+            app.set_low_battery_banner_active(true);
+        }
         self.notify_live_changed(app);
 
         if charging {
-            let start_pct = app.get_charging_display_pct();
             let started_at = Instant::now();
             let weak_anim = app.as_weak();
             let anim_timer = Rc::clone(&self.charging_anim_timer);
@@ -399,8 +381,8 @@ impl StatusController {
                     let elapsed = started_at.elapsed().as_secs_f32();
                     let target_pct = app.get_battery_percent().clamp(0, 100) as f32;
                     let sweep_t = (elapsed / CHARGING_SWEEP_SECS).clamp(0.0, 1.0);
-                    let eased = cubic_bezier_ease(sweep_t);
-                    app.set_charging_display_pct(start_pct + (target_pct - start_pct) * eased);
+                    let eased = cubic_ease_out(sweep_t);
+                    app.set_charging_display_pct(target_pct * eased);
 
                     let cycle_pos = elapsed % SHIMMER_CYCLE_SECS;
                     let shimmer = if cycle_pos < SHIMMER_SWEEP_SECS {
@@ -421,6 +403,7 @@ impl StatusController {
             .start(TimerMode::SingleShot, BANNER_DURATION, move || {
                 ctrl.charging_anim_timer.stop();
                 if let Some(app) = weak.upgrade() {
+                    // Do NOT clear banner_is_charging here so fade-out stays latched to the active mode
                     app.set_charging_banner_active(false);
                     app.set_low_battery_banner_active(false);
                     app.set_charging_shimmer_pos(0.0);
@@ -434,14 +417,17 @@ impl StatusController {
             return;
         };
 
-        if status.battery_saver_on != self.last_battery_saver_on.replace(status.battery_saver_on) {
-            app.set_battery_saver_on(status.battery_saver_on);
-            if app.get_battery_popover_open() {
-                app.set_battery_saver_note(SharedString::from(if status.battery_saver_on {
-                    "Active"
-                } else {
-                    "Off"
-                }));
+        if !power::is_toggle_in_flight() {
+            let saver_on = power::is_battery_saver_active();
+            if saver_on != self.last_battery_saver_on.replace(saver_on) {
+                app.set_battery_saver_on(saver_on);
+                if app.get_battery_popover_open() {
+                    app.set_battery_saver_note(SharedString::from(if saver_on {
+                        "Active"
+                    } else {
+                        "Off"
+                    }));
+                }
             }
         }
 
@@ -470,9 +456,12 @@ impl StatusController {
 
         let prev_charging = self.prev_is_charging.replace(Some(status.is_charging));
 
-        // Reset low-battery one-shot when plugged in or charged above 20%
+        // Reset low-battery one-shot and dismiss any low-battery banner when plugged in or > 20%
         if status.is_charging || status.battery_percent > 20 {
             self.low_banner_shown.set(false);
+            if app.get_low_battery_banner_active() {
+                app.set_low_battery_banner_active(false);
+            }
         }
 
         // Instant rising-edge charging banner (charger newly plugged in)

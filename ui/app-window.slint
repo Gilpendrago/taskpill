@@ -217,6 +217,7 @@ export component AppWindow inherits Window {
     in-out property <int> battery-percent: 100;
     in-out property <bool> charging-banner-active: false;
     in-out property <bool> low-battery-banner-active: false;
+    in-out property <bool> banner-is-charging: true;
     in-out property <float> charging-display-pct: 0.0;
     in-out property <float> charging-shimmer-pos: 0.0;
 
@@ -243,10 +244,12 @@ export component AppWindow inherits Window {
     in-out property <bool> power-armed-pulse: false;
 
     // Dynamic Island collapsed live-activity priority & wide morph flag
-    // Priority: Volume HUD (1.8s) > Charging/Low-Battery Banner (3.5s) > Active Focus Timer > Normal Pill
+    // Priority: Volume HUD (1.8s) > Charging/Low-Battery Banner (3.9s) > Active Focus Timer > Normal Pill
     out property <bool> pill-live-wide: root.volume-hud-active || root.charging-banner-active || root.low-battery-banner-active || root.timer-badge-visible;
     property <bool> show-vol-hud: root.volume-hud-active;
-    property <bool> show-power-banner: !root.show-vol-hud && (root.charging-banner-active || root.low-battery-banner-active);
+    property <bool> show-charging-banner: !root.show-vol-hud && root.charging-banner-active;
+    property <bool> show-low-bat-banner: !root.show-vol-hud && !root.charging-banner-active && root.low-battery-banner-active && !root.battery-charging && root.battery-percent <= 20;
+    property <bool> show-power-banner: root.show-charging-banner || root.show-low-bat-banner;
     property <bool> show-focus-pill: !root.show-vol-hud && !root.show-power-banner && root.timer-badge-visible;
     property <bool> show-normal-pill: !root.show-vol-hud && !root.show-power-banner && !root.timer-badge-visible;
 
@@ -491,8 +494,8 @@ export component AppWindow inherits Window {
             border-width: root.timer-done-pulse ? 1.5px : ((!root.is-expanded && root.show-power-banner) ? 1.25px : 1px);
             border-color: (root.is-shelf-drop-hover && root.is-expanded) ? #38BDF8C0
                 : (root.timer-done-pulse ? #34D399CC
-                    : ((!root.is-expanded && root.show-power-banner && root.charging-banner-active) ? #22C55ECC
-                        : ((!root.is-expanded && root.show-power-banner && root.low-battery-banner-active) ? #EF4444B8 : card-border)));
+                    : ((!root.is-expanded && root.show-charging-banner) ? #22C55ECC
+                        : ((!root.is-expanded && root.show-low-bat-banner) ? #EF4444B8 : card-border)));
             clip: true;
 
             animate border-color, border-width {
@@ -623,13 +626,24 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // (A) Normal compact collapsed pill content (256x40)
-                Rectangle {
+                // (A) Normal compact collapsed pill content (256x40) — delays fade-in until banner finishes fading out
+                normal-pill := Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    opacity: root.show-normal-pill ? 1.0 : 0.0;
+                    opacity: 0.0;
                     visible: self.opacity > 0.01;
-                    animate opacity { duration: 160ms; easing: ease-out; }
+
+                    states [
+                        shown when root.show-normal-pill : {
+                            normal-pill.opacity: 1.0;
+                            in {
+                                animate normal-pill.opacity { delay: 170ms; duration: 150ms; easing: ease-out; }
+                            }
+                            out {
+                                animate normal-pill.opacity { duration: 100ms; easing: ease-out; }
+                            }
+                        }
+                    ]
 
                     // (A1) Idle (no music playing): centered Clock + subtle separator + Battery % + active dots
                     if !root.is-playing : HorizontalLayout {
@@ -941,20 +955,18 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // (C) iPhone-style Charging & Low-Battery Dynamic Banner (330x44 widened pill)
+                // (C1) iPhone-style Charging Dynamic Banner (330x44 widened pill, green-only — zero red fallback)
                 Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    opacity: root.show-power-banner ? 1.0 : 0.0;
+                    opacity: root.show-charging-banner ? 1.0 : 0.0;
                     visible: self.opacity > 0.01;
                     animate opacity { duration: 160ms; easing: ease-out; }
 
                     Rectangle {
                         width: parent.width;
                         height: parent.height;
-                        background: root.charging-banner-active
-                            ? @linear-gradient(90deg, #22C55E18 0%, transparent 45%, #22C55E26 100%)
-                            : @linear-gradient(90deg, #EF44441C 0%, transparent 45%, #EF444428 100%);
+                        background: @linear-gradient(90deg, #22C55E18 0%, transparent 45%, #22C55E26 100%);
                     }
 
                     HorizontalLayout {
@@ -963,10 +975,10 @@ export component AppWindow inherits Window {
                         alignment: space-between;
 
                         Text {
-                            text: root.charging-banner-active ? "Charging" : "Low Battery";
+                            text: "Charging";
                             font-size: 14px;
                             font-weight: 600;
-                            color: root.charging-banner-active ? #ECFDF5 : #FEE2E2;
+                            color: #ECFDF5;
                             vertical-alignment: center;
                         }
 
@@ -975,11 +987,11 @@ export component AppWindow inherits Window {
                             alignment: end;
 
                             Text {
-                                text: (root.charging-banner-active ? Math.round(root.charging-display-pct) : root.battery-percent) + "%";
+                                text: Math.round(root.charging-display-pct) + "%";
                                 font-family: "Consolas";
                                 font-size: 14.5px;
                                 font-weight: 700;
-                                color: root.charging-banner-active ? #4ADE80 : #FCA5A5;
+                                color: #4ADE80;
                                 vertical-alignment: center;
                             }
 
@@ -994,22 +1006,20 @@ export component AppWindow inherits Window {
                                     height: 17px;
                                     border-radius: 4.5px;
                                     border-width: 1.4px;
-                                    border-color: root.charging-banner-active ? #4ADE80C0 : #F87171C0;
+                                    border-color: #4ADE80C0;
                                     background: #00000044;
                                     clip: true;
 
                                     Rectangle {
                                         x: 2px;
                                         y: 2px;
-                                        width: (parent.width - 4px) * clamp((root.charging-banner-active ? root.charging-display-pct : root.battery-percent) / 100.0, 0.08, 1.0);
+                                        width: (parent.width - 4px) * clamp(root.charging-display-pct / 100.0, 0.0, 1.0);
                                         height: parent.height - 4px;
                                         border-radius: 2.5px;
                                         clip: true;
-                                        background: root.charging-banner-active
-                                            ? @linear-gradient(90deg, #16A34A 0%, #4ADE80 100%)
-                                            : @linear-gradient(90deg, #DC2626 0%, #F87171 100%);
+                                        background: @linear-gradient(90deg, #16A34A 0%, #4ADE80 100%);
 
-                                        if root.charging-banner-active : Rectangle {
+                                        Rectangle {
                                             property <length> shimmer-w: max(parent.width * 0.55, 8px);
                                             x: -self.shimmer-w + (parent.width + self.shimmer-w) * root.charging-shimmer-pos;
                                             y: 0px;
@@ -1019,7 +1029,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.charging-banner-active : Path {
+                                    Path {
                                         width: 9px;
                                         height: 12px;
                                         x: 12.5px;
@@ -1041,7 +1051,85 @@ export component AppWindow inherits Window {
                                     width: 2.5px;
                                     height: 7px;
                                     border-radius: 1.25px;
-                                    background: root.charging-banner-active ? #4ADE80C0 : #F87171C0;
+                                    background: #4ADE80C0;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (C2) Isolated Low-Battery Dynamic Banner (never renders while charging or > 20%)
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    opacity: root.show-low-bat-banner ? 1.0 : 0.0;
+                    visible: !root.banner-is-charging && !root.battery-charging && root.battery-percent <= 20 && self.opacity > 0.01;
+                    animate opacity { duration: 160ms; easing: ease-out; }
+
+                    Rectangle {
+                        width: parent.width;
+                        height: parent.height;
+                        background: @linear-gradient(90deg, #EF44441C 0%, transparent 45%, #EF444428 100%);
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Low Battery";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: #FEE2E2;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+
+                            Text {
+                                text: root.battery-percent + "%";
+                                font-family: "Consolas";
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: #FCA5A5;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 38px;
+                                height: parent.height;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: (parent.height - 17px) / 2;
+                                    width: 34px;
+                                    height: 17px;
+                                    border-radius: 4.5px;
+                                    border-width: 1.4px;
+                                    border-color: #F87171C0;
+                                    background: #00000044;
+                                    clip: true;
+
+                                    Rectangle {
+                                        x: 2px;
+                                        y: 2px;
+                                        width: (parent.width - 4px) * clamp(root.battery-percent / 100.0, 0.08, 1.0);
+                                        height: parent.height - 4px;
+                                        border-radius: 2.5px;
+                                        background: @linear-gradient(90deg, #DC2626 0%, #F87171 100%);
+                                    }
+                                }
+
+                                Rectangle {
+                                    x: 35px;
+                                    y: (parent.height - 7px) / 2;
+                                    width: 2.5px;
+                                    height: 7px;
+                                    border-radius: 1.25px;
+                                    background: #F87171C0;
                                 }
                             }
                         }
