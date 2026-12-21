@@ -166,6 +166,84 @@ component BtCategoryIcon inherits Path {
                             : "M7 7l10 10-5 5V2l5 5L7 17")))));
 }
 
+component PillBatteryIcon inherits HorizontalLayout {
+    in property <int> battery-percent: 100;
+    in property <bool> is-charging: false;
+    in property <bool> battery-saver-on: false;
+
+    spacing: 1.5px;
+    alignment: center;
+
+    // 32x17 iOS-style battery capsule (fits "100" cleanly with zero clipping)
+    Rectangle {
+        width: 32px;
+        height: 17px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 5px;
+        clip: true;
+        background: root.is-charging ? #30D15866
+            : (root.battery-saver-on ? #FFD60A66 : #FFFFFF61);
+        animate background { duration: 200ms; easing: ease-out; }
+
+        // Dynamic solid fill bar
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * (Math.max(0, Math.min(100, root.battery-percent)) / 100);
+            height: parent.height;
+            background: root.is-charging ? #30D158
+                : (root.battery-saver-on ? #FFD60A : #F3F4F6);
+            animate width { duration: 240ms; easing: ease-out; }
+            animate background { duration: 200ms; easing: ease-out; }
+        }
+
+        // Bold high-contrast integer percentage (no % symbol, crisp across both halves)
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.battery-percent;
+            font-size: 10px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            color: root.is-charging ? #04150A
+                : (root.battery-saver-on ? #141000 : #090A0E);
+            animate color { duration: 200ms; easing: ease-out; }
+        }
+    }
+
+    // Positive battery terminal nub
+    Rectangle {
+        width: 2.5px;
+        height: 6px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 1.2px;
+        background: root.is-charging ? #30D158BF
+            : (root.battery-saver-on ? #FFD60ABF : #FFFFFF99);
+        animate background { duration: 200ms; easing: ease-out; }
+    }
+
+    // Crisp minimal lightning bolt tucked beside the nub when charging (keeps digits uncrowded)
+    if root.is-charging : Rectangle {
+        width: 8px;
+        height: 11px;
+        y: (parent.height - self.height) / 2;
+
+        Path {
+            x: 0.5px;
+            y: 0px;
+            width: 7.5px;
+            height: 11px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: "M13 2L4 14h7l-1 8 9-12h-7l1-8z";
+            fill: #30D158;
+        }
+    }
+}
+
 component AlbumArtwork inherits Rectangle {
     in property <int> track-index: 0;
     in property <bool> mini: false;
@@ -976,46 +1054,10 @@ export component AppWindow inherits Window {
                             background: #FFFFFF2E;
                         }
 
-                        if root.has-battery : HorizontalLayout {
-                            spacing: 4px;
-                            alignment: center;
-
-                            if !root.battery-saver-on : Rectangle {
-                                width: 7px;
-                                height: 7px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 3.5px;
-                                background: root.battery-low ? #F87171 : (root.battery-percent <= 35 ? #FBBF24 : #4ADE80);
-                            }
-
-                            if root.battery-saver-on : Rectangle {
-                                width: 11px;
-                                height: 11px;
-                                y: (parent.height - self.height) / 2;
-
-                                Path {
-                                    width: 11px;
-                                    height: 11px;
-                                    viewbox-x: 0;
-                                    viewbox-y: 0;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
-                                    fill: #22C55E55;
-                                    stroke: #4ADE80;
-                                    stroke-width: 2.2px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
-                            }
-
-                            Text {
-                                text: root.battery-percent + "%";
-                                font-size: 12.5px;
-                                font-weight: root.battery-saver-on ? 600 : 500;
-                                color: root.battery-saver-on ? #86EFAC : (root.battery-low ? #FCA5A5 : #CBD5E1);
-                                vertical-alignment: center;
-                            }
+                        if root.has-battery : PillBatteryIcon {
+                            battery-percent: root.battery-percent;
+                            is-charging: root.battery-charging;
+                            battery-saver-on: root.battery-saver-on;
                         }
                     }
 
