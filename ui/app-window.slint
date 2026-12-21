@@ -16,6 +16,156 @@ export struct ShelfFileItem {
     kind: int, // 0 = image, 1 = pdf, 2 = code, 3 = archive, 4 = video, 5 = folder, 6 = file
 }
 
+export struct WifiNetworkItem {
+    ssid: string,
+    signal: int,
+    bars: int,
+    secured: bool,
+    security-label: string,
+    security-kind: int, // 0 = Open, 1 = Personal, 2 = Enterprise
+    auth-algo: int,
+    band: string,
+    saved: bool,
+    connected: bool,
+    profile-name: string,
+}
+
+export struct BtDeviceItem {
+    name: string,
+    address-hex: string,
+    device-id: string,
+    is-ble: bool,
+    connected: bool,
+    category: int, // 0=Headphones, 1=Speaker, 2=Controller, 3=Mouse, 4=Keyboard, 5=Phone, 6=Generic
+    battery: int,  // -1 if unavailable, else 0..=100
+}
+
+component TogglePill inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> busy: false;
+    in property <bool> enabled: true;
+    in property <color> active-color: #38BDF8;
+    callback toggled();
+
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    clip: true;
+    opacity: !root.enabled ? 0.42 : (root.busy ? 0.72 : 1.0);
+    background: root.checked ? root.active-color : #2E303E;
+    animate background { duration: 160ms; easing: ease-out; }
+    animate opacity { duration: 140ms; easing: ease-out; }
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        background: #FFFFFF;
+        animate x {
+            duration: 160ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled && !root.busy;
+        mouse-cursor: (root.enabled && !root.busy) ? pointer : default;
+        clicked => { root.toggled(); }
+    }
+}
+
+component SignalBars inherits Rectangle {
+    in property <int> bars: 0;
+    in property <color> active-color: #7DD3FC;
+    in property <color> idle-color: #FFFFFF28;
+
+    width: 18px;
+    height: 14px;
+
+    HorizontalLayout {
+        spacing: 2px;
+        alignment: start;
+
+        Rectangle {
+            width: 3px; height: 4px; y: 10px; border-radius: 1px;
+            background: root.bars >= 1 ? root.active-color : root.idle-color;
+        }
+        Rectangle {
+            width: 3px; height: 7px; y: 7px; border-radius: 1px;
+            background: root.bars >= 2 ? root.active-color : root.idle-color;
+        }
+        Rectangle {
+            width: 3px; height: 10px; y: 4px; border-radius: 1px;
+            background: root.bars >= 3 ? root.active-color : root.idle-color;
+        }
+        Rectangle {
+            width: 3px; height: 13px; y: 1px; border-radius: 1px;
+            background: root.bars >= 4 ? root.active-color : root.idle-color;
+        }
+    }
+}
+
+component ConnectingDots inherits Rectangle {
+    in property <bool> active: false;
+    in property <color> dot-color: #7DD3FC;
+    property <int> phase: 0;
+
+    width: 20px;
+    height: 10px;
+
+    Timer {
+        interval: 180ms;
+        running: root.active;
+        triggered => { root.phase = Math.mod(root.phase + 1, 3); }
+    }
+
+    HorizontalLayout {
+        spacing: 3px;
+        alignment: center;
+        for i in [0, 1, 2] : Rectangle {
+            width: 4px;
+            height: 4px;
+            y: root.phase == i ? 1px : 4px;
+            border-radius: 2px;
+            opacity: root.phase == i ? 1.0 : 0.42;
+            background: root.dot-color;
+            animate y, opacity { duration: 150ms; easing: ease-out; }
+        }
+    }
+}
+
+component BtCategoryIcon inherits Path {
+    in property <int> category: 6;
+    in property <color> icon-color: #93C5FD;
+
+    width: 15px;
+    height: 15px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1.9px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands: root.category == 0
+        ? "M3 18v-6a9 9 0 0 1 18 0v6 M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"
+        : (root.category == 1
+            ? "M6 2h12a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 10a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 6h.01"
+            : (root.category == 2
+                ? "M6 12h4 M8 10v4 M15 13h.01 M18 11h.01 M4 8h16a2 2 0 0 1 2 2v4a4 4 0 0 1-4 4h-2l-2-2h-4l-2 2H6a4 4 0 0 1-4-4v-4a2 2 0 0 1 2-2z"
+                : (root.category == 3
+                    ? "M12 2a7 7 0 0 0-7 7v6a7 7 0 0 0 14 0V9a7 7 0 0 0-7-7z M12 6v4"
+                    : (root.category == 4
+                        ? "M2 6h20a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M7 14h10"
+                        : (root.category == 5
+                            ? "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h.01"
+                            : "M7 7l10 10-5 5V2l5 5L7 17")))));
+}
+
 component AlbumArtwork inherits Rectangle {
     in property <int> track-index: 0;
     in property <bool> mini: false;
@@ -159,8 +309,8 @@ export component AppWindow inherits Window {
     background: transparent;
     default-font-family: "Segoe UI Variable";
 
-    preferred-width: 740px;
-    preferred-height: 380px;
+    preferred-width: 840px;
+    preferred-height: 460px;
 
     // Window / animation state
     in-out property <bool> is-expanded: false;
@@ -169,7 +319,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-notch-visible: true;
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
-    in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats, 4: Tools
+    in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats, 4: Connect, 5: Tools
     in-out property <int> redraw-nonce: 0;
 
     // Live 12-hour local clock (updated via Win32 GetLocalTime)
@@ -243,6 +393,56 @@ export component AppWindow inherits Window {
     in-out property <int> power-armed-action: 0; // 0 = none, 1 = Sleep, 2 = Restart, 3 = Shutdown
     in-out property <bool> power-armed-pulse: false;
 
+    // Connect tab: Native Wi-Fi Control Center state (Location-Free by default)
+    in-out property <bool> wifi-available: false;
+    in-out property <bool> wifi-radio-on: true;
+    in-out property <bool> wifi-radio-busy: false;
+    in-out property <bool> wifi-location-allowed: false;
+    in-out property <bool> wifi-location-denied: false;
+    in-out property <bool> wifi-nearby-scan-active: false;
+    in-out property <bool> wifi-scanning: false;
+    in-out property <bool> wifi-connected: false;
+    in-out property <string> wifi-connected-ssid: "";
+    in-out property <string> wifi-connected-band: "";
+    in-out property <string> wifi-connected-security: "";
+    in-out property <int> wifi-connected-signal: 0;
+    in-out property <int> wifi-connected-bars: 0;
+    in-out property <int> wifi-rx-mbps: 0;
+    in-out property <int> wifi-tx-mbps: 0;
+    in-out property <string> wifi-ipv4: "";
+    in-out property <string> wifi-busy-ssid: "";
+    in-out property <string> wifi-status-text: "";
+    in-out property <[WifiNetworkItem]> wifi-networks: [];
+    in-out property <string> wifi-expanded-ssid: "";
+    in-out property <string> wifi-password-text: "";
+    in-out property <bool> wifi-password-visible: false;
+    in-out property <bool> wifi-password-focused: false;
+    in-out property <string> wifi-forget-armed-ssid: "";
+    in-out property <bool> wifi-disconnected-dot: false;
+
+    // Connect tab: Native Bluetooth Control Center state
+    in-out property <bool> bt-available: false;
+    in-out property <bool> bt-radio-on: false;
+    in-out property <bool> bt-radio-busy: false;
+    in-out property <bool> bt-loading-devices: false;
+    in-out property <bool> bt-scanning: false;
+    in-out property <string> bt-busy-addr: "";
+    in-out property <string> bt-status-text: "";
+    in-out property <int> bt-connected-count: 0;
+    in-out property <bool> bt-audio-connected: false;
+    in-out property <[BtDeviceItem]> bt-paired: [];
+    in-out property <[BtDeviceItem]> bt-discovered: [];
+    in-out property <string> bt-expanded-addr: "";
+    in-out property <string> bt-unpair-armed-addr: "";
+
+    // Smooth spinner angle ticks (animated only while scanning)
+    property <int> connect-spin-step: 0;
+    Timer {
+        interval: 90ms;
+        running: root.is-expanded && root.active-tab == 4 && (root.wifi-scanning || root.bt-scanning);
+        triggered => { root.connect-spin-step = Math.mod(root.connect-spin-step + 1, 8); }
+    }
+
     // Dynamic Island collapsed live-activity priority & wide morph flag
     // Priority: Volume HUD (1.8s) > Charging/Low-Battery Banner (3.9s) > Active Focus Timer > Normal Pill
     out property <bool> pill-live-wide: root.volume-hud-active || root.charging-banner-active || root.low-battery-banner-active || root.timer-badge-visible;
@@ -268,6 +468,16 @@ export component AppWindow inherits Window {
             self.battery-popover-open = false;
             self.power-popover-open = false;
             self.power-popover-closed();
+            self.wifi-password-text = "";
+            self.wifi-password-visible = false;
+            self.wifi-expanded-ssid = "";
+            self.wifi-forget-armed-ssid = "";
+            self.bt-expanded-addr = "";
+            self.bt-unpair-armed-addr = "";
+            if (self.wifi-password-focused) {
+                self.wifi-password-focused = false;
+                self.wifi-password-focus-changed(false);
+            }
         }
     }
     changed fullscreen-hidden => {
@@ -277,6 +487,16 @@ export component AppWindow inherits Window {
             self.battery-popover-open = false;
             self.power-popover-open = false;
             self.power-popover-closed();
+            self.wifi-password-text = "";
+            self.wifi-password-visible = false;
+            self.wifi-expanded-ssid = "";
+            self.wifi-forget-armed-ssid = "";
+            self.bt-expanded-addr = "";
+            self.bt-unpair-armed-addr = "";
+            if (self.wifi-password-focused) {
+                self.wifi-password-focused = false;
+                self.wifi-password-focus-changed(false);
+            }
         }
     }
     changed timer-running => {
@@ -299,6 +519,16 @@ export component AppWindow inherits Window {
         self.battery-popover-open = false;
         self.power-popover-open = false;
         self.power-popover-closed();
+        self.wifi-password-text = "";
+        self.wifi-password-visible = false;
+        self.wifi-expanded-ssid = "";
+        self.wifi-forget-armed-ssid = "";
+        self.bt-expanded-addr = "";
+        self.bt-unpair-armed-addr = "";
+        if (self.wifi-password-focused) {
+            self.wifi-password-focused = false;
+            self.wifi-password-focus-changed(false);
+        }
     }
     changed is-glass-theme => {
         if (self.tooltip-id == 2) {
@@ -314,7 +544,7 @@ export component AppWindow inherits Window {
     function show-tip(id: int, label: string, abs-x: length, abs-y: length, w: length, h: length) {
         self.tooltip-id = id;
         self.tooltip-text = label;
-        self.tooltip-anchor-x = abs-x - (self.width - 720px) / 2 + w / 2;
+        self.tooltip-anchor-x = abs-x - (self.width - 820px) / 2 + w / 2;
         self.tooltip-anchor-y = abs-y - 4px;
         self.tooltip-anchor-h = h;
         self.tooltip-below = self.tooltip-anchor-y < 76px;
@@ -379,6 +609,25 @@ export component AppWindow inherits Window {
     callback toggle-battery-saver();
     callback power-action-clicked(int);
     callback power-disarm();
+
+    // Connect tab callbacks (Wi-Fi & Bluetooth)
+    callback wifi-toggle-radio();
+    callback wifi-open-flyout();
+    callback wifi-scan-nearby-optin();
+    callback wifi-rescan();
+    callback wifi-disconnect();
+    callback wifi-connect-saved(string, string); // (ssid, profile_name)
+    callback wifi-connect-open(string);            // (ssid)
+    callback wifi-connect-password(string, string, int); // (ssid, password, auth_algo)
+    callback wifi-forget(string);                  // (profile_name)
+    callback wifi-password-focus-changed(bool);
+    callback bt-toggle-radio();
+    callback bt-toggle-scan();
+    callback bt-connect-device(string, string, bool);    // (addr_hex, name, is_ble)
+    callback bt-disconnect-device(string, string, bool); // (addr_hex, name, is_ble)
+    callback bt-unpair-device(string, string, bool);     // (addr_hex, device_id, is_ble)
+    callback bt-pair-device(string, string, string, bool); // (addr_hex, device_id, name, is_ble)
+    callback open-settings-uri(string);
 
     // Glossy GPU-fast 5-theme palette (0: Obsidian, 1: Liquid Glass, 2: Midnight Violet, 3: Emerald Carbon, 4: Titanium Amber)
     property <string> theme-name: theme-id == 1 ? "Liquid Glass"
@@ -484,12 +733,12 @@ export component AppWindow inherits Window {
         }
 
         notch-card := Rectangle {
-            // Base dimensions: compact 256x40 pill centered inside 740x380 canvas
-            width: 256px;
-            height: 40px;
+            // Base dimensions: compact 268x42 pill centered inside 840x460 canvas
+            width: 268px;
+            height: 42px;
             x: (root.width - self.width) / 2;
             y: 4px;
-            border-radius: 20px;
+            border-radius: 21px;
             background: card-bg;
             border-width: root.timer-done-pulse ? 1.5px : ((!root.is-expanded && root.show-power-banner) ? 1.25px : 1px);
             border-color: (root.is-shelf-drop-hover && root.is-expanded) ? #38BDF8C0
@@ -504,15 +753,15 @@ export component AppWindow inherits Window {
             }
 
             // Choreographed asymmetric morph & opacity:
-            // - Open: snappy spring-like 260ms bloom symmetrically left/right + downward to 720x360
+            // - Open: snappy spring-like 260ms bloom symmetrically left/right + downward to 820x440
             // - Close: inner content fades out in first 140ms; outer shell glides shut over 420ms
             //   (Win32 SetWindowRgn shrinks strictly afterward at 460ms)
-            // - Collapsed compact (256x40) <-> wide live-activity pill (330x44): 260ms smooth morph
+            // - Collapsed compact (268x42) <-> wide live-activity pill (348x46): 260ms smooth morph
             states [
                 expanded when root.is-expanded : {
-                    notch-card.width: 720px;
-                    notch-card.height: 360px;
-                    notch-card.border-radius: 26px;
+                    notch-card.width: 820px;
+                    notch-card.height: 440px;
+                    notch-card.border-radius: 28px;
                     expanded-layer.opacity: 1.0;
                     pill-layer.opacity: 0.0;
                     in {
@@ -527,9 +776,9 @@ export component AppWindow inherits Window {
                     }
                 }
                 pill-wide when !root.is-expanded && root.pill-live-wide : {
-                    notch-card.width: 330px;
-                    notch-card.height: 44px;
-                    notch-card.border-radius: 22px;
+                    notch-card.width: 348px;
+                    notch-card.height: 46px;
+                    notch-card.border-radius: 23px;
                     in {
                         animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                     }
@@ -569,22 +818,24 @@ export component AppWindow inherits Window {
 
             // Subtle ambient glow inside the expanded card matching active tab & theme
             Rectangle {
-                x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : parent.width - 260px);
-                y: parent.height - 250px;
-                width: 300px;
-                height: 300px;
-                border-radius: 150px;
+                x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : (active-tab == 4 ? parent.width / 2 - 190px : parent.width - 280px));
+                y: parent.height - 280px;
+                width: 360px;
+                height: 360px;
+                border-radius: 180px;
                 opacity: expanded-layer.opacity;
                 visible: self.opacity > 0.01;
                 background: theme-id == 2
-                    ? @radial-gradient(circle, #8B5CF628 0%, #C084FC14 44%, transparent 74%)
+                    ? @radial-gradient(circle, #8B5CF62A 0%, #C084FC14 44%, transparent 74%)
                     : (theme-id == 3
-                        ? @radial-gradient(circle, #10B98126 0%, #34D39912 44%, transparent 74%)
+                        ? @radial-gradient(circle, #10B98128 0%, #34D39912 44%, transparent 74%)
                         : (theme-id == 4
-                            ? @radial-gradient(circle, #F59E0B24 0%, #FBBF2412 44%, transparent 74%)
+                            ? @radial-gradient(circle, #F59E0B26 0%, #FBBF2412 44%, transparent 74%)
                             : (active-tab == 0
-                                ? @radial-gradient(circle, #38BDF822 0%, #818CF812 42%, transparent 74%)
-                                : @radial-gradient(circle, #38BDF818 0%, #818CF80E 45%, transparent 74%))));
+                                ? @radial-gradient(circle, #38BDF824 0%, #818CF812 42%, transparent 74%)
+                                : (active-tab == 4
+                                    ? @radial-gradient(circle, #38BDF822 0%, #60A5FA14 44%, transparent 74%)
+                                    : @radial-gradient(circle, #38BDF81A 0%, #818CF80E 45%, transparent 74%)))));
             }
 
             if active-tab == 3 : Rectangle {
@@ -599,11 +850,11 @@ export component AppWindow inherits Window {
             }
 
             // =====================================================
-            // 1. COLLAPSED PILL LAYER (256x40 compact <-> 330x44 wide)
+            // 1. COLLAPSED PILL LAYER (268x42 compact <-> 348x46 wide)
             // =====================================================
             pill-layer := Rectangle {
-                width: root.pill-live-wide ? 330px : 256px;
-                height: root.pill-live-wide ? 44px : 40px;
+                width: root.pill-live-wide ? 348px : 268px;
+                height: root.pill-live-wide ? 46px : 42px;
                 x: (parent.width - self.width) / 2;
                 y: 0px;
                 opacity: 1.0;
@@ -655,7 +906,7 @@ export component AppWindow inherits Window {
                         alignment: center;
 
                         // Active status micro-dots on left (only rendered when active)
-                        if root.mic-active || root.battery-low || root.share-active : HorizontalLayout {
+                        if root.mic-active || root.battery-low || root.share-active || root.wifi-disconnected-dot || root.bt-audio-connected : HorizontalLayout {
                             spacing: 5px;
                             alignment: center;
 
@@ -687,6 +938,26 @@ export component AppWindow inherits Window {
                                 background: #38BDF8;
                                 border-width: 1px;
                                 border-color: #BAE6FD99;
+                            }
+
+                            if root.wifi-disconnected-dot : Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: #D97706D8;
+                                border-width: 1px;
+                                border-color: #FCD34D66;
+                            }
+
+                            if root.bt-audio-connected : Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: #60A5FAD8;
+                                border-width: 1px;
+                                border-color: #BFDBFE77;
                             }
                         }
 
@@ -799,7 +1070,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             alignment: end;
 
-                            if root.mic-active || root.battery-low || root.battery-saver-on || root.share-active : HorizontalLayout {
+                            if root.mic-active || root.battery-low || root.battery-saver-on || root.share-active || root.wifi-disconnected-dot || root.bt-audio-connected : HorizontalLayout {
                                 spacing: 5px;
                                 alignment: center;
 
@@ -846,6 +1117,22 @@ export component AppWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 3px;
                                     background: #38BDF8;
+                                }
+
+                                if root.wifi-disconnected-dot : Rectangle {
+                                    width: 5.5px;
+                                    height: 5.5px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 2.75px;
+                                    background: #D97706D8;
+                                }
+
+                                if root.bt-audio-connected : Rectangle {
+                                    width: 5.5px;
+                                    height: 5.5px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 2.75px;
+                                    background: #60A5FAD8;
                                 }
                             }
 
@@ -1231,12 +1518,12 @@ export component AppWindow inherits Window {
             }
 
             // =====================================================
-            // 2. EXPANDED PANEL LAYER (720 x 360 px)
+            // 2. EXPANDED PANEL LAYER (820 x 440 px)
             // =====================================================
             expanded-layer := Rectangle {
-                width: 720px;
-                height: 360px;
-                x: (parent.width - 720px) / 2;
+                width: 820px;
+                height: 440px;
+                x: (parent.width - 820px) / 2;
                 y: 0px;
                 opacity: 0.0;
                 visible: self.opacity > 0.01;
@@ -1246,7 +1533,7 @@ export component AppWindow inherits Window {
                     enabled: root.is-expanded;
                     x: 0px;
                     y: 0px;
-                    width: 720px;
+                    width: 820px;
                     height: 64px;
                     mouse-cursor: root.is-dragging ? grabbing : grab;
                     pointer-event(ev) => {
@@ -1258,18 +1545,18 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Header bar: 5 sleek pill tabs left + ONLY 3 circular icon buttons right
+                // Header bar: 6 sleek pill tabs left + ONLY 3 circular icon buttons right
                 Rectangle {
                     x: 24px;
                     y: 14px;
-                    width: 672px;
+                    width: 772px;
                     height: 38px;
 
-                    // Left: 5-tab switcher with sliding glossy highlight pill
+                    // Left: 6-tab switcher with sliding glossy highlight pill
                     Rectangle {
                         x: 0px;
                         y: 0px;
-                        width: 468px;
+                        width: 566px;
                         height: 38px;
                         border-radius: 13px;
                         background: is-glass-theme ? #0E1524A0 : #FFFFFF0A;
@@ -1278,9 +1565,9 @@ export component AppWindow inherits Window {
 
                         // Sliding glossy indicator pill
                         Rectangle {
-                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 95px : (active-tab == 2 ? 183px : (active-tab == 3 ? 295px : 381px)));
+                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 93px : (active-tab == 2 ? 179px : (active-tab == 3 ? 289px : (active-tab == 4 ? 375px : 479px))));
                             y: 3px;
-                            width: active-tab == 0 ? 88px : (active-tab == 1 ? 84px : (active-tab == 2 ? 108px : (active-tab == 3 ? 82px : 84px)));
+                            width: active-tab == 0 ? 86px : (active-tab == 1 ? 82px : (active-tab == 2 ? 106px : (active-tab == 3 ? 82px : (active-tab == 4 ? 100px : 84px))));
                             height: 32px;
                             border-radius: 10px;
                             background: theme-id >= 2
@@ -1298,32 +1585,32 @@ export component AppWindow inherits Window {
                         TabButton {
                             x: 3px;
                             y: 3px;
-                            width: 88px;
+                            width: 86px;
                             label: "Media";
                             active: active-tab == 0;
                             icon-commands: "M9 18V5l12-2v13 M3 18 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0 M15 16 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0";
                             clicked => { active-tab = 0; root.tab-changed(0); }
                         }
                         TabButton {
-                            x: 95px;
+                            x: 93px;
                             y: 3px;
-                            width: 84px;
+                            width: 82px;
                             label: "Shelf";
                             active: active-tab == 1;
                             icon-commands: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z";
                             clicked => { active-tab = 1; root.tab-changed(1); }
                         }
                         TabButton {
-                            x: 183px;
+                            x: 179px;
                             y: 3px;
-                            width: 108px;
+                            width: 106px;
                             label: "Clipboard";
                             active: active-tab == 2;
                             icon-commands: "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2";
                             clicked => { active-tab = 2; root.tab-changed(2); }
                         }
                         TabButton {
-                            x: 295px;
+                            x: 289px;
                             y: 3px;
                             width: 82px;
                             label: "Stats";
@@ -1332,13 +1619,22 @@ export component AppWindow inherits Window {
                             clicked => { active-tab = 3; root.tab-changed(3); }
                         }
                         TabButton {
-                            x: 381px;
+                            x: 375px;
+                            y: 3px;
+                            width: 100px;
+                            label: "Connect";
+                            active: active-tab == 4;
+                            icon-commands: "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
+                            clicked => { active-tab = 4; root.tab-changed(4); }
+                        }
+                        TabButton {
+                            x: 479px;
                             y: 3px;
                             width: 84px;
                             label: "Tools";
-                            active: active-tab == 4;
+                            active: active-tab == 5;
                             icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
-                            clicked => { active-tab = 4; root.tab-changed(4); }
+                            clicked => { active-tab = 5; root.tab-changed(5); }
                         }
                     }
 
@@ -1535,27 +1831,27 @@ export component AppWindow inherits Window {
                 Rectangle {
                     x: 24px;
                     y: 61px;
-                    width: 672px;
+                    width: 772px;
                     height: 1px;
                     background: @linear-gradient(90deg, transparent 0%, #FFFFFF14 14%, #FFFFFF14 86%, transparent 100%);
                 }
 
-                // Clipped Tab Content Stage (720 x 292)
+                // Clipped Tab Content Stage (820 x 372)
                 Rectangle {
                     x: 0px;
                     y: 68px;
-                    width: 720px;
-                    height: 292px;
+                    width: 820px;
+                    height: 372px;
                     clip: true;
 
                     // =================================================
-                    // TAB 0: MEDIA (720x360 spacious symmetrical layout)
+                    // TAB 0: MEDIA (820x440 spacious symmetrical layout)
                     // =================================================
                     if active-tab == 0 : Rectangle {
-                        x: 28px;
-                        y: 14px;
-                        width: 664px;
-                        height: 262px;
+                        x: 32px;
+                        y: 22px;
+                        width: 756px;
+                        height: 322px;
 
                         VerticalLayout {
                             alignment: space-between;
@@ -1970,13 +2266,13 @@ export component AppWindow inherits Window {
                     }
 
                     // =================================================
-                    // TAB 1: SHELF (720x360 spacious live drop tray & QR Share)
+                    // TAB 1: SHELF (820x440 spacious live drop tray & QR Share)
                     // =================================================
                     if active-tab == 1 : Rectangle {
                         x: 24px;
-                        y: 8px;
-                        width: 672px;
-                        height: 272px;
+                        y: 10px;
+                        width: 772px;
+                        height: 348px;
 
                         VerticalLayout {
                             spacing: 10px;
@@ -2745,13 +3041,13 @@ export component AppWindow inherits Window {
                     }
 
                     // =================================================
-                    // TAB 2: CLIPBOARD (720x360 roomy rows, crisp 13px text)
+                    // TAB 2: CLIPBOARD (820x440 roomy rows, crisp 13px text)
                     // =================================================
                     if active-tab == 2 : Rectangle {
                         x: 24px;
-                        y: 8px;
-                        width: 672px;
-                        height: 272px;
+                        y: 10px;
+                        width: 772px;
+                        height: 348px;
 
                         VerticalLayout {
                             spacing: 10px;
@@ -3017,20 +3313,20 @@ export component AppWindow inherits Window {
                     }
 
                     // =================================================
-                    // TAB 3: STATS (720x360 spacious side-by-side cards, NO CPU temps)
+                    // TAB 3: STATS (820x440 spacious side-by-side cards, NO CPU temps)
                     // =================================================
                     if active-tab == 3 : Rectangle {
                         x: 24px;
-                        y: 10px;
-                        width: 672px;
-                        height: 268px;
+                        y: 14px;
+                        width: 772px;
+                        height: 340px;
 
                         VerticalLayout {
                             alignment: space-between;
 
                             HorizontalLayout {
-                                height: 214px;
-                                spacing: 16px;
+                                height: 276px;
+                                spacing: 18px;
 
                                 // Left Card: CPU Usage
                                 Rectangle {
@@ -3098,7 +3394,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         Rectangle {
-                                            height: 92px;
+                                            height: 132px;
 
                                             HorizontalLayout {
                                                 spacing: 5px;
@@ -3210,7 +3506,7 @@ export component AppWindow inherits Window {
                                             }
 
                                             Rectangle {
-                                                height: 74px;
+                                                height: 114px;
 
                                                 HorizontalLayout {
                                                     spacing: 5px;
@@ -3313,21 +3609,1616 @@ export component AppWindow inherits Window {
                         }
                     }
                     // =================================================
-                    // TAB 4: TOOLS (Screen Record, Focus Timer, 5 Premium Themes)
+                    // TAB 4: CONNECT (Native Wi-Fi & Bluetooth Control Center)
                     // =================================================
                     if active-tab == 4 : Rectangle {
                         x: 24px;
                         y: 10px;
-                        width: 672px;
-                        height: 268px;
+                        width: 772px;
+                        height: 348px;
+
+                        HorizontalLayout {
+                            spacing: 14px;
+
+                            // -------------------------------------------------
+                            // LEFT CARD: WI-FI CONTROL PANEL
+                            // -------------------------------------------------
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 18px;
+                                background: subcard-bg;
+                                border-width: 1px;
+                                border-color: subcard-border;
+                                clip: true;
+
+                                // Crisp top specular rim inside glass sub-card
+                                Rectangle {
+                                    x: 18px;
+                                    y: 0.5px;
+                                    width: parent.width - 36px;
+                                    height: 1px;
+                                    background: @linear-gradient(90deg, transparent 0%, rim-highlight 26%, rim-highlight 74%, transparent 100%);
+                                }
+
+                                VerticalLayout {
+                                    padding: 13px;
+                                    spacing: 8px;
+
+                                    // Header Row: Glow ring icon + Title/Subtitle + Rescan + GlassToggle
+                                    HorizontalLayout {
+                                        height: 36px;
+                                        alignment: space-between;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            alignment: start;
+
+                                            Rectangle {
+                                                width: 34px;
+                                                height: 34px;
+                                                y: 1px;
+                                                border-radius: 17px;
+                                                background: root.wifi-radio-on && root.wifi-connected
+                                                    ? root.theme-accent-soft
+                                                    : #FFFFFF0E;
+                                                border-width: 1px;
+                                                border-color: root.wifi-radio-on && root.wifi-connected
+                                                    ? root.theme-accent-border
+                                                    : #FFFFFF1E;
+                                                animate background, border-color { duration: 180ms; }
+
+                                                Path {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    x: 9px;
+                                                    y: 9px;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: root.wifi-radio-on
+                                                        ? "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01"
+                                                        : "M2 2l20 20 M8.5 16.5a5 5 0 0 1 7 0 M5 12.5a10 10 0 0 1 4.2-2.7 M15.5 9.8a10 10 0 0 1 3.5 2.7 M12 20h.01";
+                                                    fill: transparent;
+                                                    stroke: root.wifi-radio-on
+                                                        ? (root.wifi-connected ? root.theme-accent : #E2E8F0)
+                                                        : #94A3B8;
+                                                    stroke-width: 2px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 1px;
+
+                                                Text {
+                                                    text: "Wi-Fi";
+                                                    font-size: 13.5px;
+                                                    font-weight: 700;
+                                                    color: #F8FAFC;
+                                                }
+
+                                                Text {
+                                                    text: !root.wifi-available ? "Unavailable"
+                                                        : (!root.wifi-radio-on ? "Off"
+                                                            : (root.wifi-status-text != "" ? root.wifi-status-text
+                                                                : (root.wifi-connected
+                                                                    ? (root.wifi-connected-band != "" ? ("Connected · " + root.wifi-connected-band) : "Connected")
+                                                                    : (root.wifi-scanning ? "Scanning..." : "Not connected"))));
+                                                    font-size: 11px;
+                                                    font-weight: 500;
+                                                    color: root.wifi-status-text != "" ? root.theme-accent
+                                                        : (root.wifi-connected ? #86EFAC : #94A3B8);
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: end;
+
+                                            // Rescan / Opt-in Scan button (only triggers Location scan on explicit click)
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                y: 4px;
+                                                border-radius: 14px;
+                                                opacity: root.wifi-radio-on ? 1.0 : 0.4;
+                                                background: wifi-scan-ta.has-hover ? #FFFFFF1E : #FFFFFF0D;
+                                                border-width: 1px;
+                                                border-color: wifi-scan-ta.has-hover ? root.theme-accent-border : #FFFFFF1A;
+                                                animate background, border-color { duration: 140ms; }
+
+                                                Rectangle {
+                                                    width: 13px;
+                                                    height: 13px;
+                                                    x: 7.5px;
+                                                    y: 7.5px;
+                                                    transform-rotation: root.wifi-scanning ? (root.connect-spin-step * 45deg) : 0deg;
+                                                    Path {
+                                                        width: 13px;
+                                                        height: 13px;
+                                                        viewbox-x: 0;
+                                                        viewbox-y: 0;
+                                                        viewbox-width: 24;
+                                                        viewbox-height: 24;
+                                                        commands: "M21 12a9 9 0 1 1-3-6.7L21 8 M21 3v5h-5";
+                                                        fill: transparent;
+                                                        stroke: root.wifi-scanning ? root.theme-accent : (wifi-scan-ta.has-hover ? #FFFFFF : #CBD5E1);
+                                                        stroke-width: 2.1px;
+                                                        stroke-line-cap: round;
+                                                        stroke-line-join: round;
+                                                    }
+                                                }
+
+                                                wifi-scan-ta := TouchArea {
+                                                    enabled: root.is-expanded && root.wifi-radio-on;
+                                                    mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.show-tip(60, root.wifi-nearby-scan-active ? "Rescan Networks" : "Scan Nearby (needs Location)", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                        } else {
+                                                            root.hide-tip(60);
+                                                        }
+                                                    }
+                                                    clicked => { root.wifi-scan-nearby-optin(); }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 44px;
+                                                height: 24px;
+                                                y: 6px;
+                                                TogglePill {
+                                                    checked: root.wifi-radio-on;
+                                                    busy: root.wifi-radio-busy;
+                                                    enabled: root.wifi-available;
+                                                    active-color: root.theme-accent;
+                                                    toggled => { root.wifi-toggle-radio(); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Subtle shimmer divider
+                                    Rectangle {
+                                        height: 1px;
+                                        background: @linear-gradient(90deg, transparent 0%, #FFFFFF1C 20%, #FFFFFF1C 80%, transparent 100%);
+                                    }
+
+                                    // Prominent Native Taskbar Wi-Fi Flyout Shortcut (zero Location required!)
+                                    if root.wifi-radio-on : HorizontalLayout {
+                                        height: 30px;
+                                        spacing: 8px;
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: 10px;
+                                            background: flyout-ta.has-hover ? root.theme-accent-soft : #FFFFFF10;
+                                            border-width: 1px;
+                                            border-color: flyout-ta.has-hover ? root.theme-accent-border : #FFFFFF1E;
+                                            animate background, border-color { duration: 140ms; }
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 7px;
+                                                alignment: center;
+
+                                                Path {
+                                                    width: 13px;
+                                                    height: 13px;
+                                                    y: 8.5px;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
+                                                    fill: transparent;
+                                                    stroke: flyout-ta.has-hover ? root.theme-accent : #E2E8F0;
+                                                    stroke-width: 2px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                }
+
+                                                Text {
+                                                    text: "Nearby Networks";
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    color: flyout-ta.has-hover ? #FFFFFF : #E2E8F0;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            flyout-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(66, "Open Windows Wi-Fi flyout", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(66);
+                                                    }
+                                                }
+                                                clicked => {
+                                                    root.hide-tip(66);
+                                                    root.wifi-open-flyout();
+                                                }
+                                            }
+                                        }
+
+                                        // Optional explicit opt-in inline scan (never runs automatically)
+                                        if !root.wifi-nearby-scan-active : Rectangle {
+                                            width: 118px;
+                                            border-radius: 10px;
+                                            background: optin-ta.has-hover ? #FFFFFF18 : #FFFFFF0A;
+                                            border-width: 1px;
+                                            border-color: #FFFFFF18;
+                                            animate background { duration: 140ms; }
+
+                                            Text {
+                                                text: "Scan (Location)";
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                color: optin-ta.has-hover ? #E2E8F0 : #94A3B8;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+
+                                            optin-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(67, "Scan Nearby (needs Location)", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(67);
+                                                    }
+                                                }
+                                                clicked => {
+                                                    root.hide-tip(67);
+                                                    root.wifi-scan-nearby-optin();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Optional concise note ONLY if the user explicitly clicked Scan and Windows denied Location
+                                    if root.wifi-radio-on && root.wifi-location-denied : Rectangle {
+                                        border-radius: 10px;
+                                        background: #F59E0B1A;
+                                        border-width: 1px;
+                                        border-color: #FCD34D55;
+                                        height: 36px;
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+                                            alignment: space-between;
+
+                                            Text {
+                                                text: "Location off — using Saved Profiles";
+                                                font-size: 10.5px;
+                                                color: #FDE68A;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            Rectangle {
+                                                width: 84px;
+                                                height: 22px;
+                                                y: 6px;
+                                                border-radius: 6px;
+                                                background: loc-ta.has-hover ? #F59E0B44 : #F59E0B2C;
+                                                border-width: 1px;
+                                                border-color: #FCD34D88;
+                                                Text {
+                                                    text: "Location Settings";
+                                                    font-size: 9.5px;
+                                                    font-weight: 600;
+                                                    color: #FEF3C7;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                loc-ta := TouchArea {
+                                                    enabled: root.is-expanded;
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.open-settings-uri("ms-settings:privacy-location"); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Connected Network Hero Card (works Location-Free with IPv4 + Disconnect!)
+                                    if root.wifi-radio-on && root.wifi-connected : Rectangle {
+                                        height: 54px;
+                                        border-radius: 13px;
+                                        background: @linear-gradient(135deg, root.theme-accent-soft 0%, #FFFFFF0B 100%);
+                                        border-width: 1px;
+                                        border-color: root.theme-accent-border;
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 10px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 10px;
+                                            alignment: space-between;
+
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                horizontal-stretch: 1;
+
+                                                if root.wifi-connected-bars > 0 : Rectangle {
+                                                    width: 18px;
+                                                    height: 40px;
+                                                    SignalBars {
+                                                        y: 13px;
+                                                        bars: root.wifi-connected-bars;
+                                                        active-color: root.theme-accent;
+                                                    }
+                                                }
+
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    horizontal-stretch: 1;
+
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        alignment: start;
+
+                                                        Rectangle {
+                                                            width: 7px;
+                                                            height: 7px;
+                                                            y: 4.5px;
+                                                            border-radius: 3.5px;
+                                                            background: #4ADE80;
+                                                        }
+
+                                                        Text {
+                                                            text: root.wifi-connected-ssid != "" ? root.wifi-connected-ssid : "Connected";
+                                                            font-size: 12.5px;
+                                                            font-weight: 700;
+                                                            color: #FFFFFF;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: (root.wifi-connected-band != "" ? (root.wifi-connected-band + " · ") : "")
+                                                            + (root.wifi-rx-mbps > 0 ? (root.wifi-rx-mbps + "/" + root.wifi-tx-mbps + " Mbps · ") : "")
+                                                            + (root.wifi-ipv4 != "" ? root.wifi-ipv4 : "Active Wi-Fi link");
+                                                        font-family: "Consolas";
+                                                        font-size: 10px;
+                                                        color: #CBD5E1;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+
+                                            // Disconnect button
+                                            Rectangle {
+                                                width: 72px;
+                                                height: 26px;
+                                                y: 7px;
+                                                border-radius: 8px;
+                                                background: wdisc-ta.has-hover ? #EF444432 : #FFFFFF12;
+                                                border-width: 1px;
+                                                border-color: wdisc-ta.has-hover ? #F8717188 : #FFFFFF20;
+                                                animate background, border-color { duration: 140ms; }
+
+                                                Text {
+                                                    text: "Disconnect";
+                                                    font-size: 10.5px;
+                                                    font-weight: 600;
+                                                    color: wdisc-ta.has-hover ? #FEE2E2 : #E2E8F0;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                wdisc-ta := TouchArea {
+                                                    enabled: root.is-expanded;
+                                                    mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.show-tip(61, "Disconnect Wi-Fi", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                        } else {
+                                                            root.hide-tip(61);
+                                                        }
+                                                    }
+                                                    clicked => {
+                                                        root.hide-tip(61);
+                                                        root.wifi-disconnect();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Scrollable Saved Profiles / Opt-In Nearby Networks List
+                                    if root.wifi-radio-on : ScrollView {
+                                        vertical-stretch: 1;
+
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            padding-right: 4px;
+
+                                            if root.wifi-networks.length == 0 : Rectangle {
+                                                height: 80px;
+                                                Text {
+                                                    text: root.wifi-scanning ? "Looking for Wi-Fi networks..."
+                                                        : (root.wifi-nearby-scan-active ? "No nearby networks found" : "No saved Wi-Fi profiles");
+                                                    font-size: 11.5px;
+                                                    color: #FFFFFF66;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            if !root.wifi-nearby-scan-active && root.wifi-networks.length > 0 : Rectangle {
+                                                height: 18px;
+                                                Text {
+                                                    x: 4px;
+                                                    text: "SAVED PROFILES";
+                                                    font-size: 9.5px;
+                                                    font-weight: 700;
+                                                    color: #FFFFFF60;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            for net in root.wifi-networks : net-card := Rectangle {
+                                                property <bool> is-open: root.wifi-expanded-ssid == net.ssid;
+                                                property <bool> is-busy: root.wifi-busy-ssid == net.ssid;
+                                                property <bool> forget-armed: root.wifi-forget-armed-ssid == net.ssid;
+                                                height: self.is-open
+                                                    ? (net.saved || net.security-kind == 0 ? 78px : (net.security-kind == 2 ? 78px : 112px))
+                                                    : 36px;
+                                                border-radius: 10px;
+                                                background: self.is-open ? #FFFFFF12
+                                                    : (net-ta.has-hover ? #FFFFFF0E : #FFFFFF06);
+                                                border-width: 1px;
+                                                border-color: self.is-open ? root.theme-accent-border
+                                                    : (net.connected ? #4ADE8055 : #FFFFFF10);
+                                                clip: true;
+                                                animate height, background, border-color {
+                                                    duration: 200ms;
+                                                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                                                }
+
+                                                VerticalLayout {
+                                                    // Header clickable row
+                                                    Rectangle {
+                                                        height: 36px;
+
+                                                        net-ta := TouchArea {
+                                                            enabled: root.is-expanded;
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.wifi-forget-armed-ssid = "";
+                                                                if (root.wifi-expanded-ssid == net.ssid) {
+                                                                    root.wifi-expanded-ssid = "";
+                                                                    root.wifi-password-text = "";
+                                                                    root.wifi-password-visible = false;
+                                                                    if (root.wifi-password-focused) {
+                                                                        root.wifi-password-focused = false;
+                                                                        root.wifi-password-focus-changed(false);
+                                                                    }
+                                                                } else {
+                                                                    root.wifi-expanded-ssid = net.ssid;
+                                                                    root.wifi-password-text = "";
+                                                                    root.wifi-password-visible = false;
+                                                                    if (root.wifi-password-focused) {
+                                                                        root.wifi-password-focused = false;
+                                                                        root.wifi-password-focus-changed(false);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        HorizontalLayout {
+                                                            padding-left: 10px;
+                                                            padding-right: 10px;
+                                                            spacing: 8px;
+                                                            alignment: space-between;
+
+                                                            HorizontalLayout {
+                                                                spacing: 8px;
+                                                                horizontal-stretch: 1;
+
+                                                                if root.wifi-nearby-scan-active || net.bars > 0 : Rectangle {
+                                                                    width: 18px;
+                                                                    height: 36px;
+                                                                    SignalBars {
+                                                                        y: 11px;
+                                                                        bars: net.bars;
+                                                                        active-color: net.connected ? #4ADE80 : root.theme-accent;
+                                                                    }
+                                                                }
+
+                                                                Text {
+                                                                    text: net.ssid;
+                                                                    font-size: 12px;
+                                                                    font-weight: net.connected ? 700 : 500;
+                                                                    color: net.connected ? #FFFFFF : #E2E8F0;
+                                                                    vertical-alignment: center;
+                                                                    overflow: elide;
+                                                                }
+
+                                                                if net.saved : Rectangle {
+                                                                    height: 16px;
+                                                                    y: 10px;
+                                                                    border-radius: 5px;
+                                                                    background: root.theme-accent-soft;
+                                                                    HorizontalLayout {
+                                                                        padding-left: 5px;
+                                                                        padding-right: 5px;
+                                                                        Text {
+                                                                            text: net.connected ? "Active" : "Saved";
+                                                                            font-size: 9.5px;
+                                                                            font-weight: 600;
+                                                                            color: net.connected ? #86EFAC : root.theme-accent;
+                                                                            vertical-alignment: center;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            HorizontalLayout {
+                                                                spacing: 6px;
+                                                                alignment: end;
+
+                                                                if net-card.is-busy : ConnectingDots {
+                                                                    y: 13px;
+                                                                    active: true;
+                                                                    dot-color: root.theme-accent;
+                                                                }
+
+                                                                Text {
+                                                                    text: net.band != "" ? (net.band + " · " + net.security-label) : net.security-label;
+                                                                    font-size: 10px;
+                                                                    color: #94A3B8;
+                                                                    vertical-alignment: center;
+                                                                }
+
+                                                                if net.secured : Rectangle {
+                                                                    width: 11px;
+                                                                    height: 36px;
+                                                                    Path {
+                                                                        width: 11px;
+                                                                        height: 11px;
+                                                                        y: 12.5px;
+                                                                        viewbox-x: 0;
+                                                                        viewbox-y: 0;
+                                                                        viewbox-width: 24;
+                                                                        viewbox-height: 24;
+                                                                        commands: "M7 11V7a5 5 0 0 1 10 0v4 M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z";
+                                                                        fill: transparent;
+                                                                        stroke: #94A3B8;
+                                                                        stroke-width: 2px;
+                                                                        stroke-line-cap: round;
+                                                                        stroke-line-join: round;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Inline Accordion Body
+                                                    if net-card.is-open : Rectangle {
+                                                        vertical-stretch: 1;
+                                                        opacity: net-card.is-open ? 1.0 : 0.0;
+                                                        animate opacity { duration: 180ms; }
+
+                                                        // (a) Saved or Open network: Connect + 2-click Forget
+                                                        if net.saved || net.security-kind == 0 : HorizontalLayout {
+                                                            padding-left: 10px;
+                                                            padding-right: 10px;
+                                                            padding-bottom: 8px;
+                                                            spacing: 8px;
+                                                            alignment: end;
+
+                                                            if net.saved : Rectangle {
+                                                                width: net-card.forget-armed ? 106px : 66px;
+                                                                height: 26px;
+                                                                y: 4px;
+                                                                border-radius: 7px;
+                                                                background: net-card.forget-armed ? #EF444438 : (fgt-ta.has-hover ? #EF444424 : #FFFFFF10);
+                                                                border-width: 1px;
+                                                                border-color: net-card.forget-armed ? #F87171CC : #FFFFFF1E;
+                                                                animate width, background, border-color { duration: 150ms; }
+
+                                                                fgt-ta := TouchArea {
+                                                                    enabled: root.is-expanded;
+                                                                    mouse-cursor: pointer;
+                                                                    changed has-hover => {
+                                                                        if (self.has-hover) {
+                                                                            root.show-tip(62, net-card.forget-armed ? "Click again to Forget" : "Forget Network", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                                        } else {
+                                                                            root.hide-tip(62);
+                                                                        }
+                                                                    }
+                                                                    clicked => {
+                                                                        if (root.wifi-forget-armed-ssid == net.ssid) {
+                                                                            root.wifi-forget-armed-ssid = "";
+                                                                            root.wifi-expanded-ssid = "";
+                                                                            root.wifi-forget(net.profile-name);
+                                                                        } else {
+                                                                            root.wifi-forget-armed-ssid = net.ssid;
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                Text {
+                                                                    text: net-card.forget-armed ? "Confirm Forget?" : "Forget";
+                                                                    font-size: 10.5px;
+                                                                    font-weight: 600;
+                                                                    color: net-card.forget-armed ? #FEE2E2 : #CBD5E1;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+
+                                                            if !net.connected : Rectangle {
+                                                                width: 78px;
+                                                                height: 26px;
+                                                                y: 4px;
+                                                                border-radius: 7px;
+                                                                background: wconn-ta.has-hover ? root.theme-accent-soft : #FFFFFF1A;
+                                                                border-width: 1px;
+                                                                border-color: root.theme-accent-border;
+
+                                                                wconn-ta := TouchArea {
+                                                                    enabled: root.is-expanded;
+                                                                    mouse-cursor: pointer;
+                                                                    clicked => {
+                                                                        if (net.saved) {
+                                                                            root.wifi-connect-saved(net.ssid, net.profile-name);
+                                                                        } else {
+                                                                            root.wifi-connect-open(net.ssid);
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                Text {
+                                                                    text: "Connect";
+                                                                    font-size: 11px;
+                                                                    font-weight: 600;
+                                                                    color: #FFFFFF;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        // (b) Enterprise (802.1X): Open Windows Wi-Fi Settings
+                                                        if !net.saved && net.security-kind == 2 : HorizontalLayout {
+                                                            padding-left: 10px;
+                                                            padding-right: 10px;
+                                                            padding-bottom: 8px;
+                                                            spacing: 8px;
+                                                            alignment: space-between;
+
+                                                            Text {
+                                                                text: "Enterprise auth uses Windows Settings";
+                                                                font-size: 10.5px;
+                                                                color: #94A3B8;
+                                                                vertical-alignment: center;
+                                                            }
+
+                                                            Rectangle {
+                                                                width: 104px;
+                                                                height: 26px;
+                                                                y: 4px;
+                                                                border-radius: 7px;
+                                                                background: ent-ta.has-hover ? root.theme-accent-soft : #FFFFFF14;
+                                                                border-width: 1px;
+                                                                border-color: root.theme-accent-border;
+                                                                ent-ta := TouchArea {
+                                                                    enabled: root.is-expanded;
+                                                                    mouse-cursor: pointer;
+                                                                    clicked => { root.open-settings-uri("ms-settings:network-wifi"); }
+                                                                }
+                                                                Text {
+                                                                    text: "Open Settings";
+                                                                    font-size: 10.5px;
+                                                                    font-weight: 600;
+                                                                    color: #F8FAFC;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        // (c) New Secured Personal Network (WPA2-PSK / WPA3-SAE): Inline password input
+                                                        if !net.saved && net.security-kind == 1 : VerticalLayout {
+                                                            padding-left: 10px;
+                                                            padding-right: 10px;
+                                                            padding-bottom: 8px;
+                                                            spacing: 6px;
+
+                                                            Rectangle {
+                                                                height: 30px;
+                                                                border-radius: 8px;
+                                                                background: #00000050;
+                                                                border-width: 1px;
+                                                                border-color: root.wifi-password-focused ? root.theme-accent : #FFFFFF24;
+
+                                                                HorizontalLayout {
+                                                                    padding-left: 9px;
+                                                                    padding-right: 6px;
+                                                                    spacing: 4px;
+
+                                                                    pw-box := Rectangle {
+                                                                        horizontal-stretch: 1;
+                                                                        clip: true;
+
+                                                                        pw-tap := TouchArea {
+                                                                            enabled: root.is-expanded;
+                                                                            mouse-cursor: text;
+                                                                            clicked => {
+                                                                                root.wifi-password-focused = true;
+                                                                                root.wifi-password-focus-changed(true);
+                                                                                pw-input.focus();
+                                                                            }
+                                                                        }
+
+                                                                        if root.wifi-password-text == "" : Text {
+                                                                            text: "Enter Wi-Fi password...";
+                                                                            font-size: 11px;
+                                                                            color: #FFFFFF4E;
+                                                                            vertical-alignment: center;
+                                                                        }
+
+                                                                        pw-input := TextInput {
+                                                                            width: parent.width;
+                                                                            height: parent.height;
+                                                                            text <=> root.wifi-password-text;
+                                                                            font-size: 11.5px;
+                                                                            color: #F8FAFC;
+                                                                            vertical-alignment: center;
+                                                                            single-line: true;
+                                                                            input-type: root.wifi-password-visible ? InputType.text : InputType.password;
+
+                                                                            changed has-focus => {
+                                                                                root.wifi-password-focused = self.has-focus;
+                                                                                root.wifi-password-focus-changed(self.has-focus);
+                                                                            }
+
+                                                                            accepted => {
+                                                                                if (root.wifi-password-text != "") {
+                                                                                    root.wifi-connect-password(net.ssid, root.wifi-password-text, net.auth-algo);
+                                                                                    root.wifi-password-text = "";
+                                                                                    root.wifi-password-visible = false;
+                                                                                    root.wifi-password-focused = false;
+                                                                                    root.wifi-password-focus-changed(false);
+                                                                                }
+                                                                            }
+
+                                                                            key-pressed(ev) => {
+                                                                                if (ev.text == Key.Escape) {
+                                                                                    root.wifi-password-text = "";
+                                                                                    root.wifi-password-visible = false;
+                                                                                    root.wifi-expanded-ssid = "";
+                                                                                    root.wifi-password-focused = false;
+                                                                                    root.wifi-password-focus-changed(false);
+                                                                                    return accept;
+                                                                                }
+                                                                                return reject;
+                                                                            }
+                                                                        }
+                                                                    }
+
+                                                                    // Eye show/hide toggle
+                                                                    Rectangle {
+                                                                        width: 24px;
+                                                                        height: 24px;
+                                                                        y: 2px;
+                                                                        border-radius: 6px;
+                                                                        background: eye-ta.has-hover ? #FFFFFF18 : transparent;
+
+                                                                        eye-ta := TouchArea {
+                                                                            enabled: root.is-expanded;
+                                                                            mouse-cursor: pointer;
+                                                                            changed has-hover => {
+                                                                                if (self.has-hover) {
+                                                                                    root.show-tip(63, root.wifi-password-visible ? "Hide Password" : "Show Password", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                                                } else {
+                                                                                    root.hide-tip(63);
+                                                                                }
+                                                                            }
+                                                                            clicked => {
+                                                                                root.wifi-password-visible = !root.wifi-password-visible;
+                                                                            }
+                                                                        }
+
+                                                                        Path {
+                                                                            width: 13px;
+                                                                            height: 13px;
+                                                                            x: 5.5px;
+                                                                            y: 5.5px;
+                                                                            viewbox-x: 0;
+                                                                            viewbox-y: 0;
+                                                                            viewbox-width: 24;
+                                                                            viewbox-height: 24;
+                                                                            commands: root.wifi-password-visible
+                                                                                ? "M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94 M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19 M1 1l22 22"
+                                                                                : "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6z";
+                                                                            fill: transparent;
+                                                                            stroke: root.wifi-password-visible ? root.theme-accent : #94A3B8;
+                                                                            stroke-width: 1.9px;
+                                                                            stroke-line-cap: round;
+                                                                            stroke-line-join: round;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            HorizontalLayout {
+                                                                alignment: end;
+                                                                spacing: 8px;
+
+                                                                Rectangle {
+                                                                    width: 60px;
+                                                                    height: 24px;
+                                                                    border-radius: 7px;
+                                                                    background: wcan-ta.has-hover ? #FFFFFF1A : #FFFFFF0D;
+                                                                    wcan-ta := TouchArea {
+                                                                        enabled: root.is-expanded;
+                                                                        mouse-cursor: pointer;
+                                                                        clicked => {
+                                                                            root.wifi-password-text = "";
+                                                                            root.wifi-password-visible = false;
+                                                                            root.wifi-expanded-ssid = "";
+                                                                            root.wifi-password-focused = false;
+                                                                            root.wifi-password-focus-changed(false);
+                                                                        }
+                                                                    }
+                                                                    Text {
+                                                                        text: "Cancel";
+                                                                        font-size: 10.5px;
+                                                                        color: #CBD5E1;
+                                                                        horizontal-alignment: center;
+                                                                        vertical-alignment: center;
+                                                                    }
+                                                                }
+
+                                                                Rectangle {
+                                                                    width: 74px;
+                                                                    height: 24px;
+                                                                    border-radius: 7px;
+                                                                    opacity: root.wifi-password-text != "" ? 1.0 : 0.45;
+                                                                    background: wpconn-ta.has-hover ? root.theme-accent-soft : #FFFFFF20;
+                                                                    border-width: 1px;
+                                                                    border-color: root.theme-accent-border;
+                                                                    wpconn-ta := TouchArea {
+                                                                        enabled: root.is-expanded && root.wifi-password-text != "";
+                                                                        mouse-cursor: root.wifi-password-text != "" ? pointer : default;
+                                                                        clicked => {
+                                                                            root.wifi-connect-password(net.ssid, root.wifi-password-text, net.auth-algo);
+                                                                            root.wifi-password-text = "";
+                                                                            root.wifi-password-visible = false;
+                                                                            root.wifi-password-focused = false;
+                                                                            root.wifi-password-focus-changed(false);
+                                                                        }
+                                                                    }
+                                                                    Text {
+                                                                        text: "Connect";
+                                                                        font-size: 10.5px;
+                                                                        font-weight: 600;
+                                                                        color: #FFFFFF;
+                                                                        horizontal-alignment: center;
+                                                                        vertical-alignment: center;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Radio Off empty state
+                                    if !root.wifi-radio-on : Rectangle {
+                                        vertical-stretch: 1;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 4px;
+                                            Text {
+                                                text: root.wifi-available ? "Wi-Fi is turned off" : "No Wi-Fi adapter";
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                color: #FFFFFF90;
+                                                horizontal-alignment: center;
+                                            }
+                                            Text {
+                                                text: "Toggle on above to view nearby networks";
+                                                font-size: 11px;
+                                                color: #FFFFFF52;
+                                                horizontal-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    // Footer links
+                                    HorizontalLayout {
+                                        height: 22px;
+                                        alignment: space-between;
+
+                                        Rectangle {
+                                            width: 96px;
+                                            border-radius: 6px;
+                                            background: wfset-ta.has-hover ? #FFFFFF14 : transparent;
+                                            wfset-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(64, "Open Windows Wi-Fi Settings", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(64);
+                                                    }
+                                                }
+                                                clicked => { root.open-settings-uri("ms-settings:network-wifi"); }
+                                            }
+                                            Text {
+                                                text: "Wi-Fi Settings";
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                color: wfset-ta.has-hover ? root.theme-accent : #94A3B8;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 68px;
+                                            border-radius: 6px;
+                                            background: hs-ta.has-hover ? #FFFFFF14 : transparent;
+                                            hs-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(65, "Open Mobile Hotspot Settings", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(65);
+                                                    }
+                                                }
+                                                clicked => { root.open-settings-uri("ms-settings:network-mobilehotspot"); }
+                                            }
+                                            Text {
+                                                text: "Hotspot";
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                color: hs-ta.has-hover ? root.theme-accent : #94A3B8;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // -------------------------------------------------
+                            // RIGHT CARD: BLUETOOTH CONTROL PANEL
+                            // -------------------------------------------------
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 18px;
+                                background: subcard-bg;
+                                border-width: 1px;
+                                border-color: subcard-border;
+                                clip: true;
+
+                                // Crisp top specular rim inside glass sub-card
+                                Rectangle {
+                                    x: 18px;
+                                    y: 0.5px;
+                                    width: parent.width - 36px;
+                                    height: 1px;
+                                    background: @linear-gradient(90deg, transparent 0%, rim-highlight 26%, rim-highlight 74%, transparent 100%);
+                                }
+
+                                VerticalLayout {
+                                    padding: 13px;
+                                    spacing: 8px;
+
+                                    // Header Row: Glow ring icon + Title/Subtitle + Scan Nearby + GlassToggle
+                                    HorizontalLayout {
+                                        height: 36px;
+                                        alignment: space-between;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            alignment: start;
+
+                                            Rectangle {
+                                                width: 34px;
+                                                height: 34px;
+                                                y: 1px;
+                                                border-radius: 17px;
+                                                background: root.bt-radio-on && root.bt-connected-count > 0
+                                                    ? #3B82F62E
+                                                    : #FFFFFF0E;
+                                                border-width: 1px;
+                                                border-color: root.bt-radio-on && root.bt-connected-count > 0
+                                                    ? #60A5FA88
+                                                    : #FFFFFF1E;
+                                                animate background, border-color { duration: 180ms; }
+
+                                                Path {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    x: 9px;
+                                                    y: 9px;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: "M7 7l10 10-5 5V2l5 5L7 17";
+                                                    fill: transparent;
+                                                    stroke: root.bt-radio-on
+                                                        ? (root.bt-connected-count > 0 ? #93C5FD : #E2E8F0)
+                                                        : #94A3B8;
+                                                    stroke-width: 2px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 1px;
+
+                                                Text {
+                                                    text: "Bluetooth";
+                                                    font-size: 13.5px;
+                                                    font-weight: 700;
+                                                    color: #F8FAFC;
+                                                }
+
+                                                Text {
+                                                    text: !root.bt-available ? "Unavailable"
+                                                        : (!root.bt-radio-on ? "Off"
+                                                            : (root.bt-status-text != "" ? root.bt-status-text
+                                                                : (root.bt-scanning ? "Scanning nearby..."
+                                                                    : (root.bt-connected-count > 0
+                                                                        ? (root.bt-connected-count + " connected")
+                                                                        : "On · Ready"))));
+                                                    font-size: 11px;
+                                                    font-weight: 500;
+                                                    color: root.bt-status-text != "" ? root.theme-accent
+                                                        : (root.bt-connected-count > 0 ? #93C5FD : #94A3B8);
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: end;
+
+                                            // Scan Nearby toggle button
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                y: 4px;
+                                                border-radius: 14px;
+                                                opacity: root.bt-radio-on ? 1.0 : 0.4;
+                                                background: root.bt-scanning ? #3B82F632 : (bt-scan-ta.has-hover ? #FFFFFF1E : #FFFFFF0D);
+                                                border-width: 1px;
+                                                border-color: root.bt-scanning ? #60A5FA88 : (bt-scan-ta.has-hover ? root.theme-accent-border : #FFFFFF1A);
+                                                animate background, border-color { duration: 140ms; }
+
+                                                Rectangle {
+                                                    width: 13px;
+                                                    height: 13px;
+                                                    x: 7.5px;
+                                                    y: 7.5px;
+                                                    transform-rotation: root.bt-scanning ? (root.connect-spin-step * 45deg) : 0deg;
+                                                    Path {
+                                                        width: 13px;
+                                                        height: 13px;
+                                                        viewbox-x: 0;
+                                                        viewbox-y: 0;
+                                                        viewbox-width: 24;
+                                                        viewbox-height: 24;
+                                                        commands: "M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M16.24 7.76a6 6 0 0 1 0 8.49 M7.76 16.24a6 6 0 0 1 0-8.49 M19.07 4.93a10 10 0 0 1 0 14.14 M4.93 19.07a10 10 0 0 1 0-14.14";
+                                                        fill: transparent;
+                                                        stroke: root.bt-scanning ? #93C5FD : (bt-scan-ta.has-hover ? #FFFFFF : #CBD5E1);
+                                                        stroke-width: 1.9px;
+                                                        stroke-line-cap: round;
+                                                        stroke-line-join: round;
+                                                    }
+                                                }
+
+                                                bt-scan-ta := TouchArea {
+                                                    enabled: root.is-expanded && root.bt-radio-on;
+                                                    mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.show-tip(70, root.bt-scanning ? "Stop Scanning" : "Scan Nearby Devices", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                        } else {
+                                                            root.hide-tip(70);
+                                                        }
+                                                    }
+                                                    clicked => { root.bt-toggle-scan(); }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 44px;
+                                                height: 24px;
+                                                y: 6px;
+                                                TogglePill {
+                                                    checked: root.bt-radio-on;
+                                                    busy: root.bt-radio-busy;
+                                                    enabled: root.bt-available;
+                                                    active-color: #3B82F6;
+                                                    toggled => { root.bt-toggle-radio(); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Subtle shimmer divider
+                                    Rectangle {
+                                        height: 1px;
+                                        background: @linear-gradient(90deg, transparent 0%, #FFFFFF1C 20%, #FFFFFF1C 80%, transparent 100%);
+                                    }
+
+                                    // Scrollable Paired + Discoverable Devices List
+                                    if root.bt-radio-on : ScrollView {
+                                        vertical-stretch: 1;
+
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            padding-right: 4px;
+
+                                            if root.bt-loading-devices && root.bt-paired.length == 0 : Rectangle {
+                                                height: 110px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 8px;
+                                                    ConnectingDots {
+                                                        x: (parent.width - 20px) / 2;
+                                                        active: true;
+                                                        dot-color: #93C5FD;
+                                                    }
+                                                    Text {
+                                                        text: "Loading paired devices...";
+                                                        font-size: 11.5px;
+                                                        color: #FFFFFF7A;
+                                                        horizontal-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            if !root.bt-loading-devices && root.bt-paired.length == 0 && !root.bt-scanning && root.bt-discovered.length == 0 : Rectangle {
+                                                height: 110px;
+                                                Text {
+                                                    text: "No paired Bluetooth devices";
+                                                    font-size: 11.5px;
+                                                    color: #FFFFFF66;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            for dev in root.bt-paired : dev-card := Rectangle {
+                                                property <bool> is-open: root.bt-expanded-addr == dev.address-hex;
+                                                property <bool> is-busy: root.bt-busy-addr == dev.address-hex;
+                                                property <bool> unpair-armed: root.bt-unpair-armed-addr == dev.address-hex;
+                                                height: self.is-open ? 80px : 42px;
+                                                border-radius: 11px;
+                                                background: self.is-open ? #FFFFFF12
+                                                    : (bdev-ta.has-hover ? #FFFFFF0E : #FFFFFF06);
+                                                border-width: 1px;
+                                                border-color: self.is-open ? #60A5FA88
+                                                    : (dev.connected ? #60A5FA44 : #FFFFFF10);
+                                                clip: true;
+                                                opacity: root.bt-loading-devices ? 0.55 : 1.0;
+                                                animate height, background, border-color, opacity {
+                                                    duration: 200ms;
+                                                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                                                }
+
+                                                VerticalLayout {
+                                                    Rectangle {
+                                                        height: 42px;
+
+                                                        bdev-ta := TouchArea {
+                                                            enabled: root.is-expanded;
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.bt-unpair-armed-addr = "";
+                                                                if (root.bt-expanded-addr == dev.address-hex) {
+                                                                    root.bt-expanded-addr = "";
+                                                                } else {
+                                                                    root.bt-expanded-addr = dev.address-hex;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        HorizontalLayout {
+                                                            padding-left: 10px;
+                                                            padding-right: 10px;
+                                                            spacing: 9px;
+                                                            alignment: space-between;
+
+                                                            HorizontalLayout {
+                                                                spacing: 9px;
+                                                                horizontal-stretch: 1;
+
+                                                                Rectangle {
+                                                                    width: 26px;
+                                                                    height: 26px;
+                                                                    y: 8px;
+                                                                    border-radius: 8px;
+                                                                    background: dev.connected ? #3B82F62A : #FFFFFF0E;
+                                                                    border-width: 1px;
+                                                                    border-color: dev.connected ? #60A5FA66 : #FFFFFF16;
+
+                                                                    BtCategoryIcon {
+                                                                        x: 5.5px;
+                                                                        y: 5.5px;
+                                                                        category: dev.category;
+                                                                        icon-color: dev.connected ? #93C5FD : #CBD5E1;
+                                                                    }
+                                                                }
+
+                                                                VerticalLayout {
+                                                                    alignment: center;
+                                                                    spacing: 1px;
+                                                                    horizontal-stretch: 1;
+
+                                                                    Text {
+                                                                        text: dev.name;
+                                                                        font-size: 12px;
+                                                                        font-weight: dev.connected ? 600 : 500;
+                                                                        color: dev.connected ? #FFFFFF : #E2E8F0;
+                                                                        overflow: elide;
+                                                                    }
+
+                                                                    Text {
+                                                                        text: dev.connected
+                                                                            ? (dev.is-ble ? "Connected · BLE" : "Connected")
+                                                                            : (dev.is-ble ? "Paired · BLE" : "Paired");
+                                                                        font-size: 10px;
+                                                                        color: dev.connected ? #93C5FD : #94A3B8;
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            HorizontalLayout {
+                                                                spacing: 6px;
+                                                                alignment: end;
+
+                                                                if dev-card.is-busy : ConnectingDots {
+                                                                    y: 16px;
+                                                                    active: true;
+                                                                    dot-color: #93C5FD;
+                                                                }
+
+                                                                // Real device battery badge (ONLY when valid 0..=100)
+                                                                if dev.battery >= 0 && dev.battery <= 100 : Rectangle {
+                                                                    height: 19px;
+                                                                    y: 11.5px;
+                                                                    border-radius: 6px;
+                                                                    background: dev.battery > 40 ? #10B98126
+                                                                        : (dev.battery >= 20 ? #F59E0B26 : #EF44442A);
+                                                                    border-width: 1px;
+                                                                    border-color: dev.battery > 40 ? #34D39966
+                                                                        : (dev.battery >= 20 ? #FCD34D66 : #F8717166);
+
+                                                                    HorizontalLayout {
+                                                                        padding-left: 6px;
+                                                                        padding-right: 6px;
+                                                                        Text {
+                                                                            text: dev.battery + "%";
+                                                                            font-family: "Consolas";
+                                                                            font-size: 9.5px;
+                                                                            font-weight: 700;
+                                                                            color: dev.battery > 40 ? #6EE7B7
+                                                                                : (dev.battery >= 20 ? #FDE68A : #FCA5A5);
+                                                                            vertical-alignment: center;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Inline Accordion Actions
+                                                    if dev-card.is-open : HorizontalLayout {
+                                                        padding-left: 10px;
+                                                        padding-right: 10px;
+                                                        padding-bottom: 8px;
+                                                        spacing: 6px;
+                                                        alignment: end;
+
+                                                        // Settings fallback button
+                                                        Rectangle {
+                                                            width: 62px;
+                                                            height: 26px;
+                                                            y: 4px;
+                                                            border-radius: 7px;
+                                                            background: bset-ta.has-hover ? #FFFFFF1A : #FFFFFF0D;
+                                                            border-width: 1px;
+                                                            border-color: #FFFFFF1A;
+                                                            bset-ta := TouchArea {
+                                                                enabled: root.is-expanded;
+                                                                mouse-cursor: pointer;
+                                                                changed has-hover => {
+                                                                    if (self.has-hover) {
+                                                                        root.show-tip(71, "Open Bluetooth Settings", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                                    } else {
+                                                                        root.hide-tip(71);
+                                                                    }
+                                                                }
+                                                                clicked => { root.open-settings-uri("ms-settings:bluetooth"); }
+                                                            }
+                                                            Text {
+                                                                text: "Settings";
+                                                                font-size: 10.5px;
+                                                                color: #CBD5E1;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+
+                                                        // 2-click Unpair / Remove
+                                                        Rectangle {
+                                                            width: dev-card.unpair-armed ? 104px : 62px;
+                                                            height: 26px;
+                                                            y: 4px;
+                                                            border-radius: 7px;
+                                                            background: dev-card.unpair-armed ? #EF444438 : (unp-ta.has-hover ? #EF444424 : #FFFFFF0D);
+                                                            border-width: 1px;
+                                                            border-color: dev-card.unpair-armed ? #F87171CC : #FFFFFF1A;
+                                                            animate width, background, border-color { duration: 150ms; }
+                                                            unp-ta := TouchArea {
+                                                                enabled: root.is-expanded;
+                                                                mouse-cursor: pointer;
+                                                                changed has-hover => {
+                                                                    if (self.has-hover) {
+                                                                        root.show-tip(72, dev-card.unpair-armed ? "Click again to Remove" : "Unpair Device", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                                    } else {
+                                                                        root.hide-tip(72);
+                                                                    }
+                                                                }
+                                                                clicked => {
+                                                                    if (root.bt-unpair-armed-addr == dev.address-hex) {
+                                                                        root.bt-unpair-armed-addr = "";
+                                                                        root.bt-expanded-addr = "";
+                                                                        root.bt-unpair-device(dev.address-hex, dev.device-id, dev.is-ble);
+                                                                    } else {
+                                                                        root.bt-unpair-armed-addr = dev.address-hex;
+                                                                    }
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: dev-card.unpair-armed ? "Confirm Remove?" : "Unpair";
+                                                                font-size: 10.5px;
+                                                                font-weight: 600;
+                                                                color: dev-card.unpair-armed ? #FEE2E2 : #CBD5E1;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+
+                                                        // Connect / Disconnect
+                                                        Rectangle {
+                                                            width: 78px;
+                                                            height: 26px;
+                                                            y: 4px;
+                                                            border-radius: 7px;
+                                                            background: bcd-ta.has-hover ? #3B82F644 : (dev.connected ? #FFFFFF18 : #3B82F62C);
+                                                            border-width: 1px;
+                                                            border-color: dev.connected ? #FFFFFF28 : #60A5FA88;
+                                                            bcd-ta := TouchArea {
+                                                                enabled: root.is-expanded;
+                                                                mouse-cursor: pointer;
+                                                                clicked => {
+                                                                    if (dev.connected) {
+                                                                        root.bt-disconnect-device(dev.address-hex, dev.name, dev.is-ble);
+                                                                    } else {
+                                                                        root.bt-connect-device(dev.address-hex, dev.name, dev.is-ble);
+                                                                    }
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: dev.connected ? "Disconnect" : "Connect";
+                                                                font-size: 10.5px;
+                                                                font-weight: 600;
+                                                                color: #FFFFFF;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Collapsible Nearby Discoverable section (visible only when scanning or results exist)
+                                            if root.bt-scanning || root.bt-discovered.length > 0 : Rectangle {
+                                                height: 24px;
+                                                HorizontalLayout {
+                                                    padding-left: 4px;
+                                                    padding-top: 4px;
+                                                    spacing: 8px;
+                                                    alignment: start;
+
+                                                    Text {
+                                                        text: root.bt-scanning ? "NEARBY · SCANNING" : "NEARBY DEVICES";
+                                                        font-size: 9.5px;
+                                                        font-weight: 700;
+                                                        color: root.bt-scanning ? #93C5FD : #FFFFFF68;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    if root.bt-scanning : Rectangle {
+                                                        width: 12px;
+                                                        height: 12px;
+                                                        y: 3px;
+                                                        border-radius: 6px;
+                                                        border-width: 1.5px;
+                                                        border-color: Math.mod(root.connect-spin-step, 2) == 0 ? #60A5FA : #60A5FA44;
+                                                        background: #3B82F630;
+                                                        animate border-color { duration: 180ms; }
+                                                    }
+                                                }
+                                            }
+
+                                            for ndev in root.bt-discovered : Rectangle {
+                                                height: 36px;
+                                                border-radius: 10px;
+                                                background: #FFFFFF08;
+                                                border-width: 1px;
+                                                border-color: #FFFFFF12;
+
+                                                HorizontalLayout {
+                                                    padding-left: 10px;
+                                                    padding-right: 8px;
+                                                    spacing: 8px;
+                                                    alignment: space-between;
+
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        horizontal-stretch: 1;
+                                                        BtCategoryIcon {
+                                                            y: 10.5px;
+                                                            category: ndev.category;
+                                                            icon-color: #94A3B8;
+                                                        }
+                                                        Text {
+                                                            text: ndev.name;
+                                                            font-size: 11.5px;
+                                                            color: #E2E8F0;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        width: 52px;
+                                                        height: 22px;
+                                                        y: 7px;
+                                                        border-radius: 6px;
+                                                        background: pair-ta.has-hover ? #3B82F655 : #3B82F630;
+                                                        border-width: 1px;
+                                                        border-color: #60A5FA88;
+                                                        pair-ta := TouchArea {
+                                                            enabled: root.is-expanded;
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.bt-pair-device(ndev.address-hex, ndev.device-id, ndev.name, ndev.is-ble);
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: "Pair";
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            color: #FFFFFF;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Radio Off empty state
+                                    if !root.bt-radio-on : Rectangle {
+                                        vertical-stretch: 1;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 4px;
+                                            Text {
+                                                text: root.bt-available ? "Bluetooth is turned off" : "No Bluetooth radio";
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                color: #FFFFFF90;
+                                                horizontal-alignment: center;
+                                            }
+                                            Text {
+                                                text: "Toggle on above to manage paired devices";
+                                                font-size: 11px;
+                                                color: #FFFFFF52;
+                                                horizontal-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    // Footer link
+                                    HorizontalLayout {
+                                        height: 22px;
+                                        alignment: space-between;
+
+                                        Rectangle {
+                                            width: 138px;
+                                            border-radius: 6px;
+                                            background: btadd-ta.has-hover ? #FFFFFF14 : transparent;
+                                            btadd-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(73, "Open Windows Bluetooth Settings", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(73);
+                                                    }
+                                                }
+                                                clicked => { root.open-settings-uri("ms-settings:bluetooth"); }
+                                            }
+                                            Text {
+                                                text: "Add Device / Settings";
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                color: btadd-ta.has-hover ? #93C5FD : #94A3B8;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.bt-paired.length > 0 ? (root.bt-paired.length + " paired") : "";
+                                            font-size: 10px;
+                                            color: #FFFFFF4E;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // =================================================
+                    // TAB 5: TOOLS (Screen Record, Focus Timer, 5 Premium Themes)
+                    // =================================================
+                    if active-tab == 5 : Rectangle {
+                        x: 24px;
+                        y: 14px;
+                        width: 772px;
+                        height: 340px;
 
                         VerticalLayout {
-                            spacing: 12px;
+                            spacing: 16px;
 
                             // Top Bento Row: Screen Record Tile (left) + Embedded Focus Timer (right)
                             HorizontalLayout {
-                                height: 148px;
-                                spacing: 14px;
+                                height: 178px;
+                                spacing: 16px;
 
                                 // Screen Record one-click action tile
                                 Rectangle {
@@ -3719,8 +5610,8 @@ export component AppWindow inherits Window {
                                 }
 
                                 HorizontalLayout {
-                                    height: 84px;
-                                    spacing: 9px;
+                                    height: 108px;
+                                    spacing: 11px;
 
                                     // 0: Obsidian
                                     Rectangle {
@@ -3956,14 +5847,14 @@ export component AppWindow inherits Window {
                 if root.is-expanded && root.power-popover-open && root.power-armed-action != 0 : TouchArea {
                     x: 0px;
                     y: 62px;
-                    width: 720px;
-                    height: 298px;
+                    width: 820px;
+                    height: 378px;
                     clicked => { root.power-disarm(); }
                 }
 
                 // Popover 1: Windows Battery Saver toggle (live battery %/status + crisp ON/OFF switch)
                 if root.is-expanded && root.battery-popover-open : Rectangle {
-                    x: 400px;
+                    x: 500px;
                     y: 58px;
                     width: 296px;
                     height: root.battery-saver-note != "" ? 124px : 102px;
@@ -4145,7 +6036,7 @@ export component AppWindow inherits Window {
 
                 // Popover 2: Power Options (ONLY Lock, Sleep, Restart, Shutdown with 2-click Confirm? guard)
                 if root.is-expanded && root.power-popover-open : Rectangle {
-                    x: 332px;
+                    x: 432px;
                     y: 58px;
                     width: 364px;
                     height: 114px;
@@ -4448,14 +6339,14 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Topmost floating hover tooltip pill (clamped strictly inside 720x360 expanded card)
+                // Topmost floating hover tooltip pill (clamped strictly inside 820x440 expanded card)
                 if root.is-expanded && root.tooltip-text != "" : Rectangle {
                     property <length> tip-w: tip-txt.preferred-width + 20px;
                     property <length> tip-h: 26px;
-                    x: clamp(root.tooltip-anchor-x - self.tip-w / 2, 12px, 720px - 12px - self.tip-w);
+                    x: clamp(root.tooltip-anchor-x - self.tip-w / 2, 12px, 820px - 12px - self.tip-w);
                     y: root.tooltip-below
-                        ? clamp(root.tooltip-anchor-y + root.tooltip-anchor-h + 7px, 8px, 360px - 8px - self.tip-h)
-                        : clamp(root.tooltip-anchor-y - self.tip-h - 7px, 8px, 360px - 8px - self.tip-h);
+                        ? clamp(root.tooltip-anchor-y + root.tooltip-anchor-h + 7px, 8px, 440px - 8px - self.tip-h)
+                        : clamp(root.tooltip-anchor-y - self.tip-h - 7px, 8px, 440px - 8px - self.tip-h);
                     width: self.tip-w;
                     height: self.tip-h;
                     border-radius: 8px;

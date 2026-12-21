@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bluetooth;
 mod clipboard;
 mod config;
 mod media;
@@ -10,12 +11,15 @@ mod stats;
 mod status;
 mod tray;
 mod volume;
+mod wifi;
 mod win32;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use bluetooth::BtCommand;
 use clipboard::ClipboardController;
 use media::{MediaCommand, MediaUpdate};
 use share::ShareController;
@@ -24,6 +28,7 @@ use slint::{
     Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
 use stats::{StatsCollector, StatsSnapshot};
+use wifi::WifiCommand;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::window::WindowLevel;
 use tray_icon::menu::MenuEvent;
@@ -73,9 +78,158 @@ struct VolumeUiContext {
     region_mode: Rc<Cell<win32::HitRegionMode>>,
 }
 
+struct ConnectUiContext {
+    wifi_tx: Sender<WifiCommand>,
+    bt_tx: Sender<BtCommand>,
+    tab_open: Cell<bool>,
+}
+
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
     static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
+    static CONNECT_UI_CTX: RefCell<Option<ConnectUiContext>> = const { RefCell::new(None) };
+}
+
+fn clear_wifi_password_focus(app: &AppWindow) {
+    if !app.get_wifi_password_text().is_empty() {
+        app.set_wifi_password_text(SharedString::from(""));
+    }
+    app.set_wifi_password_visible(false);
+    if app.get_wifi_password_focused() {
+        app.set_wifi_password_focused(false);
+    }
+    win32::set_focus_handoff(app.window(), false);
+}
+
+fn sync_connect_tab(app: &AppWindow) {
+    let want_open = app.get_is_notch_visible()
+        && !app.get_fullscreen_hidden()
+        && app.get_is_expanded()
+        && app.get_active_tab() == 4;
+    if !want_open {
+        clear_wifi_password_focus(app);
+    }
+    CONNECT_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            let prev = ctx.tab_open.replace(want_open);
+            if prev != want_open {
+                let _ = ctx.wifi_tx.send(WifiCommand::SetTabOpen(want_open));
+                let _ = ctx.bt_tx.send(BtCommand::SetTabOpen(want_open));
+            }
+        }
+    });
+}
+
+fn apply_wifi_snapshot(app: &AppWindow, snap: wifi::WifiSnapshot) {
+    let prev_on = app.get_wifi_radio_on();
+    let prev_busy = app.get_wifi_radio_busy();
+
+    app.set_wifi_available(snap.available);
+    if !wifi::is_toggle_in_flight() {
+        app.set_wifi_radio_on(snap.radio_on);
+        app.set_wifi_radio_busy(snap.radio_busy);
+    }
+    app.set_wifi_location_allowed(snap.location_allowed);
+    app.set_wifi_location_denied(snap.location_denied);
+    app.set_wifi_nearby_scan_active(snap.nearby_scan_active);
+    app.set_wifi_scanning(snap.scanning);
+    app.set_wifi_connected(snap.connected);
+    app.set_wifi_connected_ssid(SharedString::from(snap.connected_ssid));
+    app.set_wifi_connected_band(SharedString::from(snap.connected_band));
+    app.set_wifi_connected_security(SharedString::from(snap.connected_security));
+    app.set_wifi_connected_signal(snap.connected_signal);
+    app.set_wifi_connected_bars(snap.connected_bars);
+    app.set_wifi_rx_mbps(snap.rx_mbps);
+    app.set_wifi_tx_mbps(snap.tx_mbps);
+    app.set_wifi_ipv4(SharedString::from(snap.ipv4));
+    app.set_wifi_busy_ssid(SharedString::from(snap.busy_ssid));
+    app.set_wifi_status_text(SharedString::from(snap.status_text));
+    let effective_on = app.get_wifi_radio_on();
+    app.set_wifi_disconnected_dot(snap.available && (!effective_on || !snap.connected));
+
+    let items: Vec<WifiNetworkItem> = snap
+        .networks
+        .into_iter()
+        .map(|n| WifiNetworkItem {
+            ssid: SharedString::from(n.ssid),
+            signal: n.signal_quality as i32,
+            bars: n.bars,
+            secured: n.secured,
+            security_label: SharedString::from(n.security_label),
+            security_kind: n.security_kind,
+            auth_algo: n.auth_algo,
+            band: SharedString::from(n.band),
+            saved: n.saved,
+            connected: n.connected,
+            profile_name: SharedString::from(n.profile_name),
+        })
+        .collect();
+    app.set_wifi_networks(ModelRc::new(VecModel::from(items)));
+
+    if prev_on != app.get_wifi_radio_on() || prev_busy != app.get_wifi_radio_busy() {
+        app.window().request_redraw();
+    }
+}
+
+fn apply_bt_snapshot(app: &AppWindow, snap: bluetooth::BtSnapshot) {
+    let prev_on = app.get_bt_radio_on();
+    let prev_busy = app.get_bt_radio_busy();
+    let prev_loading = app.get_bt_loading_devices();
+
+    app.set_bt_available(snap.available);
+    if !bluetooth::is_toggle_in_flight() {
+        app.set_bt_radio_on(snap.radio_on);
+        app.set_bt_radio_busy(snap.radio_busy);
+        app.set_bt_loading_devices(snap.loading_devices);
+    }
+    app.set_bt_scanning(snap.scanning);
+    app.set_bt_busy_addr(SharedString::from(snap.busy_addr));
+    app.set_bt_status_text(SharedString::from(snap.status_text));
+    app.set_bt_connected_count(snap.connected_count);
+    app.set_bt_audio_connected(snap.audio_connected);
+
+    if !bluetooth::is_toggle_in_flight() {
+        let paired_items: Vec<BtDeviceItem> = snap
+            .paired
+            .into_iter()
+            .map(|d| BtDeviceItem {
+                name: SharedString::from(d.name),
+                address_hex: SharedString::from(d.address_hex),
+                device_id: SharedString::from(d.device_id),
+                is_ble: d.is_ble,
+                connected: d.connected,
+                category: d.category,
+                battery: d.battery,
+            })
+            .collect();
+        app.set_bt_paired(ModelRc::new(VecModel::from(paired_items)));
+    }
+
+    let disc_items: Vec<BtDeviceItem> = snap
+        .discovered
+        .into_iter()
+        .map(|d| BtDeviceItem {
+            name: SharedString::from(d.name),
+            address_hex: SharedString::from(d.address_hex),
+            device_id: SharedString::from(d.device_id),
+            is_ble: d.is_ble,
+            connected: d.connected,
+            category: d.category,
+            battery: d.battery,
+        })
+        .collect();
+    app.set_bt_discovered(ModelRc::new(VecModel::from(disc_items)));
+
+    if prev_on != app.get_bt_radio_on()
+        || prev_busy != app.get_bt_radio_busy()
+        || prev_loading != app.get_bt_loading_devices()
+    {
+        app.window().request_redraw();
+    }
+}
+
+fn parse_mac_hex(s: &str) -> u64 {
+    u64::from_str_radix(s.trim(), 16).unwrap_or(0)
 }
 
 fn expand_region_for_live_activity(
@@ -814,7 +968,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Live Windows Clipboard History controller (event-driven via WM_CLIPBOARDUPDATE)
     let clipboard_ctrl = ClipboardController::new(&app);
 
-    // Show constant-size 740x380 window; winit creates the HWND once the event
+    // Show constant-size 840x460 window; winit creates the HWND once the event
     // loop starts, so we lazily configure WS_EX_TOOLWINDOW + top-center placement.
     app.show()?;
 
@@ -927,6 +1081,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Power Options popover controller (zero background polling; 2-click safety confirm)
     let power_ctrl = PowerPopoverController::new();
 
+    // Native Wi-Fi & Bluetooth Control Center backends (zero-idle when Connect tab is closed)
+    let wifi_tx = {
+        let weak = app.as_weak();
+        wifi::spawn_wifi_backend(move |snap| {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    apply_wifi_snapshot(&app, snap);
+                }
+            });
+        })
+    };
+    let bt_tx = {
+        let weak = app.as_weak();
+        bluetooth::spawn_bt_backend(move |snap| {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    apply_bt_snapshot(&app, snap);
+                }
+            });
+        })
+    };
+    CONNECT_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(ConnectUiContext {
+            wifi_tx: wifi_tx.clone(),
+            bt_tx: bt_tx.clone(),
+            tab_open: Cell::new(false),
+        });
+    });
+
     // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
     let startup_trim_timer = Timer::default();
     startup_trim_timer.start(TimerMode::SingleShot, Duration::from_secs(3), || {
@@ -973,9 +1158,11 @@ fn collapse_notch_now(
     app.set_shelf_copied_index(-1);
     app.set_copied_row_index(-1);
     app.set_is_expanded(false);
+    clear_wifi_password_focus(app);
     sync_wave_timer(app, wave_timer, wave_phase);
     stats_ctrl.sync(app);
     clipboard_ctrl.sync_timer(app);
+    sync_connect_tab(app);
     region_shrink_deadline.set(Some(now + Duration::from_millis(460)));
     schedule_collapse_trim(collapse_trim_timer);
 }
@@ -1013,6 +1200,7 @@ fn open_notch_now(
     sync_wave_timer(app, wave_timer, wave_phase);
     stats_ctrl.sync(app);
     clipboard_ctrl.sync_timer(app);
+    sync_connect_tab(app);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1335,6 +1523,7 @@ fn end_active_drag(
             app.set_battery_popover_open(false);
             app.set_power_popover_open(false);
             power_ctrl.on_closed(app);
+            clear_wifi_password_focus(app);
 
             win32::apply_hit_region_force(app.window(), win32::HitRegionMode::CompactPill, false);
             region_is_collapsed.set(true);
@@ -1346,6 +1535,7 @@ fn end_active_drag(
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
+            sync_connect_tab(app);
         })
     };
 
@@ -1393,6 +1583,7 @@ fn end_active_drag(
             app.set_battery_popover_open(false);
             app.set_power_popover_open(false);
             power_ctrl.on_closed(app);
+            clear_wifi_password_focus(app);
 
             let target_mode = if app.get_pill_live_wide() {
                 win32::HitRegionMode::WidePill
@@ -1410,6 +1601,7 @@ fn end_active_drag(
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
+            sync_connect_tab(app);
         })
     };
 
@@ -1641,7 +1833,11 @@ fn end_active_drag(
                     app.set_is_shelf_drop_hover(false);
                 }
 
-                if expanded_rect.contains(cx, cy) || lbutton_down || !app.get_auto_hide() {
+                if expanded_rect.contains(cx, cy)
+                    || lbutton_down
+                    || !app.get_auto_hide()
+                    || win32::is_focus_handoff_active()
+                {
                     leave_deadline.set(None);
                 } else {
                     match leave_deadline.get() {
@@ -1781,6 +1977,7 @@ fn end_active_drag(
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
+            sync_connect_tab(app);
             if was_expanded {
                 schedule_collapse_trim(&collapse_trim_timer);
             }
@@ -1842,6 +2039,7 @@ fn end_active_drag(
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
+            sync_connect_tab(app);
         })
     };
 
@@ -2094,9 +2292,232 @@ fn end_active_drag(
                 power_ctrl.on_closed(&app);
                 stats_ctrl.sync(&app);
                 clipboard_ctrl.sync_timer(&app);
+                sync_connect_tab(&app);
             }
         });
     }
+
+    // Connect tab callbacks (native Wi-Fi & Bluetooth Control Center)
+    {
+        let tx = wifi_tx.clone();
+        let weak = app.as_weak();
+        app.on_wifi_toggle_radio(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if !wifi::try_begin_toggle() {
+                return;
+            }
+            let target = !app.get_wifi_radio_on();
+            app.set_wifi_radio_busy(true);
+            app.set_wifi_radio_on(target);
+            app.set_wifi_status_text(SharedString::from(if target {
+                "Turning Wi-Fi on..."
+            } else {
+                "Turning Wi-Fi off..."
+            }));
+            app.window().request_redraw();
+            let _ = tx.send(WifiCommand::ToggleRadio(target));
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        app.on_wifi_open_flyout(move || {
+            if let Some(app) = weak.upgrade() {
+                collapse_notch_now(
+                    &app,
+                    false,
+                    &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl,
+                    &collapse_trim_timer,
+                );
+            }
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(120));
+                win32::open_ms_settings("ms-availablenetworks:");
+            });
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        app.on_wifi_scan_nearby_optin(move || {
+            let _ = tx.send(WifiCommand::ScanNearbyOptIn);
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        app.on_wifi_rescan(move || {
+            let _ = tx.send(WifiCommand::ScanNearbyOptIn);
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        app.on_wifi_disconnect(move || {
+            let _ = tx.send(WifiCommand::Disconnect);
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        app.on_wifi_connect_saved(move |ssid, profile_name| {
+            let _ = tx.send(WifiCommand::Connect {
+                ssid: ssid.to_string(),
+                password: None,
+                profile_name: profile_name.to_string(),
+                auth_algo: 0,
+                security_kind: 1,
+            });
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        app.on_wifi_connect_open(move |ssid| {
+            let _ = tx.send(WifiCommand::Connect {
+                ssid: ssid.to_string(),
+                password: None,
+                profile_name: String::new(),
+                auth_algo: 1,
+                security_kind: 0,
+            });
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        let weak = app.as_weak();
+        app.on_wifi_connect_password(move |ssid, password, auth_algo| {
+            let pw = password.to_string();
+            if let Some(app) = weak.upgrade() {
+                clear_wifi_password_focus(&app);
+            }
+            if !pw.is_empty() {
+                let _ = tx.send(WifiCommand::Connect {
+                    ssid: ssid.to_string(),
+                    password: Some(pw),
+                    profile_name: String::new(),
+                    auth_algo,
+                    security_kind: 1,
+                });
+            }
+        });
+    }
+    {
+        let tx = wifi_tx.clone();
+        app.on_wifi_forget(move |profile_name| {
+            let _ = tx.send(WifiCommand::Forget {
+                profile_name: profile_name.to_string(),
+            });
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let leave_deadline = leave_deadline.clone();
+        app.on_wifi_password_focus_changed(move |focused| {
+            if let Some(app) = weak.upgrade() {
+                if focused {
+                    leave_deadline.set(None);
+                }
+                win32::set_focus_handoff(app.window(), focused);
+            }
+        });
+    }
+    {
+        let tx = bt_tx.clone();
+        let weak = app.as_weak();
+        app.on_bt_toggle_radio(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if !bluetooth::try_begin_toggle() {
+                return;
+            }
+            let target = !app.get_bt_radio_on();
+            // Set loading BEFORE flipping radio_on so "No paired Bluetooth devices" never flashes
+            if target {
+                app.set_bt_loading_devices(true);
+            } else {
+                app.set_bt_loading_devices(false);
+            }
+            app.set_bt_radio_busy(true);
+            app.set_bt_radio_on(target);
+            app.set_bt_status_text(SharedString::from(if target {
+                "Turning Bluetooth on..."
+            } else {
+                "Turning Bluetooth off..."
+            }));
+            app.window().request_redraw();
+            let _ = tx.send(BtCommand::ToggleRadio(target));
+        });
+    }
+    {
+        let tx = bt_tx.clone();
+        let weak = app.as_weak();
+        app.on_bt_toggle_scan(move || {
+            if let Some(app) = weak.upgrade() {
+                if app.get_bt_scanning() {
+                    let _ = tx.send(BtCommand::StopScan);
+                } else {
+                    let _ = tx.send(BtCommand::StartScan);
+                }
+            }
+        });
+    }
+    {
+        let tx = bt_tx.clone();
+        app.on_bt_connect_device(move |addr_hex, name, is_ble| {
+            let _ = tx.send(BtCommand::Connect {
+                address: parse_mac_hex(&addr_hex),
+                name: name.to_string(),
+                is_ble,
+            });
+        });
+    }
+    {
+        let tx = bt_tx.clone();
+        app.on_bt_disconnect_device(move |addr_hex, name, is_ble| {
+            let _ = tx.send(BtCommand::Disconnect {
+                address: parse_mac_hex(&addr_hex),
+                name: name.to_string(),
+                is_ble,
+            });
+        });
+    }
+    {
+        let tx = bt_tx.clone();
+        app.on_bt_unpair_device(move |addr_hex, device_id, is_ble| {
+            let _ = tx.send(BtCommand::Unpair {
+                address: parse_mac_hex(&addr_hex),
+                device_id: device_id.to_string(),
+                is_ble,
+            });
+        });
+    }
+    {
+        let tx = bt_tx.clone();
+        app.on_bt_pair_device(move |addr_hex, device_id, _name, is_ble| {
+            let _ = tx.send(BtCommand::Pair {
+                address: parse_mac_hex(&addr_hex),
+                device_id: device_id.to_string(),
+                is_ble,
+            });
+        });
+    }
+    app.on_open_settings_uri(|uri| {
+        win32::open_ms_settings(&uri);
+    });
     {
         let weak = app.as_weak();
         let config_state = config_state.clone();
@@ -2516,6 +2937,7 @@ fn end_active_drag(
                         sync_wave_timer(&app, &wave_timer, &wave_phase);
                         stats_ctrl.sync(&app);
                         clipboard_ctrl.sync_timer(&app);
+                        sync_connect_tab(&app);
                     }
                 }
             }
@@ -2528,12 +2950,17 @@ fn end_active_drag(
     win32::unregister_session_notification();
     win32::unregister_clipboard_listener();
     win32::destroy_menu_helper();
+    CONNECT_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     VOLUME_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
     MEDIA_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    drop(bt_tx);
+    drop(wifi_tx);
     drop(_volume_handle);
     drop(media_cmd_tx);
     Ok(())

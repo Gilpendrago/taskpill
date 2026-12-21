@@ -51,7 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
     GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, MF_STRING, MSGFLT_ALLOW, PostMessageW,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING, MSGFLT_ALLOW,
+    PostMessageW,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
@@ -63,19 +64,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-pub const WINDOW_W: f64 = 740.0;
-pub const WINDOW_H: f64 = 380.0;
+pub const WINDOW_W: f64 = 840.0;
+pub const WINDOW_H: f64 = 460.0;
 
-const COLLAPSED_PILL_W: f64 = 256.0;
-const COLLAPSED_PILL_H: f64 = 40.0;
-const COLLAPSED_REGION_W: f64 = 276.0;
-const COLLAPSED_REGION_H: f64 = 54.0;
-const WIDE_PILL_W: f64 = 330.0;
-const WIDE_PILL_H: f64 = 44.0;
-const WIDE_REGION_W: f64 = 350.0;
-const WIDE_REGION_H: f64 = 58.0;
-const EXPANDED_CARD_W: f64 = 720.0;
-const EXPANDED_CARD_H: f64 = 360.0;
+const COLLAPSED_PILL_W: f64 = 268.0;
+const COLLAPSED_PILL_H: f64 = 42.0;
+const COLLAPSED_REGION_W: f64 = 288.0;
+const COLLAPSED_REGION_H: f64 = 56.0;
+const WIDE_PILL_W: f64 = 348.0;
+const WIDE_PILL_H: f64 = 46.0;
+const WIDE_REGION_W: f64 = 368.0;
+const WIDE_REGION_H: f64 = 60.0;
+const EXPANDED_CARD_W: f64 = 820.0;
+const EXPANDED_CARD_H: f64 = 440.0;
 
 const COLLAPSED_HITBOX_PAD: f64 = 6.0;
 const EXPANDED_HITBOX_PAD: f64 = 10.0;
@@ -152,7 +153,7 @@ pub fn default_anchor(window: &slint::Window) -> (i32, i32) {
 }
 
 /// Converts an internal center-top anchor `(anchor_x, anchor_y)` to the physical
-/// top-left corner `(px_x, px_y)` of the constant `740x380` OS window.
+/// top-left corner `(px_x, px_y)` of the constant `840x460` OS window.
 pub fn anchor_to_window_top_left(
     window: &slint::Window,
     anchor_x: i32,
@@ -255,6 +256,7 @@ pub fn clamp_and_snap_anchor(window: &slint::Window, raw_x: i32, raw_y: i32) -> 
 }
 
 static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static FOCUS_HANDOFF_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_RELEASED_SIGNAL: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -592,7 +594,13 @@ unsafe extern "system" fn notch_wndproc(
         WM_ERASEBKGND_MSG => 1,
         WM_NCACTIVATE => 1,
         WM_NCPAINT => 0,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEACTIVATE => {
+            if FOCUS_HANDOFF_ACTIVE.load(Ordering::Acquire) {
+                MA_ACTIVATE as LRESULT
+            } else {
+                MA_NOACTIVATE as LRESULT
+            }
+        }
         WM_RBUTTONUP_MSG => {
             let mut pt = POINT { x: 0, y: 0 };
             if unsafe { GetCursorPos(&mut pt) } != 0 {
@@ -704,10 +712,64 @@ unsafe extern "system" fn notch_wndproc(
     }
 }
 
+/// Temporarily strips or restores `WS_EX_NOACTIVATE` strictly while typing a Wi-Fi password.
+/// Never passes `SWP_FRAMECHANGED`, keeping zero-flash stability intact.
+pub fn set_focus_handoff(window: &slint::Window, active: bool) {
+    let prev = FOCUS_HANDOFF_ACTIVE.swap(active, Ordering::AcqRel);
+    if prev == active {
+        if active {
+            window.with_winit_window(|winit_win| {
+                if let Some(hwnd) = extract_hwnd(winit_win) {
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+            });
+        }
+        return;
+    }
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let new_ex_style = if active {
+                    ex_style & !(WS_EX_NOACTIVATE as isize)
+                } else {
+                    ex_style | (WS_EX_NOACTIVATE as isize)
+                };
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+                if active {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    });
+}
+
+pub fn is_focus_handoff_active() -> bool {
+    FOCUS_HANDOFF_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Opens a Windows `ms-settings:` URI safely via `ShellExecuteW`.
+pub fn open_ms_settings(uri: &str) {
+    let verb = to_wide_null("open");
+    let target = to_wide_null(uri);
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 /// Applies `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (clears `WS_EX_APPWINDOW`),
 /// strips native caption/border styles from `GWL_STYLE`, subclasses `GWLP_WNDPROC`
 /// to suppress `WM_NCACTIVATE`/`WM_NCPAINT` title-bar flashes, disables Windows 11
-/// DWM border/rounding/transitions, and positions the constant-size `740x380` window.
+/// DWM border/rounding/transitions, and positions the constant-size `840x460` window.
 /// Returns `Some((anchor_x, anchor_y))` once the underlying winit window exists.
 pub fn try_configure_floating_window(
     window: &slint::Window,
@@ -828,7 +890,7 @@ pub fn try_configure_floating_window(
     Some(anchor)
 }
 
-/// Positions the constant `740x380` OS window centered horizontally at `anchor_x`
+/// Positions the constant `840x460` OS window centered horizontally at `anchor_x`
 /// and vertically at `anchor_y`. Only called on startup, drag, or reset—never
 /// during expand or collapse.
 pub fn position_window(window: &slint::Window, anchor_x: i32, anchor_y: i32) {
@@ -871,7 +933,7 @@ pub enum HitRegionMode {
 /// so `SetWindowRgn` is strictly invoked only on actual state transitions.
 static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Clears the hit-test region so the full `740x380` transparent window accepts input,
+/// Clears the hit-test region so the full `840x460` transparent window accepts input,
 /// passing `bRedraw = 1` so an expanding card is never clipped to a stale pill strip.
 pub fn clear_hit_region(window: &slint::Window) {
     set_hit_region_mode_ex(window, HitRegionMode::Full, true);
@@ -889,7 +951,7 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
     );
 }
 
-/// Applies a discrete hit-test region (`CompactPill` ~276x54, `WidePill` ~350x58, `Full`, or empty `Hidden` `0x0`).
+/// Applies a discrete hit-test region (`CompactPill` ~288x56, `WidePill` ~368x60, `Full`, or empty `Hidden` `0x0`).
 /// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates.
 pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
     set_hit_region_mode_ex(window, mode, false);
@@ -1152,7 +1214,7 @@ pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
 }
 
 /// Computes the exact physical-pixel hitboxes centered at `(anchor_x, anchor_y)`
-/// for the collapsed pill (compact `256x40` or wide `330x44`, + ~6px pad) and expanded card (`720x360` + ~10px pad).
+/// for the collapsed pill (compact `268x42` or wide `348x46`, + ~6px pad) and expanded card (`820x440` + ~10px pad).
 pub fn notch_hitboxes(
     window: &slint::Window,
     anchor_x: i32,
