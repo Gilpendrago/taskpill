@@ -32,6 +32,8 @@ pub struct DecodedArtwork {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub accent_primary: [u8; 3],
+    pub accent_secondary: [u8; 3],
 }
 
 pub struct MediaUpdate {
@@ -47,6 +49,8 @@ pub struct MediaUpdate {
     pub position_100ns: i64,
     pub artwork_changed: bool,
     pub artwork: Option<DecodedArtwork>,
+    pub accent_primary: Option<[u8; 3]>,
+    pub accent_secondary: Option<[u8; 3]>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -227,6 +231,141 @@ fn read_thumbnail_bytes(thumb_ref: &IRandomAccessStreamReference) -> Option<Vec<
     if read_ok { Some(bytes) } else { None }
 }
 
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let h = if delta <= 1e-5 {
+        0.0
+    } else if (max - rf).abs() <= 1e-5 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() <= 1e-5 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    let s = if max <= 1e-5 { 0.0 } else { delta / max };
+    (h, s, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0).rem_euclid(2.0)) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Pure-Rust dominant color extractor for album artwork.
+/// Stride-samples RGBA pixels, filters near-black/near-white/muddy grays,
+/// weights by saturation, and returns `(primary, secondary)` harmonious hues.
+pub fn extract_album_palette(width: u32, height: u32, rgba: &[u8]) -> ([u8; 3], [u8; 3]) {
+    const BUCKETS: usize = 24;
+    const FALLBACK_PRIMARY: [u8; 3] = [74, 158, 224];
+    const FALLBACK_SECONDARY: [u8; 3] = [44, 82, 138];
+
+    if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
+        return (FALLBACK_PRIMARY, FALLBACK_SECONDARY);
+    }
+
+    let step_x = (width / 48).max(1) as usize;
+    let step_y = (height / 48).max(1) as usize;
+    let mut weight = [0.0f32; BUCKETS];
+    let mut sum_r = [0.0f32; BUCKETS];
+    let mut sum_g = [0.0f32; BUCKETS];
+    let mut sum_b = [0.0f32; BUCKETS];
+    let mut total_weight = 0.0f32;
+
+    let mut y = 0usize;
+    while y < height as usize {
+        let mut x = 0usize;
+        while x < width as usize {
+            let idx = (y * width as usize + x) * 4;
+            let a = rgba[idx + 3];
+            if a >= 180 {
+                let r = rgba[idx];
+                let g = rgba[idx + 1];
+                let b = rgba[idx + 2];
+                let (h, s, v) = rgb_to_hsv(r, g, b);
+                let is_too_dark = v < 0.16;
+                let is_too_bright_flat = v > 0.94 && s < 0.18;
+                let is_muddy_gray = s < 0.18;
+                if !is_too_dark && !is_too_bright_flat && !is_muddy_gray {
+                    let bucket = ((h / 15.0) as usize).min(BUCKETS - 1);
+                    let w = s * s * (0.4 + 0.6 * v);
+                    weight[bucket] += w;
+                    sum_r[bucket] += r as f32 * w;
+                    sum_g[bucket] += g as f32 * w;
+                    sum_b[bucket] += b as f32 * w;
+                    total_weight += w;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if total_weight <= 0.01 {
+        return (FALLBACK_PRIMARY, FALLBACK_SECONDARY);
+    }
+
+    let mut primary_bucket = 0usize;
+    for i in 1..BUCKETS {
+        if weight[i] > weight[primary_bucket] {
+            primary_bucket = i;
+        }
+    }
+    let pw = weight[primary_bucket].max(1e-5);
+    let pr = (sum_r[primary_bucket] / pw).clamp(0.0, 255.0) as u8;
+    let pg = (sum_g[primary_bucket] / pw).clamp(0.0, 255.0) as u8;
+    let pb = (sum_b[primary_bucket] / pw).clamp(0.0, 255.0) as u8;
+    let (ph, ps, pv) = rgb_to_hsv(pr, pg, pb);
+    let primary_rgb = hsv_to_rgb(ph, ps.clamp(0.48, 0.86), pv.clamp(0.56, 0.90));
+
+    // Find a secondary hue separated by at least ~30° (2 buckets)
+    let mut best_sec: Option<usize> = None;
+    let mut best_sec_w = 0.0f32;
+    for i in 0..BUCKETS {
+        let diff = (i as isize - primary_bucket as isize).unsigned_abs();
+        let circ_diff = diff.min(BUCKETS - diff);
+        if circ_diff >= 2 && weight[i] > best_sec_w {
+            best_sec_w = weight[i];
+            best_sec = Some(i);
+        }
+    }
+
+    let secondary_rgb = if let Some(sb) = best_sec.filter(|_| best_sec_w >= total_weight * 0.08) {
+        let sw = weight[sb].max(1e-5);
+        let sr = (sum_r[sb] / sw).clamp(0.0, 255.0) as u8;
+        let sg = (sum_g[sb] / sw).clamp(0.0, 255.0) as u8;
+        let sbb = (sum_b[sb] / sw).clamp(0.0, 255.0) as u8;
+        let (sh, ss, sv) = rgb_to_hsv(sr, sg, sbb);
+        hsv_to_rgb(sh, ss.clamp(0.44, 0.82), sv.clamp(0.36, 0.68))
+    } else {
+        // Harmonious deeper shifted companion hue for monochromatic covers
+        hsv_to_rgb(ph + 34.0, (ps * 0.88).clamp(0.38, 0.78), (pv * 0.62).clamp(0.32, 0.58))
+    };
+
+    (primary_rgb, secondary_rgb)
+}
+
 fn decode_and_fit_artwork(bytes: Vec<u8>) -> Option<DecodedArtwork> {
     let img = image::load_from_memory(&bytes).ok();
     // Drop raw compressed thumbnail bytes immediately after decoding
@@ -257,10 +396,14 @@ fn decode_and_fit_artwork(bytes: Vec<u8>) -> Option<DecodedArtwork> {
 
     let rgba = fitted.to_rgba8();
     let (fw, fh) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    let (accent_primary, accent_secondary) = extract_album_palette(fw, fh, &raw);
     Some(DecodedArtwork {
         width: fw,
         height: fh,
-        rgba: rgba.into_raw(),
+        rgba: raw,
+        accent_primary,
+        accent_secondary,
     })
 }
 
@@ -437,6 +580,8 @@ fn build_idle_update(state: &mut BackendState, now_inst: Instant) -> Option<Medi
         position_100ns: 0,
         artwork_changed: had_artwork,
         artwork: None,
+        accent_primary: None,
+        accent_secondary: None,
     })
 }
 
@@ -624,6 +769,8 @@ fn poll_and_build_update(
     // Strict artwork caching: decode ONLY when active (app_id, title, artist) changes
     let mut artwork_changed = false;
     let mut artwork_payload = None;
+    let mut accent_primary = None;
+    let mut accent_secondary = None;
 
     if state.cached_track_key.as_ref() != Some(&track_key) {
         state.cached_track_key = Some(track_key);
@@ -640,6 +787,8 @@ fn poll_and_build_update(
                     if let Some(decoded) = decode_and_fit_artwork(bytes) {
                         state.artwork_done = true;
                         artwork_changed = true;
+                        accent_primary = Some(decoded.accent_primary);
+                        accent_secondary = Some(decoded.accent_secondary);
                         artwork_payload = Some(decoded);
                     }
                 }
@@ -694,6 +843,8 @@ fn poll_and_build_update(
         position_100ns: pos_100ns,
         artwork_changed,
         artwork: artwork_payload,
+        accent_primary,
+        accent_secondary,
     })
 }
 
@@ -811,6 +962,36 @@ mod tests {
         assert_eq!(format_source_label("chrome.exe"), "Chrome");
         assert_eq!(format_source_label("MSEdge"), "Edge");
         assert_eq!(format_source_label("vlc.exe"), "VLC");
+    }
+
+    #[test]
+    fn palette_extractor_prefers_saturated_dominant_and_secondary_hues() {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                if y < 8 {
+                    // Near-white border should be ignored
+                    rgba.extend_from_slice(&[250, 250, 250, 255]);
+                } else if x < 42 {
+                    // Dominant vibrant coral-red
+                    rgba.extend_from_slice(&[228, 62, 74, 255]);
+                } else {
+                    // Secondary teal-blue
+                    rgba.extend_from_slice(&[34, 152, 198, 255]);
+                }
+            }
+        }
+        let (p, s) = extract_album_palette(64, 64, &rgba);
+        assert!(p[0] > p[1] && p[0] > p[2], "primary should be reddish: {p:?}");
+        assert!(s[2] > s[0], "secondary should be bluish/teal: {s:?}");
+    }
+
+    #[test]
+    fn palette_extractor_falls_back_on_grayscale_cover() {
+        let rgba = vec![120u8; 32 * 32 * 4];
+        let (p, s) = extract_album_palette(32, 32, &rgba);
+        assert_eq!(p, [74, 158, 224]);
+        assert_eq!(s, [44, 82, 138]);
     }
 
     #[test]

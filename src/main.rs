@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bluetooth;
+mod brightness;
 mod clipboard;
 mod config;
+mod glass;
 mod media;
+mod nightlight;
 mod power;
 mod share;
 mod shelf;
@@ -92,11 +95,223 @@ struct OutsideClickState {
     timer: Timer,
 }
 
+struct GlassUiContext {
+    weak: slint::Weak<AppWindow>,
+    engine: glass::GlassEngine,
+    is_dragging: Rc<Cell<bool>>,
+    region_is_collapsed: Rc<Cell<bool>>,
+    region_mode: Rc<Cell<win32::HitRegionMode>>,
+    settle_timer: Timer,
+}
+
+struct HardwareUiContext {
+    brightness: brightness::BrightnessHandle,
+    volume: Rc<volume::VolumeMonitorHandle>,
+    night_light: nightlight::NightLightHandle,
+}
+
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
     static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
     static CONNECT_UI_CTX: RefCell<Option<ConnectUiContext>> = const { RefCell::new(None) };
     static OUTSIDE_CLICK_CTX: RefCell<Option<Rc<OutsideClickState>>> = const { RefCell::new(None) };
+    static GLASS_UI_CTX: RefCell<Option<GlassUiContext>> = const { RefCell::new(None) };
+    static HARDWARE_UI_CTX: RefCell<Option<HardwareUiContext>> = const { RefCell::new(None) };
+}
+
+fn compute_glass_target(app: &AppWindow, is_dragging: bool) -> glass::GlassFrameTarget {
+    let is_glass = app.get_is_glass_theme();
+    let active = is_glass && app.get_is_notch_visible() && !app.get_fullscreen_hidden();
+    if !active {
+        return glass::GlassFrameTarget::default();
+    }
+    let (logical_w, logical_h, blur_radius, fast_fps) = if app.get_is_expanded() {
+        (win32::EXPANDED_CARD_W, win32::EXPANDED_CARD_H, 3usize, true)
+    } else if app.get_pill_live_wide() {
+        (win32::WIDE_PILL_W, win32::WIDE_PILL_H, 2usize, is_dragging)
+    } else {
+        (win32::COLLAPSED_PILL_W, win32::COLLAPSED_PILL_H, 1usize, is_dragging)
+    };
+    let Some((src_x, src_y, src_w, src_h)) =
+        win32::card_screen_rect_for_logical_size(app.window(), logical_w, logical_h)
+    else {
+        return glass::GlassFrameTarget::default();
+    };
+    glass::GlassFrameTarget {
+        active: true,
+        fast_fps,
+        src_x,
+        src_y,
+        src_w,
+        src_h,
+        blur_radius,
+    }
+}
+
+fn apply_glass_frame(frame: glass::GlassFrame) {
+    let glass::GlassFrame {
+        width,
+        height,
+        rgba,
+    } = frame;
+    GLASS_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            ctx.engine.recycle_frame(rgba);
+            return;
+        };
+        if !app.get_is_glass_theme() || !app.get_is_notch_visible() || app.get_fullscreen_hidden() {
+            ctx.engine.recycle_frame(rgba);
+            return;
+        }
+        let expected_len = (width as usize) * (height as usize) * 4;
+        if rgba.len() == expected_len {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+            buf.make_mut_bytes().copy_from_slice(&rgba);
+            app.set_glass_backdrop(slint::Image::from_rgba8(buf));
+            if !app.get_has_glass_backdrop() {
+                app.set_has_glass_backdrop(true);
+            }
+        }
+        ctx.engine.recycle_frame(rgba);
+    });
+}
+
+fn set_glass_paused(paused: bool) {
+    GLASS_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            ctx.engine.set_paused(paused);
+        }
+    });
+}
+
+fn sync_glass_engine(app: &AppWindow, is_dragging: bool, wake_immediately: bool) {
+    let is_glass = app.get_is_glass_theme();
+    win32::set_exclude_from_capture(app.window(), is_glass);
+    if !is_glass && app.get_has_glass_backdrop() {
+        app.set_has_glass_backdrop(false);
+        app.set_glass_backdrop(slint::Image::default());
+    }
+    let target = compute_glass_target(app, is_dragging);
+    GLASS_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            ctx.engine.set_paused(is_dragging);
+            ctx.engine.update_target(target);
+            if wake_immediately && !is_dragging && target.active {
+                ctx.engine.wake_now();
+            }
+        }
+    });
+}
+
+fn stop_glass_settle_timer() {
+    GLASS_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            ctx.settle_timer.stop();
+        }
+    });
+}
+
+fn disable_glass_for_morph(app: &AppWindow) {
+    stop_glass_settle_timer();
+    if app.get_is_glass_theme() {
+        set_glass_paused(true);
+    }
+}
+
+fn sync_glass_after_theme_change(
+    app: &AppWindow,
+    is_dragging: &Cell<bool>,
+    region_mode: &Cell<win32::HitRegionMode>,
+    region_is_collapsed: &Cell<bool>,
+    morph_active_until: &Cell<Option<Instant>>,
+) {
+    let is_glass = app.get_is_glass_theme();
+    win32::force_exclude_from_capture(app.window(), is_glass);
+    if !is_glass {
+        stop_glass_settle_timer();
+        sync_glass_engine(app, false, false);
+        return;
+    }
+    if app.get_fullscreen_hidden() || is_dragging.get() || is_morph_active(morph_active_until) {
+        sync_glass_engine(app, is_dragging.get(), false);
+        return;
+    }
+    let target = if app.get_is_expanded() {
+        region_is_collapsed.set(false);
+        win32::HitRegionMode::Expanded
+    } else if app.get_pill_live_wide() {
+        region_is_collapsed.set(true);
+        win32::HitRegionMode::WidePill
+    } else {
+        region_is_collapsed.set(true);
+        win32::HitRegionMode::CompactPill
+    };
+    win32::set_hit_region_mode(app.window(), target);
+    region_mode.set(target);
+    sync_glass_engine(app, false, true);
+}
+
+fn schedule_glass_open_settle(app: &AppWindow) {
+    let weak = app.as_weak();
+    GLASS_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            let is_dragging = ctx.is_dragging.clone();
+            let region_is_collapsed = ctx.region_is_collapsed.clone();
+            let region_mode = ctx.region_mode.clone();
+            ctx.settle_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(260),
+                move || {
+                    let Some(app) = weak.upgrade() else {
+                        return;
+                    };
+                    if app.get_is_expanded()
+                        && !app.get_fullscreen_hidden()
+                        && !is_dragging.get()
+                    {
+                        win32::set_hit_region_mode(app.window(), win32::HitRegionMode::Expanded);
+                        region_mode.set(win32::HitRegionMode::Expanded);
+                        region_is_collapsed.set(false);
+                        sync_glass_engine(&app, false, true);
+                    }
+                },
+            );
+        }
+    });
+}
+
+fn schedule_glass_wide_settle(app: &AppWindow) {
+    let weak = app.as_weak();
+    GLASS_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            let is_dragging = ctx.is_dragging.clone();
+            let region_is_collapsed = ctx.region_is_collapsed.clone();
+            let region_mode = ctx.region_mode.clone();
+            ctx.settle_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(260),
+                move || {
+                    let Some(app) = weak.upgrade() else {
+                        return;
+                    };
+                    if !app.get_is_expanded()
+                        && !app.get_fullscreen_hidden()
+                        && !is_dragging.get()
+                        && app.get_pill_live_wide()
+                    {
+                        win32::set_hit_region_mode(app.window(), win32::HitRegionMode::WidePill);
+                        region_mode.set(win32::HitRegionMode::WidePill);
+                        region_is_collapsed.set(true);
+                        sync_glass_engine(&app, false, true);
+                    }
+                },
+            );
+        }
+    });
 }
 
 fn stop_outside_click_watcher() {
@@ -148,6 +363,16 @@ fn sync_connect_tab(app: &AppWindow) {
             if prev != want_open {
                 let _ = ctx.wifi_tx.send(WifiCommand::SetTabOpen(want_open));
                 let _ = ctx.bt_tx.send(BtCommand::SetTabOpen(want_open));
+                if want_open {
+                    HARDWARE_UI_CTX.with(|hw| {
+                        if let Some(hw) = hw.borrow().as_ref() {
+                            hw.brightness.refresh();
+                            hw.volume.refresh_mic_mute();
+                            hw.volume.refresh_output_name();
+                            hw.night_light.refresh();
+                        }
+                    });
+                }
             }
         }
     });
@@ -278,8 +503,10 @@ fn expand_region_for_live_activity(
     }
     if !app.get_is_expanded() && !is_dragging.get() && region_is_collapsed.get() {
         if region_mode.get() != win32::HitRegionMode::WidePill {
+            disable_glass_for_morph(app);
             win32::set_hit_region_mode(app.window(), win32::HitRegionMode::WidePill);
             region_mode.set(win32::HitRegionMode::WidePill);
+            schedule_glass_wide_settle(app);
         }
     }
 }
@@ -296,6 +523,9 @@ fn apply_volume_update(state: volume::VolumeState) {
 
         app.set_volume_percent(state.percent as i32);
         app.set_volume_muted(state.muted);
+        if !state.show_hud {
+            return;
+        }
         app.set_volume_hud_active(true);
         app.set_volume_bounce(true);
 
@@ -323,6 +553,62 @@ fn apply_volume_update(state: volume::VolumeState) {
                     app.set_volume_hud_active(false);
                 }
             });
+    });
+}
+
+fn apply_mic_mute_update(state: volume::MicMuteState) {
+    VOLUME_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+        app.set_mic_muted(state.muted);
+        app.set_mic_control_available(state.available);
+    });
+}
+
+fn apply_brightness_update(state: brightness::BrightnessState) {
+    VOLUME_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+        if state.available {
+            app.set_brightness_percent(state.percent as i32);
+        }
+        app.set_brightness_available(state.available);
+    });
+}
+
+fn apply_night_light_update(state: nightlight::NightLightState) {
+    VOLUME_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+        app.set_night_light_on(state.is_on);
+    });
+}
+
+fn apply_output_device_update(state: volume::OutputDeviceState) {
+    VOLUME_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+        app.set_audio_output_name(SharedString::from(state.short_name));
     });
 }
 
@@ -641,6 +927,7 @@ fn apply_timeline_to_app(app: &AppWindow, anchor: &TimelineAnchor) {
         app.set_progress_pct(0.0);
         app.set_elapsed_time(SharedString::from("0:00"));
         app.set_total_time(SharedString::from("0:00"));
+        app.set_remaining_time(SharedString::from("-0:00"));
         return;
     }
 
@@ -660,6 +947,7 @@ fn apply_timeline_to_app(app: &AppWindow, anchor: &TimelineAnchor) {
 
     let elapsed_secs = (rel_100ns / TICKS_PER_SEC) as u32;
     let total_secs = (duration_100ns / TICKS_PER_SEC) as u32;
+    let rem_secs = total_secs.saturating_sub(elapsed_secs);
     let pct = if duration_100ns > 0 {
         (rel_100ns as f32 / duration_100ns as f32).clamp(0.0, 1.0)
     } else {
@@ -670,6 +958,7 @@ fn apply_timeline_to_app(app: &AppWindow, anchor: &TimelineAnchor) {
     app.set_progress_pct(pct);
     app.set_elapsed_time(format_mm_ss(elapsed_secs));
     app.set_total_time(format_mm_ss(total_secs));
+    app.set_remaining_time(SharedString::from(format!("-{}", format_mm_ss(rem_secs))));
 }
 
 fn sync_timeline_timer(
@@ -727,9 +1016,15 @@ fn apply_media_update(update: MediaUpdate) {
                 );
                 app.set_track_artwork(slint::Image::from_rgba8(buf));
                 app.set_has_artwork(true);
+                let [pr, pg, pb] = update.accent_primary.unwrap_or(art.accent_primary);
+                let [sr, sg, sb] = update.accent_secondary.unwrap_or(art.accent_secondary);
+                app.set_media_accent_primary(slint::Color::from_rgb_u8(pr, pg, pb));
+                app.set_media_accent_secondary(slint::Color::from_rgb_u8(sr, sg, sb));
             } else {
                 app.set_track_artwork(slint::Image::default());
                 app.set_has_artwork(false);
+                app.set_media_accent_primary(slint::Color::from_rgb_u8(56, 189, 248));
+                app.set_media_accent_secondary(slint::Color::from_rgb_u8(44, 82, 138));
             }
             win32::trim_working_set();
         }
@@ -1020,6 +1315,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let allow_mid_collapse_reenter: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let wide_shrink_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
+    let glass_engine = glass::GlassEngine::spawn(|frame| {
+        let _ = slint::invoke_from_event_loop(move || {
+            apply_glass_frame(frame);
+        });
+    });
+    GLASS_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(GlassUiContext {
+            weak: app.as_weak(),
+            engine: glass_engine,
+            is_dragging: is_dragging.clone(),
+            region_is_collapsed: region_is_collapsed.clone(),
+            region_mode: region_mode.clone(),
+            settle_timer: Timer::default(),
+        });
+    });
+
     // Gated collapsed-pill waveform timer (paused whenever paused, expanded, or hidden)
     let wave_timer = Rc::new(Timer::default());
     let wave_phase = Rc::new(Cell::new(0.0_f32));
@@ -1086,9 +1397,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             region_mode: region_mode.clone(),
         });
     });
-    let _volume_handle = volume::spawn_volume_monitor(|state| {
+    let volume_handle = Rc::new(volume::spawn_volume_monitor(
+        |state| {
+            let _ = slint::invoke_from_event_loop(move || {
+                apply_volume_update(state);
+            });
+        },
+        |mic_state| {
+            let _ = slint::invoke_from_event_loop(move || {
+                apply_mic_mute_update(mic_state);
+            });
+        },
+        |output_state| {
+            let _ = slint::invoke_from_event_loop(move || {
+                apply_output_device_update(output_state);
+            });
+        },
+    ));
+    let brightness_handle = brightness::spawn_brightness_backend(|b_state| {
         let _ = slint::invoke_from_event_loop(move || {
-            apply_volume_update(state);
+            apply_brightness_update(b_state);
+        });
+    });
+    let night_light_handle = nightlight::spawn_night_light_backend(|nl_state| {
+        let _ = slint::invoke_from_event_loop(move || {
+            apply_night_light_update(nl_state);
+        });
+    });
+    HARDWARE_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(HardwareUiContext {
+            brightness: brightness_handle,
+            volume: volume_handle.clone(),
+            night_light: night_light_handle,
         });
     });
 
@@ -1152,6 +1492,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let collapse_trim_timer = Rc::new(Timer::default());
 
+    GLASS_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     OUTSIDE_CLICK_CTX.with(|cell| {
         *cell.borrow_mut() = Some(Rc::new(OutsideClickState {
             armed: Cell::new(false),
@@ -1196,7 +1539,8 @@ fn collapse_notch_now(
     let now = Instant::now();
     leave_deadline.set(None);
     allow_mid_collapse_reenter.set(allow_reenter);
-    morph_active_until.set(Some(now + Duration::from_millis(460)));
+    morph_active_until.set(Some(now + Duration::from_millis(350)));
+    disable_glass_for_morph(app);
     app.set_is_shelf_drop_hover(false);
     app.set_shelf_copied_index(-1);
     app.set_copied_row_index(-1);
@@ -1207,7 +1551,7 @@ fn collapse_notch_now(
     stats_ctrl.sync(app);
     clipboard_ctrl.sync_timer(app);
     sync_connect_tab(app);
-    region_shrink_deadline.set(Some(now + Duration::from_millis(460)));
+    region_shrink_deadline.set(Some(now + Duration::from_millis(350)));
     schedule_collapse_trim(collapse_trim_timer);
 }
 
@@ -1226,6 +1570,9 @@ fn start_outside_click_watcher(
     clipboard_ctrl: &Rc<ClipboardController>,
     collapse_trim_timer: &Rc<Timer>,
 ) {
+    GLASS_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     OUTSIDE_CLICK_CTX.with(|cell| {
         let Some(st) = cell.borrow().clone() else {
             return;
@@ -1334,13 +1681,15 @@ fn open_notch_now(
     region_shrink_deadline.set(None);
     wide_shrink_deadline.set(None);
     collapse_trim_timer.stop();
-    if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
-        win32::clear_hit_region(app.window());
-        region_mode.set(win32::HitRegionMode::Full);
-        region_is_collapsed.set(false);
-    }
     if !was_expanded {
-        morph_active_until.set(Some(Instant::now() + Duration::from_millis(300)));
+        disable_glass_for_morph(app);
+        if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
+            win32::clear_hit_region(app.window());
+            region_mode.set(win32::HitRegionMode::Full);
+            region_is_collapsed.set(false);
+        }
+        morph_active_until.set(Some(Instant::now() + Duration::from_millis(260)));
+        schedule_glass_open_settle(app);
     }
     app.set_is_expanded(true);
     sync_wave_timer(app, wave_timer, wave_phase);
@@ -1383,15 +1732,20 @@ fn end_active_drag(
 
     if did_move {
         // Real drag finished: save position, never toggle open/closed on release.
-        if !app.get_is_expanded() && !app.get_fullscreen_hidden() && !region_is_collapsed.get() {
-            let mode = if app.get_pill_live_wide() {
+        if !app.get_fullscreen_hidden() {
+            let mode = if app.get_is_expanded() {
+                region_is_collapsed.set(false);
+                win32::HitRegionMode::Expanded
+            } else if app.get_pill_live_wide() {
+                region_is_collapsed.set(true);
                 win32::HitRegionMode::WidePill
             } else {
+                region_is_collapsed.set(true);
                 win32::HitRegionMode::CompactPill
             };
             win32::set_hit_region_mode(app.window(), mode);
             region_mode.set(mode);
-            region_is_collapsed.set(true);
+            sync_glass_engine(app, false, true);
         }
         let (ax, ay) = anchor.get();
         let (tx, ty) = win32::anchor_to_window_top_left(app.window(), ax, ay);
@@ -1416,6 +1770,12 @@ fn end_active_drag(
             stats_ctrl,
             clipboard_ctrl,
         );
+    } else if app.get_is_expanded() && !app.get_fullscreen_hidden() {
+        // Expanded drag handle is strictly drag-only: restore rounded region & Liquid Glass after plain click.
+        win32::set_hit_region_mode(app.window(), win32::HitRegionMode::Expanded);
+        region_mode.set(win32::HitRegionMode::Expanded);
+        region_is_collapsed.set(false);
+        sync_glass_engine(app, false, true);
     }
     // Expanded drag handle is strictly drag-only: plain click (< 5px) never collapses.
 }
@@ -1467,6 +1827,7 @@ fn end_active_drag(
                 region_shrink_deadline.set(None);
                 wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
+                disable_glass_for_morph(&app);
                 if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
                     win32::clear_hit_region(app.window());
                     region_mode.set(win32::HitRegionMode::Full);
@@ -1636,6 +1997,8 @@ fn end_active_drag(
         Rc::new(move |app: &AppWindow| {
             fullscreen_hide_rgn_timer.stop();
             collapse_trim_timer.stop();
+            stop_glass_settle_timer();
+            sync_glass_engine(app, false, false);
             is_dragging.set(false);
             drag_moved.set(false);
             drag_started_collapsed.set(false);
@@ -1697,6 +2060,8 @@ fn end_active_drag(
         Rc::new(move |app: &AppWindow| {
             fullscreen_hide_rgn_timer.stop();
             collapse_trim_timer.stop();
+            stop_glass_settle_timer();
+            sync_glass_engine(app, false, false);
             is_dragging.set(false);
             drag_moved.set(false);
             drag_started_collapsed.set(false);
@@ -1724,9 +2089,10 @@ fn end_active_drag(
             } else {
                 win32::HitRegionMode::CompactPill
             };
-            win32::recover_window_after_wake(app.window(), target_mode);
+            win32::recover_window_after_wake(app.window(), target_mode, app.get_is_glass_theme());
             region_is_collapsed.set(true);
             region_mode.set(target_mode);
+            sync_glass_engine(app, false, true);
 
             app.set_redraw_nonce(app.get_redraw_nonce().wrapping_add(1));
             app.window().request_redraw();
@@ -1789,6 +2155,8 @@ fn end_active_drag(
                     configured.set(true);
                     region_is_collapsed.set(true);
                     region_mode.set(win32::HitRegionMode::CompactPill);
+                    win32::force_exclude_from_capture(app.window(), app.get_is_glass_theme());
+                    sync_glass_engine(&app, false, true);
                 } else {
                     return;
                 }
@@ -1951,10 +2319,12 @@ fn end_active_drag(
                 region_shrink_deadline.set(None);
                 wide_shrink_deadline.set(None);
                 collapse_trim_timer.stop();
-                if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
+                if region_is_collapsed.get() {
+                    disable_glass_for_morph(&app);
                     win32::clear_hit_region(app.window());
                     region_mode.set(win32::HitRegionMode::Full);
                     region_is_collapsed.set(false);
+                    schedule_glass_open_settle(&app);
                 }
 
                 if external_drag.get() && expanded_rect.contains(cx, cy) {
@@ -2042,20 +2412,24 @@ fn end_active_drag(
                                 win32::set_hit_region_mode(app.window(), mode);
                                 region_mode.set(mode);
                                 region_is_collapsed.set(true);
+                                sync_glass_engine(&app, false, true);
                             }
                         }
                     } else if want_wide {
-                        // Live activity active while collapsed -> immediately widen region
+                        // Live activity active while collapsed -> disable glass during 260ms widen morph
                         wide_shrink_deadline.set(None);
                         if region_mode.get() != win32::HitRegionMode::WidePill {
+                            disable_glass_for_morph(&app);
                             win32::set_hit_region_mode(app.window(), win32::HitRegionMode::WidePill);
                             region_mode.set(win32::HitRegionMode::WidePill);
+                            schedule_glass_wide_settle(&app);
                         }
                     } else if region_mode.get() == win32::HitRegionMode::WidePill {
-                        // All live activities ended -> wait ~320ms (after 260ms shrink morph) before shrinking region
+                        // All live activities ended -> pause glass & wait ~275ms (after 240ms shrink morph) before shrinking region
                         match wide_shrink_deadline.get() {
                             None => {
-                                wide_shrink_deadline.set(Some(now + Duration::from_millis(320)));
+                                disable_glass_for_morph(&app);
+                                wide_shrink_deadline.set(Some(now + Duration::from_millis(275)));
                             }
                             Some(deadline) if now >= deadline => {
                                 wide_shrink_deadline.set(None);
@@ -2064,6 +2438,7 @@ fn end_active_drag(
                                     win32::HitRegionMode::CompactPill,
                                 );
                                 region_mode.set(win32::HitRegionMode::CompactPill);
+                                sync_glass_engine(&app, false, true);
                             }
                             Some(_) => {}
                         }
@@ -2101,6 +2476,7 @@ fn end_active_drag(
             allow_mid_collapse_reenter.set(false);
             wide_shrink_deadline.set(None);
             morph_active_until.set(Some(Instant::now() + Duration::from_millis(260)));
+            disable_glass_for_morph(app);
             external_drag.set(false);
             app.set_is_shelf_drop_hover(false);
             app.set_is_expanded(false);
@@ -2168,6 +2544,7 @@ fn end_active_drag(
             allow_mid_collapse_reenter.set(false);
             wide_shrink_deadline.set(None);
             app.set_fullscreen_hidden(false);
+            sync_glass_engine(app, false, true);
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
@@ -2650,31 +3027,157 @@ fn end_active_drag(
     app.on_open_settings_uri(|uri| {
         win32::open_ms_settings(&uri);
     });
+    app.on_set_brightness(move |val| {
+        let clamped = val.clamp(0, 100) as u8;
+        HARDWARE_UI_CTX.with(|cell| {
+            if let Some(hw) = cell.borrow().as_ref() {
+                hw.brightness.set_brightness(clamped);
+            }
+        });
+    });
+    app.on_brightness_drag_active(move |dragging| {
+        set_glass_paused(dragging);
+    });
+    app.on_set_volume(move |val| {
+        let clamped = val.clamp(0, 100) as u8;
+        HARDWARE_UI_CTX.with(|cell| {
+            if let Some(hw) = cell.borrow().as_ref() {
+                hw.volume.set_master_volume(clamped);
+            }
+        });
+    });
+    app.on_volume_drag_active(move |dragging| {
+        set_glass_paused(dragging);
+        HARDWARE_UI_CTX.with(|cell| {
+            if let Some(hw) = cell.borrow().as_ref() {
+                hw.volume.set_hud_suppressed(dragging);
+            }
+        });
+    });
+    app.on_media_scrub_drag_active(move |dragging| {
+        set_glass_paused(dragging);
+    });
+    app.on_toggle_volume_mute(move || {
+        HARDWARE_UI_CTX.with(|cell| {
+            if let Some(hw) = cell.borrow().as_ref() {
+                hw.volume.toggle_master_mute();
+            }
+        });
+    });
+    app.on_toggle_mic_mute(move || {
+        HARDWARE_UI_CTX.with(|cell| {
+            if let Some(hw) = cell.borrow().as_ref() {
+                hw.volume.toggle_mic_mute();
+            }
+        });
+    });
+    app.on_toggle_night_light(move || {
+        HARDWARE_UI_CTX.with(|cell| {
+            if let Some(hw) = cell.borrow().as_ref() {
+                hw.night_light.toggle();
+            }
+        });
+    });
+    {
+        let weak = app.as_weak();
+        app.on_open_connect_drawer(move |subview| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            app.set_control_center_subtab(subview);
+            CONNECT_UI_CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow().as_ref() {
+                    if subview == 1 {
+                        let _ = ctx.wifi_tx.send(WifiCommand::RefreshNow);
+                    } else if subview == 2 {
+                        let _ = ctx.bt_tx.send(BtCommand::RefreshNow);
+                    }
+                }
+            });
+            app.window().request_redraw();
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        app.on_open_task_manager(move || {
+            if let Some(app) = weak.upgrade() {
+                collapse_notch_now(
+                    &app,
+                    false,
+                    &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl,
+                    &collapse_trim_timer,
+                );
+            }
+            win32::open_task_manager();
+        });
+    }
+    app.on_open_audio_output(move || {
+        win32::trigger_sound_output_flyout();
+    });
+
     {
         let weak = app.as_weak();
         let config_state = config_state.clone();
+        let is_dragging = is_dragging.clone();
+        let region_mode = region_mode.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let morph_active_until = morph_active_until.clone();
         app.on_toggle_theme(move || {
             if let Some(app) = weak.upgrade() {
-                let next_id = (app.get_theme_id() + 1) % 5;
+                let next_id = (app.get_theme_id() + 1) % config::THEME_COUNT;
                 app.set_theme_id(next_id);
-                app.set_is_glass_theme(next_id == 1);
+                app.set_is_glass_theme(next_id == config::THEME_ID_GLASS);
                 let mut cfg = config_state.borrow_mut();
                 cfg.set_theme_id(next_id);
                 config::save_config(&cfg);
+                sync_glass_after_theme_change(
+                    &app,
+                    &is_dragging,
+                    &region_mode,
+                    &region_is_collapsed,
+                    &morph_active_until,
+                );
             }
         });
     }
     {
         let weak = app.as_weak();
         let config_state = config_state.clone();
+        let is_dragging = is_dragging.clone();
+        let region_mode = region_mode.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let morph_active_until = morph_active_until.clone();
         app.on_select_theme(move |theme_id| {
-            let clamped = theme_id.clamp(0, 4);
+            let clamped = theme_id.clamp(0, config::THEME_COUNT - 1);
             if let Some(app) = weak.upgrade() {
                 app.set_theme_id(clamped);
-                app.set_is_glass_theme(clamped == 1);
+                app.set_is_glass_theme(clamped == config::THEME_ID_GLASS);
                 let mut cfg = config_state.borrow_mut();
                 cfg.set_theme_id(clamped);
                 config::save_config(&cfg);
+                sync_glass_after_theme_change(
+                    &app,
+                    &is_dragging,
+                    &region_mode,
+                    &region_is_collapsed,
+                    &morph_active_until,
+                );
             }
         });
     }
@@ -2983,12 +3486,19 @@ fn end_active_drag(
                     return;
                 } else if event.id == switch_theme_id {
                     if let Some(app) = weak.upgrade() {
-                        let next_id = (app.get_theme_id() + 1) % 5;
+                        let next_id = (app.get_theme_id() + 1) % config::THEME_COUNT;
                         app.set_theme_id(next_id);
-                        app.set_is_glass_theme(next_id == 1);
+                        app.set_is_glass_theme(next_id == config::THEME_ID_GLASS);
                         let mut cfg = config_state.borrow_mut();
                         cfg.set_theme_id(next_id);
                         config::save_config(&cfg);
+                        sync_glass_after_theme_change(
+                            &app,
+                            &is_dragging,
+                            &region_mode,
+                            &region_is_collapsed,
+                            &morph_active_until,
+                        );
                     }
                 } else if event.id == screen_record_id {
                     trigger_screen_record();
@@ -3024,6 +3534,7 @@ fn end_active_drag(
                         drag_timer.stop();
                         app.set_is_dragging(false);
                         win32::position_window(app.window(), def.0, def.1);
+                        sync_glass_engine(&app, false, true);
                         let (tx, ty) =
                             win32::anchor_to_window_top_left(app.window(), def.0, def.1);
                         let mut cfg = config_state.borrow_mut();
@@ -3050,7 +3561,9 @@ fn end_active_drag(
 
                         win32::set_window_visible(app.window(), next_vis);
                         if !next_vis {
+                            stop_glass_settle_timer();
                             app.set_fullscreen_hidden(false);
+                            sync_glass_engine(&app, false, false);
                             if !region_is_collapsed.get() {
                                 win32::set_hit_region_mode(
                                     app.window(),
@@ -3083,6 +3596,12 @@ fn end_active_drag(
     win32::unregister_session_notification();
     win32::unregister_clipboard_listener();
     win32::destroy_menu_helper();
+    HARDWARE_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    GLASS_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     OUTSIDE_CLICK_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -3097,7 +3616,7 @@ fn end_active_drag(
     });
     drop(bt_tx);
     drop(wifi_tx);
-    drop(_volume_handle);
+    drop(volume_handle);
     drop(media_cmd_tx);
     Ok(())
 }

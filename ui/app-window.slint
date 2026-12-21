@@ -171,75 +171,87 @@ component PillBatteryIcon inherits HorizontalLayout {
     in property <bool> is-charging: false;
     in property <bool> battery-saver-on: false;
 
-    spacing: 1.5px;
+    property <bool> is-low: !root.is-charging && !root.battery-saver-on && root.battery-percent <= 20;
+    property <color> frame-color: root.is-charging ? #34D399CC
+        : (root.battery-saver-on ? #FBBF24CC
+            : (root.is-low ? #F87171CC : #FFFFFF99));
+    property <color> fill-color: root.is-charging ? #34D399
+        : (root.battery-saver-on ? #FBBF24
+            : (root.is-low ? #F87171 : #F1F5F9EB));
+    property <color> text-color: root.is-charging ? #6EE7B7
+        : (root.battery-saver-on ? #FCD34D
+            : (root.is-low ? #FCA5A5 : #E2E8F0));
+
+    spacing: 5px;
     alignment: center;
 
-    // 32x17 iOS-style battery capsule (fits "100" cleanly with zero clipping)
-    Rectangle {
-        width: 32px;
-        height: 17px;
-        y: (parent.height - self.height) / 2;
-        border-radius: 5px;
-        clip: true;
-        background: root.is-charging ? #30D15866
-            : (root.battery-saver-on ? #FFD60A66 : #FFFFFF61);
-        animate background { duration: 200ms; easing: ease-out; }
+    // Sleek minimal hardware battery outline (22x11px capsule + 2x5px right nub)
+    HorizontalLayout {
+        spacing: 1.5px;
+        alignment: center;
 
-        // Dynamic solid fill bar
         Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.width * (Math.max(0, Math.min(100, root.battery-percent)) / 100);
-            height: parent.height;
-            background: root.is-charging ? #30D158
-                : (root.battery-saver-on ? #FFD60A : #F3F4F6);
-            animate width { duration: 240ms; easing: ease-out; }
-            animate background { duration: 200ms; easing: ease-out; }
-        }
-
-        // Bold high-contrast integer percentage (no % symbol, crisp across both halves)
-        Text {
-            width: parent.width;
-            height: parent.height;
-            text: root.battery-percent;
-            font-size: 10px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            color: root.is-charging ? #04150A
-                : (root.battery-saver-on ? #141000 : #090A0E);
-            animate color { duration: 200ms; easing: ease-out; }
-        }
-    }
-
-    // Positive battery terminal nub
-    Rectangle {
-        width: 2.5px;
-        height: 6px;
-        y: (parent.height - self.height) / 2;
-        border-radius: 1.2px;
-        background: root.is-charging ? #30D158BF
-            : (root.battery-saver-on ? #FFD60ABF : #FFFFFF99);
-        animate background { duration: 200ms; easing: ease-out; }
-    }
-
-    // Crisp minimal lightning bolt tucked beside the nub when charging (keeps digits uncrowded)
-    if root.is-charging : Rectangle {
-        width: 8px;
-        height: 11px;
-        y: (parent.height - self.height) / 2;
-
-        Path {
-            x: 0.5px;
-            y: 0px;
-            width: 7.5px;
+            width: 22px;
             height: 11px;
-            viewbox-x: 0;
-            viewbox-y: 0;
-            viewbox-width: 24;
-            viewbox-height: 24;
-            commands: "M13 2L4 14h7l-1 8 9-12h-7l1-8z";
-            fill: #30D158;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3.5px;
+            border-width: 1.2px;
+            border-color: root.frame-color;
+            background: #FFFFFF0A;
+            clip: true;
+            animate border-color { duration: 180ms; easing: ease-out; }
+
+            Rectangle {
+                x: 1.5px;
+                y: 1.5px;
+                width: max(1.5px, (parent.width - 3px) * clamp(root.battery-percent / 100.0, 0.0, 1.0));
+                height: parent.height - 3px;
+                border-radius: 1.5px;
+                background: root.fill-color;
+                animate width { duration: 240ms; easing: ease-out; }
+                animate background { duration: 180ms; easing: ease-out; }
+            }
+        }
+
+        Rectangle {
+            width: 2px;
+            height: 5px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 1px;
+            background: root.frame-color;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
+    }
+
+    // Crisp 11px medium percentage + subtle lightning glyph when charging
+    HorizontalLayout {
+        spacing: 2px;
+        alignment: center;
+
+        if root.is-charging : Rectangle {
+            width: 7px;
+            height: 10px;
+            y: (parent.height - self.height) / 2;
+
+            Path {
+                width: 7px;
+                height: 10px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: "M13 2L4 14h7l-1 8 9-12h-7l1-8z";
+                fill: #34D399;
+            }
+        }
+
+        Text {
+            text: root.battery-percent + "%";
+            font-size: 11px;
+            font-weight: 500;
+            color: root.text-color;
+            vertical-alignment: center;
+            animate color { duration: 180ms; easing: ease-out; }
         }
     }
 }
@@ -331,51 +343,438 @@ component AlbumArtwork inherits Rectangle {
 
 component TabButton inherits Rectangle {
     in property <string> label;
+    in property <int> tip-id: 100;
     in property <bool> active: false;
     in property <string> icon-commands;
     callback clicked();
+    callback hover-changed(bool, int, string, length, length, length, length);
 
-    height: 32px;
-    border-radius: 10px;
-    background: (!active && ta.has-hover) ? #FFFFFF0E : transparent;
-    animate background { duration: 150ms; easing: ease-out; }
+    width: 38px;
+    height: 30px;
+    border-radius: 9px;
+    background: (!active && ta.has-hover) ? #FFFFFF14 : transparent;
+    animate background { duration: 140ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            root.hover-changed(
+                self.has-hover,
+                root.tip-id,
+                root.label,
+                self.absolute-position.x,
+                self.absolute-position.y,
+                self.width,
+                self.height
+            );
+        }
         clicked => { root.clicked(); }
     }
 
+    Path {
+        width: 15px;
+        height: 15px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon-commands;
+        fill: transparent;
+        stroke: root.active ? #FFFFFF : (ta.has-hover ? #E5E7EB : #8E93A4);
+        stroke-width: root.active ? 2px : 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        animate stroke { duration: 140ms; easing: ease-out; }
+    }
+}
+
+component VerticalWhiteSlider inherits Rectangle {
+    in-out property <int> value: 50;
+    in property <bool> enabled: true;
+    in property <bool> dimmed: false;
+    in property <string> icon-commands;
+    callback value-changed(int);
+    callback drag-changed(bool);
+
+    property <float> ratio: clamp(root.value / 100.0, 0.0, 1.0);
+    property <length> fill-h: root.height * root.ratio;
+    property <bool> top-covered: root.ratio > 0.87;
+    property <bool> bot-covered: root.ratio > 0.14;
+
+    width: 96px;
+    height: 290px;
+    border-radius: 22px;
+    background: rgba(255, 255, 255, 0.09);
+    border-width: 1px;
+    border-color: ta.has-hover ? rgba(255, 255, 255, 0.28) : rgba(255, 255, 255, 0.14);
+    clip: true;
+    opacity: root.enabled ? (root.dimmed ? 0.62 : 1.0) : 0.42;
+    animate border-color, opacity { duration: 140ms; easing: ease-out; }
+
+    // Smooth pure-white fill rising from the bottom
+    Rectangle {
+        x: 0px;
+        y: parent.height - root.fill-h;
+        width: parent.width;
+        height: root.fill-h;
+        background: #F4F5F7;
+        animate y, height { duration: ta.pressed ? 35ms : 90ms; easing: ease-out; }
+    }
+
+    // Crisp % label at top (high contrast against both dark track and white fill)
+    Text {
+        x: 0px;
+        y: 16px;
+        width: parent.width;
+        text: root.value + "%";
+        font-family: "Segoe UI Variable";
+        font-size: 13px;
+        font-weight: 700;
+        color: root.top-covered ? #090A0E : #F8FAFC;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        animate color { duration: 100ms; }
+    }
+
+    // Crisp icon at bottom (high contrast against both dark track and white fill)
+    Path {
+        width: 20px;
+        height: 20px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 36px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon-commands;
+        fill: transparent;
+        stroke: root.bot-covered ? #090A0E : #F8FAFC;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        animate stroke { duration: 100ms; }
+    }
+
+    function apply-y(my: length) {
+        if (!root.enabled) { return; }
+        root.value-changed(Math.round(clamp(1.0 - (my / max(root.height, 1px)), 0.0, 1.0) * 100.0));
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.drag-changed(true);
+                root.apply-y(self.mouse-y);
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.drag-changed(false);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.apply-y(self.mouse-y);
+            }
+        }
+        scroll-event(ev) => {
+            if (!root.enabled) { return EventResult.reject; }
+            if (ev.delta-y > 0px) {
+                root.value-changed(min(100, root.value + 5));
+            } else if (ev.delta-y < 0px) {
+                root.value-changed(max(0, root.value - 5));
+            }
+            return EventResult.accept;
+        }
+    }
+}
+
+component ControlTile inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> icon-commands;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <color> active-color: #0A84FF;
+    in property <color> inactive-bg: #15171F;
+    in property <int> tip-id: 0;
+    in property <string> tip-label: "";
+    callback clicked();
+    callback hover-tip(bool, int, string, length, length, length, length);
+
+    border-radius: 18px;
+    background: root.active
+        ? root.active-color
+        : (tile-ta.has-hover ? rgba(255, 255, 255, 0.12) : root.inactive-bg);
+    border-width: 1px;
+    border-color: root.active
+        ? root.active-color.brighter(0.25)
+        : (tile-ta.has-hover ? rgba(255, 255, 255, 0.22) : rgba(255, 255, 255, 0.10));
+    opacity: root.enabled ? 1.0 : 0.45;
+    animate background, border-color { duration: 150ms; easing: ease-out; }
+
+    tile-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        changed has-hover => {
+            if (root.tip-id != 0) {
+                root.hover-tip(
+                    self.has-hover,
+                    root.tip-id,
+                    root.tip-label,
+                    self.absolute-position.x,
+                    self.absolute-position.y,
+                    self.width,
+                    self.height
+                );
+            }
+        }
+        clicked => {
+            if (root.tip-id != 0) {
+                root.hover-tip(false, root.tip-id, "", 0px, 0px, 0px, 0px);
+            }
+            root.clicked();
+        }
+    }
+
     HorizontalLayout {
-        spacing: 7px;
-        alignment: center;
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        alignment: start;
 
         Rectangle {
-            width: 15px;
-            height: 32px;
+            width: 36px;
+            height: 36px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 18px;
+            background: root.active ? rgba(255, 255, 255, 0.22) : rgba(255, 255, 255, 0.08);
+
             Path {
-                width: 15px;
-                height: 15px;
-                y: 8.5px;
+                width: 17px;
+                height: 17px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
                 viewbox-x: 0;
                 viewbox-y: 0;
                 viewbox-width: 24;
                 viewbox-height: 24;
                 commands: root.icon-commands;
                 fill: transparent;
-                stroke: root.active ? #FFFFFF : (ta.has-hover ? #FFFFFFE0 : #FFFFFF85);
-                stroke-width: 1.85px;
+                stroke: #FFFFFF;
+                stroke-width: 2px;
                 stroke-line-cap: round;
                 stroke-line-join: round;
             }
         }
 
-        Text {
-            text: root.label;
-            font-size: 12.5px;
-            font-weight: root.active ? 600 : 500;
-            vertical-alignment: center;
-            color: root.active ? #FFFFFF : (ta.has-hover ? #FFFFFFE0 : #FFFFFF85);
-            animate color { duration: 150ms; }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.title;
+                font-size: 13px;
+                font-weight: 700;
+                color: #FFFFFF;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.subtitle;
+                font-size: 11px;
+                font-weight: 500;
+                color: root.active ? rgba(255, 255, 255, 0.88) : #94A3B8;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component SplitControlTile inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> icon-commands;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <color> active-color: #0A84FF;
+    in property <color> inactive-bg: #15171F;
+    in property <int> chevron-tip-id: 0;
+    in property <string> chevron-tip-label: "";
+    callback toggle-clicked();
+    callback detail-clicked();
+    callback hover-tip(bool, int, string, length, length, length, length);
+
+    border-radius: 18px;
+    background: root.active ? root.active-color : root.inactive-bg;
+    border-width: 1px;
+    border-color: root.active
+        ? root.active-color.brighter(0.24)
+        : ((left-ta.has-hover || right-ta.has-hover) ? rgba(255, 255, 255, 0.24) : rgba(255, 255, 255, 0.11));
+    clip: true;
+    animate background, border-color { duration: 150ms; easing: ease-out; }
+
+    // Two strictly non-overlapping side-by-side zones inside a full-size HorizontalLayout
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        spacing: 0px;
+
+        // Left zone (~72% stretch, strictly clipped): Toggle radio ON/OFF
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            height: parent.height;
+            clip: true;
+            opacity: root.enabled ? 1.0 : 0.55;
+            background: left-ta.pressed
+                ? rgba(0, 0, 0, 0.16)
+                : (left-ta.has-hover ? rgba(255, 255, 255, 0.09) : transparent);
+            animate background { duration: 120ms; }
+
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 12px;
+                alignment: start;
+
+                Rectangle {
+                    width: 38px;
+                    height: 38px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 19px;
+                    background: root.active ? rgba(255, 255, 255, 0.22) : rgba(255, 255, 255, 0.08);
+
+                    Path {
+                        width: 18px;
+                        height: 18px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: root.icon-commands;
+                        fill: transparent;
+                        stroke: #FFFFFF;
+                        stroke-width: 2px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.title;
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        color: #FFFFFF;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.subtitle;
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: root.active ? rgba(255, 255, 255, 0.88) : #94A3B8;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            left-ta := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => { root.toggle-clicked(); }
+            }
+        }
+
+        // Crisp 1px vertical hairline divider (60% height, vertically centered)
+        Rectangle {
+            width: 1px;
+            height: parent.height;
+            background: transparent;
+
+            Rectangle {
+                x: 0px;
+                y: parent.height * 0.2;
+                width: 1px;
+                height: parent.height * 0.6;
+                background: root.active ? rgba(255, 255, 255, 0.18) : rgba(255, 255, 255, 0.10);
+            }
+        }
+
+        // Right zone: dedicated 44px full-height expand button with bright crisp '>' chevron
+        Rectangle {
+            width: 44px;
+            height: parent.height;
+            clip: true;
+            background: right-ta.pressed
+                ? rgba(255, 255, 255, 0.22)
+                : (right-ta.has-hover ? rgba(255, 255, 255, 0.14) : transparent);
+            animate background { duration: 120ms; }
+
+            Path {
+                width: 16px;
+                height: 16px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: "M9 18l6-6-6-6";
+                fill: transparent;
+                stroke: right-ta.has-hover ? #FFFFFF : rgba(255, 255, 255, 0.85);
+                stroke-width: 2.5px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+
+            right-ta := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                enabled: true;
+                mouse-cursor: pointer;
+                changed has-hover => {
+                    if (root.chevron-tip-id != 0) {
+                        root.hover-tip(
+                            self.has-hover,
+                            root.chevron-tip-id,
+                            root.chevron-tip-label,
+                            self.absolute-position.x,
+                            self.absolute-position.y,
+                            self.width,
+                            self.height
+                        );
+                    }
+                }
+                clicked => {
+                    if (root.chevron-tip-id != 0) {
+                        root.hover-tip(false, root.chevron-tip-id, "", 0px, 0px, 0px, 0px);
+                    }
+                    root.detail-clicked();
+                }
+            }
         }
     }
 }
@@ -392,12 +791,21 @@ export component AppWindow inherits Window {
 
     // Window / animation state
     in-out property <bool> is-expanded: false;
-    in-out property <int> theme-id: 0; // 0: Obsidian, 1: Liquid Glass, 2: Midnight Violet, 3: Emerald Carbon, 4: Titanium Amber
+    in-out property <int> theme-id: 0; // 0: Obsidian, 1: Pure Black, 2: Liquid Glass, 3: Smoked Frost, 4: Midnight Violet, 5: Emerald Carbon, 6: Titanium Amber
     in-out property <bool> is-glass-theme: false;
+    in-out property <image> glass-backdrop;
+    in-out property <bool> has-glass-backdrop: false;
     in-out property <bool> is-notch-visible: true;
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
-    in-out property <int> active-tab: 0; // 0: Media, 1: Connect, 2: Tools, 3: Stats, 4: Shelf, 5: Clipboard
+    in-out property <int> active-tab: 0; // 0: Media, 1: Control Center, 2: Tools, 3: Stats, 4: Shelf, 5: Clipboard
+    in-out property <int> control-center-subtab: 0; // 0: Controls, 1: Wi-Fi, 2: Bluetooth
+    in-out property <int> brightness-percent: 70;
+    in-out property <bool> brightness-available: true;
+    in-out property <bool> mic-muted: false;
+    in-out property <bool> mic-control-available: true;
+    in-out property <bool> night-light-on: false;
+    in-out property <string> audio-output-name: "Speakers";
     in-out property <int> redraw-nonce: 0;
 
     // Live 12-hour local clock (updated via Win32 GetLocalTime)
@@ -414,10 +822,30 @@ export component AppWindow inherits Window {
     in-out property <int> media-session-count: 0;
     in-out property <string> elapsed-time: "0:00";
     in-out property <string> total-time: "0:00";
+    in-out property <string> remaining-time: "-0:00";
     in-out property <int> track-total-secs: 0;
     in-out property <float> progress-pct: 0.0;
     in-out property <image> track-artwork;
     in-out property <bool> has-artwork: false;
+    in-out property <color> media-accent-primary: #38BDF8;
+    in-out property <color> media-accent-secondary: #2C528A;
+
+    // Smoothly interpolated album-art ambient colors (450ms cross-fade between tracks)
+    property <color> bleed-primary: root.media-accent-primary;
+    property <color> bleed-secondary: root.media-accent-secondary;
+    animate bleed-primary, bleed-secondary { duration: 450ms; easing: ease-out; }
+
+    // Smooth animated squiggly progress wave (runs ONLY when expanded on Media tab & playing)
+    property <float> media-wave-shift: 0.0;
+    property <float> media-wave-amp: (root.is-playing && root.has-media-session) ? 1.0 : 0.0;
+    animate media-wave-amp { duration: 280ms; easing: ease-out; }
+    Timer {
+        interval: 33ms;
+        running: root.is-expanded && root.active-tab == 0 && root.is-playing && root.has-media-session && root.is-notch-visible && !root.fullscreen-hidden;
+        triggered => {
+            root.media-wave-shift = Math.mod(root.media-wave-shift + 0.52, 28.0);
+        }
+    }
 
     // Animated waveform bar heights (driven by Rust timer only when playing & collapsed & visible)
     in-out property <float> wave-h0: 6.0;
@@ -541,6 +969,7 @@ export component AppWindow inherits Window {
 
     changed is-expanded => {
         if (!self.is-expanded) {
+            self.control-center-subtab = 0;
             self.tooltip-text = "";
             self.tooltip-id = 0;
             self.battery-popover-open = false;
@@ -560,6 +989,7 @@ export component AppWindow inherits Window {
     }
     changed fullscreen-hidden => {
         if (self.fullscreen-hidden) {
+            self.control-center-subtab = 0;
             self.tooltip-text = "";
             self.tooltip-id = 0;
             self.battery-popover-open = false;
@@ -592,6 +1022,7 @@ export component AppWindow inherits Window {
         }
     }
     changed active-tab => {
+        self.control-center-subtab = 0;
         self.tooltip-text = "";
         self.tooltip-id = 0;
         self.battery-popover-open = false;
@@ -610,7 +1041,7 @@ export component AppWindow inherits Window {
     }
     changed is-glass-theme => {
         if (self.tooltip-id == 2) {
-            self.tooltip-text = self.is-glass-theme ? "Switch to Obsidian Theme" : "Switch to Glass Theme";
+            self.tooltip-text = self.is-glass-theme ? "Switch Theme" : "Switch Theme";
         }
     }
     changed is-playing => {
@@ -688,6 +1119,19 @@ export component AppWindow inherits Window {
     callback power-action-clicked(int);
     callback power-disarm();
 
+    // Control Center (Tab 1) hardware slider & quick-tile callbacks
+    callback set-brightness(int);
+    callback brightness-drag-active(bool);
+    callback set-volume(int);
+    callback volume-drag-active(bool);
+    callback media-scrub-drag-active(bool);
+    callback toggle-volume-mute();
+    callback toggle-mic-mute();
+    callback toggle-night-light();
+    callback open-connect-drawer(int);
+    callback open-task-manager();
+    callback open-audio-output();
+
     // Connect tab callbacks (Wi-Fi & Bluetooth)
     callback wifi-toggle-radio();
     callback wifi-open-flyout();
@@ -707,52 +1151,72 @@ export component AppWindow inherits Window {
     callback bt-pair-device(string, string, string, bool); // (addr_hex, device_id, name, is_ble)
     callback open-settings-uri(string);
 
-    // Glossy GPU-fast 5-theme palette (0: Obsidian, 1: Liquid Glass, 2: Midnight Violet, 3: Emerald Carbon, 4: Titanium Amber)
-    property <string> theme-name: theme-id == 1 ? "Liquid Glass"
-        : (theme-id == 2 ? "Midnight Violet"
-            : (theme-id == 3 ? "Emerald Carbon"
-                : (theme-id == 4 ? "Titanium Amber" : "Obsidian")));
+    // Glossy GPU-fast 7-theme palette
+    // 0: Obsidian | 1: Pure Black | 2: Liquid Glass | 3: Smoked Frost | 4: Midnight Violet | 5: Emerald Carbon | 6: Titanium Amber
+    property <string> theme-name: theme-id == 1 ? "Pure Black"
+        : (theme-id == 2 ? "Liquid Glass"
+            : (theme-id == 3 ? "Smoked Frost"
+                : (theme-id == 4 ? "Midnight Violet"
+                    : (theme-id == 5 ? "Emerald Carbon"
+                        : (theme-id == 6 ? "Titanium Amber" : "Obsidian")))));
     property <brush> card-bg: theme-id == 1
-        ? @linear-gradient(180deg, #1E283CD6 0%, #101624D0 48%, #090D16DA 100%)
+        ? #000000
         : (theme-id == 2
-            ? @linear-gradient(180deg, #1D1636F8 0%, #110D22F8 46%, #080612FC 100%)
+            ? rgba(14, 18, 28, 0.32)
             : (theme-id == 3
-                ? @linear-gradient(180deg, #11221DF8 0%, #0A1512F8 46%, #050B09FC 100%)
+                ? rgba(16, 20, 30, 0.74)
                 : (theme-id == 4
-                    ? @linear-gradient(180deg, #221C16F8 0%, #15110DF8 46%, #0B0907FC 100%)
-                    : @linear-gradient(180deg, #171A24F8 0%, #0E1016F8 45%, #08090DFC 100%))));
-    property <color> card-border: theme-id == 1 ? #FFFFFF4A
-        : (theme-id == 2 ? #A78BFA48
-            : (theme-id == 3 ? #34D39944
-                : (theme-id == 4 ? #F59E0B44 : #FFFFFF24)));
-    property <color> rim-highlight: theme-id == 1 ? #FFFFFF7A
-        : (theme-id == 2 ? #C4B5FD6E
-            : (theme-id == 3 ? #6EE7B764
-                : (theme-id == 4 ? #FCD34D66 : #FFFFFF32)));
-    property <color> subcard-bg: theme-id == 1 ? #0F1624B8
-        : (theme-id == 2 ? #A78BFA0F
-            : (theme-id == 3 ? #10B9810F
-                : (theme-id == 4 ? #F59E0B0F : #FFFFFF0A)));
-    property <color> subcard-border: theme-id == 1 ? #FFFFFF30
-        : (theme-id == 2 ? #A78BFA2A
-            : (theme-id == 3 ? #34D39926
-                : (theme-id == 4 ? #F59E0B26 : #FFFFFF14)));
-    property <color> theme-accent: theme-id == 1 ? #7DD3FC
-        : (theme-id == 2 ? #C4B5FD
-            : (theme-id == 3 ? #6EE7B7
-                : (theme-id == 4 ? #FCD34D : #38BDF8)));
-    property <color> theme-accent-soft: theme-id == 1 ? #38BDF830
-        : (theme-id == 2 ? #8B5CF634
-            : (theme-id == 3 ? #10B98134
-                : (theme-id == 4 ? #F59E0B32 : #38BDF82C)));
-    property <color> theme-accent-border: theme-id == 1 ? #BAE6FD88
-        : (theme-id == 2 ? #C4B5FD88
-            : (theme-id == 3 ? #6EE7B788
-                : (theme-id == 4 ? #FCD34D88 : #7DD3FC77)));
-    property <color> theme-popover-bg: theme-id == 1 ? #0F172AF6
-        : (theme-id == 2 ? #141026FA
-            : (theme-id == 3 ? #0C1815FA
-                : (theme-id == 4 ? #181410FA : #121520FA)));
+                    ? @linear-gradient(180deg, #1D1636F8 0%, #110D22F8 46%, #080612FC 100%)
+                    : (theme-id == 5
+                        ? @linear-gradient(180deg, #11221DF8 0%, #0A1512F8 46%, #050B09FC 100%)
+                        : (theme-id == 6
+                            ? @linear-gradient(180deg, #221C16F8 0%, #15110DF8 46%, #0B0907FC 100%)
+                            : @linear-gradient(180deg, #06070BFA 0%, #090B10FA 48%, #0B0D12FC 100%))))));
+    property <color> card-border: theme-id == 1 ? #FFFFFF1A
+        : (theme-id == 2 ? rgba(255, 255, 255, 0.28)
+            : (theme-id == 3 ? rgba(255, 255, 255, 0.24)
+                : (theme-id == 4 ? #A78BFA48
+                    : (theme-id == 5 ? #34D39944
+                        : (theme-id == 6 ? #F59E0B44 : #FFFFFF20)))));
+    property <color> rim-highlight: theme-id == 1 ? #FFFFFF22
+        : (theme-id == 2 ? rgba(255, 255, 255, 0.48)
+            : (theme-id == 3 ? rgba(255, 255, 255, 0.38)
+                : (theme-id == 4 ? #C4B5FD6E
+                    : (theme-id == 5 ? #6EE7B764
+                        : (theme-id == 6 ? #FCD34D66 : #FFFFFF2E)))));
+    property <color> subcard-bg: theme-id == 1 ? #0B0D12
+        : (theme-id == 2 ? rgba(255, 255, 255, 0.08)
+            : (theme-id == 3 ? rgba(255, 255, 255, 0.07)
+                : (theme-id == 4 ? #A78BFA0F
+                    : (theme-id == 5 ? #10B9810F
+                        : (theme-id == 6 ? #F59E0B0F : #15171F)))));
+    property <color> subcard-border: theme-id == 1 ? #FFFFFF14
+        : (theme-id == 2 ? rgba(255, 255, 255, 0.16)
+            : (theme-id == 3 ? rgba(255, 255, 255, 0.14)
+                : (theme-id == 4 ? #A78BFA2A
+                    : (theme-id == 5 ? #34D39926
+                        : (theme-id == 6 ? #F59E0B26 : #FFFFFF14)))));
+    property <color> theme-accent: theme-id == 2 ? #7DD3FC
+        : (theme-id == 3 ? #93C5FD
+            : (theme-id == 4 ? #C4B5FD
+                : (theme-id == 5 ? #6EE7B7
+                    : (theme-id == 6 ? #FCD34D : #38BDF8))));
+    property <color> theme-accent-soft: theme-id == 2 ? #38BDF830
+        : (theme-id == 3 ? #38BDF82C
+            : (theme-id == 4 ? #8B5CF634
+                : (theme-id == 5 ? #10B98134
+                    : (theme-id == 6 ? #F59E0B32 : #38BDF82C))));
+    property <color> theme-accent-border: theme-id == 2 ? #BAE6FD88
+        : (theme-id == 3 ? #93C5FD7A
+            : (theme-id == 4 ? #C4B5FD88
+                : (theme-id == 5 ? #6EE7B788
+                    : (theme-id == 6 ? #FCD34D88 : #7DD3FC77))));
+    property <color> theme-popover-bg: theme-id == 1 ? #080A0EFA
+        : (theme-id == 2 ? #0E131FF0
+            : (theme-id == 3 ? #10141EF2
+                : (theme-id == 4 ? #141026FA
+                    : (theme-id == 5 ? #0C1815FA
+                        : (theme-id == 6 ? #181410FA : #0E1017FA)))));
 
     if is-notch-visible : notch-shell := Rectangle {
         width: parent.width;
@@ -784,44 +1248,47 @@ export component AppWindow inherits Window {
             }
         ]
 
-        // GPU-fast layered soft shadow (zero drop-shadow-blur texture cache churn!)
+        // GPU-fast layered soft shadow for opaque themes (hidden in Liquid Glass & Smoked Frost so CreateRoundRectRgn clips razor-sharp!)
         Rectangle {
+            visible: !root.is-glass-theme && root.theme-id != 3;
             x: notch-card.x - 6px;
             y: notch-card.y + (is-expanded ? 6px : 2px);
             width: notch-card.width + 12px;
             height: notch-card.height + (is-expanded ? 8px : 4px);
             border-radius: notch-card.border-radius + 6px;
-            background: is-glass-theme ? #0000001A : #00000024;
+            background: #00000024;
         }
         Rectangle {
+            visible: !root.is-glass-theme && root.theme-id != 3;
             x: notch-card.x - 3px;
             y: notch-card.y + (is-expanded ? 3px : 1px);
             width: notch-card.width + 6px;
             height: notch-card.height + (is-expanded ? 5px : 3px);
             border-radius: notch-card.border-radius + 3px;
-            background: is-glass-theme ? #0000002E : #0000003D;
+            background: #0000003D;
         }
         Rectangle {
+            visible: !root.is-glass-theme && root.theme-id != 3;
             x: notch-card.x - 1px;
             y: notch-card.y + 1px;
             width: notch-card.width + 2px;
             height: notch-card.height + 2px;
             border-radius: notch-card.border-radius + 1px;
-            background: is-glass-theme ? #00000044 : #00000055;
+            background: #00000055;
         }
 
         notch-card := Rectangle {
-            // Base dimensions: compact 268x42 pill centered inside 840x460 canvas
-            width: 268px;
-            height: 42px;
+            // Base dimensions: sleek compact 220x36 Dynamic Island pill centered inside 840x460 canvas
+            width: 220px;
+            height: 36px;
             x: (root.width - self.width) / 2;
             y: 4px;
-            border-radius: 21px;
-            background: card-bg;
+            border-radius: 18px;
+            background: root.is-glass-theme ? rgba(14, 18, 28, 0.32) : card-bg;
             border-width: root.timer-done-pulse ? 1.5px : ((!root.is-expanded && root.show-power-banner) ? 1.25px : 1px);
             border-color: (root.is-shelf-drop-hover && root.is-expanded) ? #38BDF8C0
                 : (root.timer-done-pulse ? #34D399CC
-                    : ((!root.is-expanded && root.show-charging-banner) ? #22C55ECC
+                    : ((!root.is-expanded && root.show-charging-banner) ? #34D399CC
                         : ((!root.is-expanded && root.show-low-bat-banner) ? #EF4444B8 : card-border)));
             clip: true;
 
@@ -830,11 +1297,11 @@ export component AppWindow inherits Window {
                 easing: ease-out;
             }
 
-            // Choreographed asymmetric morph & opacity:
-            // - Open: snappy spring-like 260ms bloom symmetrically left/right + downward to 820x440
-            // - Close: inner content fades out in first 140ms; outer shell glides shut over 420ms
-            //   (Win32 SetWindowRgn shrinks strictly afterward at 460ms)
-            // - Collapsed compact (268x42) <-> wide live-activity pill (348x46): 260ms smooth morph
+            // Choreographed asymmetric morph & opacity (snappy 60 FPS curves):
+            // - Open: 240ms cubic-bezier(0.22, 1.0, 0.36, 1.0)
+            // - Close: inner content fades out in 110ms; outer shell glides shut over 320ms
+            //   (Win32 SetWindowRgn shrinks strictly afterward at ~350ms)
+            // - Collapsed compact (220x36) <-> wide live-activity pill (348x46): 240ms smooth morph
             states [
                 expanded when root.is-expanded : {
                     notch-card.width: 820px;
@@ -843,14 +1310,14 @@ export component AppWindow inherits Window {
                     expanded-layer.opacity: 1.0;
                     pill-layer.opacity: 0.0;
                     in {
-                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-                        animate pill-layer.opacity { duration: 55ms; easing: ease-out; }
-                        animate expanded-layer.opacity { delay: 40ms; duration: 170ms; easing: ease-out; }
+                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                        animate pill-layer.opacity { duration: 50ms; easing: ease-out; }
+                        animate expanded-layer.opacity { delay: 30ms; duration: 160ms; easing: ease-out; }
                     }
                     out {
-                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 420ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-                        animate expanded-layer.opacity { duration: 140ms; easing: ease-out; }
-                        animate pill-layer.opacity { delay: 260ms; duration: 150ms; easing: ease-out; }
+                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                        animate expanded-layer.opacity { duration: 110ms; easing: ease-out; }
+                        animate pill-layer.opacity { delay: 180ms; duration: 140ms; easing: ease-out; }
                     }
                 }
                 pill-wide when !root.is-expanded && root.pill-live-wide : {
@@ -858,13 +1325,45 @@ export component AppWindow inherits Window {
                     notch-card.height: 46px;
                     notch-card.border-radius: 23px;
                     in {
-                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                     }
                     out {
-                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                        animate notch-card.width, notch-card.height, notch-card.border-radius { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                     }
                 }
             ]
+
+            // True Rounded-Clipped Liquid Glass live backdrop (3-pass Gaussian-like GDI blur, zero pixel warping)
+            if root.is-glass-theme && root.has-glass-backdrop : Image {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                source: root.glass-backdrop;
+                image-fit: fill;
+            }
+
+            // Crisp Liquid Glass tint wash + subtle GPU-anti-aliased bevel strictly inside rounded shell
+            if root.is-glass-theme : Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-radius: parent.border-radius;
+                background: rgba(14, 18, 28, 0.30);
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.22);
+            }
+
+            // Subtle inner glass bevel highlight ring (purely GPU-anti-aliased)
+            if root.is-glass-theme : Rectangle {
+                x: 1px;
+                y: 1px;
+                width: max(0px, parent.width - 2px);
+                height: max(0px, parent.height - 2px);
+                border-radius: max(0px, parent.border-radius - 1px);
+                background: transparent;
+                border-width: 1px;
+                border-color: @linear-gradient(180deg, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.08) 45%, rgba(255, 255, 255, 0.03) 78%, rgba(255, 255, 255, 0.16) 100%);
+            }
 
             // Subtle upper glossy glass sheen (fast vertical linear gradient, zero blur!)
             Rectangle {
@@ -873,19 +1372,19 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: root.is-expanded ? 42px : 18px;
                 background: is-glass-theme
-                    ? @linear-gradient(180deg, #FFFFFF1F 0%, #FFFFFF08 55%, transparent 100%)
+                    ? @linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.04) 55%, transparent 100%)
                     : @linear-gradient(180deg, #FFFFFF12 0%, #FFFFFF04 55%, transparent 100%);
             }
 
-            // Diagonal reflection accent in Glass Mode
+            // Subtle frosted liquid glass diagonal specular sheen in Glass Mode
             if is-glass-theme : Rectangle {
                 width: parent.width;
                 height: parent.height;
                 border-radius: parent.border-radius;
-                background: @linear-gradient(135deg, #FFFFFF14 0%, #FFFFFF05 34%, transparent 62%, #7DD3FC0E 100%);
+                background: @linear-gradient(160deg, #FFFFFF14 0%, #FFFFFF04 30%, #070B1218 70%, #04070D28 100%);
             }
 
-            // Razor-sharp top-edge inner specular highlight strip
+            // Crisp 1px top-edge inner specular highlight strip
             Rectangle {
                 x: parent.border-radius * 0.45;
                 y: 0.5px;
@@ -894,26 +1393,70 @@ export component AppWindow inherits Window {
                 background: @linear-gradient(90deg, transparent 0%, rim-highlight 24%, rim-highlight 76%, transparent 100%);
             }
 
-            // Subtle ambient glow inside the expanded card matching active tab & theme
+            // Live Album-Art Ambient Color Bleed (silky multi-stop wash across Media tab background)
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                border-radius: parent.border-radius;
+                opacity: (root.active-tab == 0 && root.has-artwork) ? expanded-layer.opacity : 0.0;
+                visible: self.opacity > 0.01;
+                animate opacity { duration: 380ms; easing: ease-out; }
+                background: @linear-gradient(125deg,
+                    root.bleed-primary.transparentize(0.50) 0%,
+                    root.bleed-secondary.transparentize(0.55) 48%,
+                    #090C1478 100%);
+
+                // Left hero glow behind album artwork
+                Rectangle {
+                    x: -60px;
+                    y: -30px;
+                    width: 440px;
+                    height: 440px;
+                    border-radius: 220px;
+                    background: @radial-gradient(circle, root.bleed-primary.transparentize(0.48) 0%, root.bleed-primary.transparentize(0.84) 48%, transparent 74%);
+                }
+
+                // Right complementary depth glow
+                Rectangle {
+                    x: parent.width - 420px;
+                    y: 40px;
+                    width: 480px;
+                    height: 440px;
+                    border-radius: 220px;
+                    background: @radial-gradient(circle, root.bleed-secondary.transparentize(0.46) 0%, root.bleed-secondary.transparentize(0.85) 50%, transparent 74%);
+                }
+
+                // Subtle dark contrast vignette so crisp white typography stays 100% legible over bright covers
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: parent.border-radius;
+                    background: @linear-gradient(180deg, #070A1228 0%, #070A1244 65%, #06080E68 100%);
+                }
+            }
+
+            // Subtle ambient glow inside the expanded card matching active tab & theme (when no Media art bleed)
             Rectangle {
                 x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : (active-tab == 1 ? parent.width / 2 - 190px : parent.width - 280px));
                 y: parent.height - 280px;
                 width: 360px;
                 height: 360px;
                 border-radius: 180px;
-                opacity: expanded-layer.opacity;
+                opacity: (active-tab == 0 && root.has-artwork) ? 0.0 : expanded-layer.opacity;
                 visible: self.opacity > 0.01;
-                background: theme-id == 2
+                background: theme-id == 4
                     ? @radial-gradient(circle, #8B5CF62A 0%, #C084FC14 44%, transparent 74%)
-                    : (theme-id == 3
+                    : (theme-id == 5
                         ? @radial-gradient(circle, #10B98128 0%, #34D39912 44%, transparent 74%)
-                        : (theme-id == 4
+                        : (theme-id == 6
                             ? @radial-gradient(circle, #F59E0B26 0%, #FBBF2412 44%, transparent 74%)
                             : (active-tab == 0
                                 ? @radial-gradient(circle, #38BDF824 0%, #818CF812 42%, transparent 74%)
                                 : (active-tab == 1
-                                    ? @radial-gradient(circle, #38BDF822 0%, #60A5FA14 44%, transparent 74%)
-                                    : @radial-gradient(circle, #38BDF81A 0%, #818CF80E 45%, transparent 74%)))));
+                                    ? @radial-gradient(circle, #38BDF81C 0%, #60A5FA10 44%, transparent 74%)
+                                    : @radial-gradient(circle, #38BDF816 0%, #818CF80C 45%, transparent 74%)))));
             }
 
             if active-tab == 3 : Rectangle {
@@ -928,11 +1471,11 @@ export component AppWindow inherits Window {
             }
 
             // =====================================================
-            // 1. COLLAPSED PILL LAYER (268x42 compact <-> 348x46 wide)
+            // 1. COLLAPSED PILL LAYER (220x36 compact <-> 348x46 wide)
             // =====================================================
             pill-layer := Rectangle {
-                width: root.pill-live-wide ? 348px : 268px;
-                height: root.pill-live-wide ? 46px : 42px;
+                width: root.pill-live-wide ? 348px : 220px;
+                height: root.pill-live-wide ? 46px : 36px;
                 x: (parent.width - self.width) / 2;
                 y: 0px;
                 opacity: 1.0;
@@ -955,7 +1498,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // (A) Normal compact collapsed pill content (256x40) — delays fade-in until banner finishes fading out
+                // (A) Normal compact collapsed pill content (216x36) — delays fade-in until banner finishes fading out
                 normal-pill := Rectangle {
                     width: parent.width;
                     height: parent.height;
@@ -974,74 +1517,64 @@ export component AppWindow inherits Window {
                         }
                     ]
 
-                    // (A1) Idle (no music playing): centered Clock + subtle separator + Battery % + active dots
+                    // (A1) Idle (no music playing): sleek centered Clock + hairline divider + minimal Battery % + micro-dots
                     if !root.is-playing : HorizontalLayout {
                         width: parent.width;
                         height: parent.height;
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        spacing: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 9px;
                         alignment: center;
 
                         // Active status micro-dots on left (only rendered when active)
                         if root.mic-active || root.battery-low || root.share-active || root.wifi-disconnected-dot || root.bt-audio-connected : HorizontalLayout {
-                            spacing: 5px;
+                            spacing: 4px;
                             alignment: center;
 
                             if root.mic-active : Rectangle {
-                                width: 7px;
-                                height: 7px;
+                                width: 6px;
+                                height: 6px;
                                 y: (parent.height - self.height) / 2;
-                                border-radius: 3.5px;
+                                border-radius: 3px;
                                 background: #FF8A00;
-                                border-width: 1px;
-                                border-color: #FFD08A99;
                             }
 
                             if root.battery-low : Rectangle {
-                                width: 7px;
-                                height: 7px;
+                                width: 6px;
+                                height: 6px;
                                 y: (parent.height - self.height) / 2;
-                                border-radius: 3.5px;
-                                background: #FF4D4D;
-                                border-width: 1px;
-                                border-color: #FCA5A599;
+                                border-radius: 3px;
+                                background: #F87171;
                             }
 
                             if root.share-active : Rectangle {
-                                width: 7px;
-                                height: 7px;
+                                width: 6px;
+                                height: 6px;
                                 y: (parent.height - self.height) / 2;
-                                border-radius: 3.5px;
+                                border-radius: 3px;
                                 background: #38BDF8;
-                                border-width: 1px;
-                                border-color: #BAE6FD99;
                             }
 
                             if root.wifi-disconnected-dot : Rectangle {
-                                width: 6px;
-                                height: 6px;
+                                width: 5px;
+                                height: 5px;
                                 y: (parent.height - self.height) / 2;
-                                border-radius: 3px;
-                                background: #D97706D8;
-                                border-width: 1px;
-                                border-color: #FCD34D66;
+                                border-radius: 2.5px;
+                                background: #FBBF24CC;
                             }
 
                             if root.bt-audio-connected : Rectangle {
-                                width: 6px;
-                                height: 6px;
+                                width: 5px;
+                                height: 5px;
                                 y: (parent.height - self.height) / 2;
-                                border-radius: 3px;
-                                background: #60A5FAD8;
-                                border-width: 1px;
-                                border-color: #BFDBFE77;
+                                border-radius: 2.5px;
+                                background: #60A5FACC;
                             }
                         }
 
                         Text {
                             text: root.clock-text;
-                            font-size: 13.5px;
+                            font-size: 12.5px;
                             font-weight: 600;
                             color: #F8FAFC;
                             vertical-alignment: center;
@@ -1049,9 +1582,9 @@ export component AppWindow inherits Window {
 
                         if root.has-battery : Rectangle {
                             width: 1px;
-                            height: 13px;
+                            height: 12px;
                             y: (parent.height - self.height) / 2;
-                            background: #FFFFFF2E;
+                            background: #FFFFFF26;
                         }
 
                         if root.has-battery : PillBatteryIcon {
@@ -1061,28 +1594,29 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // (A2) Music playing: compact Album Art + animated waveform left, live Clock right
-                    if root.is-playing : HorizontalLayout {
+                    // (A2) Music playing: crisp 22x22 mini album art left, live Clock centered, album-art tinted audio bars right
+                    if root.is-playing : Rectangle {
                         width: parent.width;
                         height: parent.height;
-                        padding-left: 10px;
-                        padding-right: 16px;
-                        alignment: space-between;
 
+                        // Left: rounded 22x22 mini album art + optional micro status dot
                         HorizontalLayout {
-                            spacing: 9px;
+                            x: 10px;
+                            y: 0px;
+                            height: parent.height;
+                            spacing: 6px;
                             alignment: start;
 
                             Rectangle {
-                                width: 24px;
+                                width: 22px;
                                 height: parent.height;
 
                                 AlbumArtwork {
                                     x: 0px;
-                                    y: (parent.height - 24px) / 2;
-                                    width: 24px;
-                                    height: 24px;
-                                    border-radius: 7px;
+                                    y: (parent.height - 22px) / 2;
+                                    width: 22px;
+                                    height: 22px;
+                                    border-radius: 6px;
                                     track-index: root.track-index;
                                     artwork: root.track-artwork;
                                     has-artwork: root.has-artwork;
@@ -1090,100 +1624,51 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // 5 animated waveform bars
-                            HorizontalLayout {
-                                width: 22px;
-                                height: parent.height;
-                                spacing: 2.5px;
-                                alignment: start;
+                            if root.mic-active : Rectangle {
+                                width: 5.5px;
+                                height: 5.5px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2.75px;
+                                background: #FF8A00;
+                            }
 
-                                for bar-h in [root.wave-h0, root.wave-h1, root.wave-h2, root.wave-h3, root.wave-h4] : Rectangle {
-                                    width: 2.2px;
-                                    height: bar-h * 1px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 1.1px;
-                                    opacity: 0.95;
-                                    background: @linear-gradient(180deg, #7DD3FC 0%, #A5B4FC 100%);
-                                }
+                            if root.share-active : Rectangle {
+                                width: 5.5px;
+                                height: 5.5px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2.75px;
+                                background: #38BDF8;
                             }
                         }
 
+                        // Center: optically centered live clock
+                        Text {
+                            x: (parent.width - self.preferred-width) / 2;
+                            y: 0px;
+                            height: parent.height;
+                            text: root.clock-text;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            color: #F8FAFC;
+                            vertical-alignment: center;
+                        }
+
+                        // Right: 5 subtle animated audio bars tinted to the live album-art accent color
                         HorizontalLayout {
-                            spacing: 8px;
+                            x: parent.width - 12px - 22px;
+                            y: 0px;
+                            width: 22px;
+                            height: parent.height;
+                            spacing: 2.4px;
                             alignment: end;
 
-                            if root.mic-active || root.battery-low || root.battery-saver-on || root.share-active || root.wifi-disconnected-dot || root.bt-audio-connected : HorizontalLayout {
-                                spacing: 5px;
-                                alignment: center;
-
-                                if root.mic-active : Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 3px;
-                                    background: #FF8A00;
-                                }
-
-                                if root.battery-low : Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 3px;
-                                    background: #FF4D4D;
-                                }
-
-                                if root.battery-saver-on : Rectangle {
-                                    width: 10px;
-                                    height: 10px;
-                                    y: (parent.height - self.height) / 2;
-
-                                    Path {
-                                        width: 10px;
-                                        height: 10px;
-                                        viewbox-x: 0;
-                                        viewbox-y: 0;
-                                        viewbox-width: 24;
-                                        viewbox-height: 24;
-                                        commands: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12";
-                                        fill: #22C55E55;
-                                        stroke: #4ADE80;
-                                        stroke-width: 2.3px;
-                                        stroke-line-cap: round;
-                                        stroke-line-join: round;
-                                    }
-                                }
-
-                                if root.share-active : Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 3px;
-                                    background: #38BDF8;
-                                }
-
-                                if root.wifi-disconnected-dot : Rectangle {
-                                    width: 5.5px;
-                                    height: 5.5px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 2.75px;
-                                    background: #D97706D8;
-                                }
-
-                                if root.bt-audio-connected : Rectangle {
-                                    width: 5.5px;
-                                    height: 5.5px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 2.75px;
-                                    background: #60A5FAD8;
-                                }
-                            }
-
-                            Text {
-                                text: root.clock-text;
-                                font-size: 13px;
-                                font-weight: 600;
-                                color: #F8FAFC;
-                                vertical-alignment: center;
+                            for bar-h in [root.wave-h0, root.wave-h1, root.wave-h2, root.wave-h3, root.wave-h4] : Rectangle {
+                                width: 2.2px;
+                                height: clamp(bar-h, 3.0, 14.0) * 1px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 1.1px;
+                                opacity: 0.94;
+                                background: @linear-gradient(180deg, root.bleed-primary 0%, root.bleed-secondary 100%);
                             }
                         }
                     }
@@ -1587,95 +2072,127 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Header bar: 6 sleek pill tabs left + ONLY 3 circular icon buttons right
+                // Header bar: centered compact monochrome 6-icon tab switcher + ONLY 3 circular icon buttons right
                 Rectangle {
                     x: 24px;
                     y: 14px;
                     width: 772px;
                     height: 38px;
 
-                    // Left: 6-tab switcher with sliding glossy highlight pill
+                    // Center: Compact NotchPixel-style icon-only 6-tab switcher with sliding frosted capsule pill
                     Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: 566px;
-                        height: 38px;
-                        border-radius: 13px;
-                        background: is-glass-theme ? #0E1524A0 : #FFFFFF0A;
+                        x: (parent.width - self.width) / 2;
+                        y: 1px;
+                        width: 249px;
+                        height: 36px;
+                        border-radius: 18px;
+                        background: is-glass-theme ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.05);
                         border-width: 1px;
-                        border-color: is-glass-theme ? #FFFFFF22 : #FFFFFF10;
+                        border-color: is-glass-theme ? rgba(255, 255, 255, 0.18) : rgba(255, 255, 255, 0.10);
 
-                        // Sliding glossy indicator pill
+                        // Sliding frosted capsule highlight behind the active icon
                         Rectangle {
-                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 93px : (active-tab == 2 ? 197px : (active-tab == 3 ? 285px : (active-tab == 4 ? 371px : 457px))));
+                            x: 3px + active-tab * 41px;
                             y: 3px;
-                            width: active-tab == 0 ? 86px : (active-tab == 1 ? 100px : (active-tab == 2 ? 84px : (active-tab == 3 ? 82px : (active-tab == 4 ? 82px : 106px))));
-                            height: 32px;
-                            border-radius: 10px;
-                            background: theme-id >= 2
-                                ? @linear-gradient(180deg, root.theme-accent-soft 0%, #FFFFFF14 100%)
-                                : @linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF14 100%);
+                            width: 38px;
+                            height: 30px;
+                            border-radius: 15px;
+                            background: theme-id >= 4
+                                ? @linear-gradient(180deg, root.theme-accent-soft 0%, #FFFFFF1A 100%)
+                                : (is-glass-theme
+                                    ? @linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.12) 100%)
+                                    : @linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.09) 100%));
                             border-width: 1px;
-                            border-color: theme-id >= 2 ? root.theme-accent-border : #FFFFFF30;
+                            border-color: theme-id >= 4 ? root.theme-accent-border : (is-glass-theme ? rgba(255, 255, 255, 0.32) : rgba(255, 255, 255, 0.22));
 
-                            animate x, width {
-                                duration: 240ms;
+                            animate x {
+                                duration: 220ms;
                                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
                             }
                         }
 
+                        // 0: Media (Music Note)
                         TabButton {
                             x: 3px;
                             y: 3px;
-                            width: 86px;
+                            tip-id: 100;
                             label: "Media";
                             active: active-tab == 0;
+                            border-radius: 15px;
                             icon-commands: "M9 18V5l12-2v13 M3 18 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0 M15 16 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
                             clicked => { active-tab = 0; root.tab-changed(0); }
                         }
+                        // 1: Control Center (Sliders)
                         TabButton {
-                            x: 93px;
+                            x: 44px;
                             y: 3px;
-                            width: 100px;
-                            label: "Connect";
+                            tip-id: 101;
+                            label: "Control Center";
                             active: active-tab == 1;
-                            icon-commands: "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
+                            border-radius: 15px;
+                            icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
                             clicked => { active-tab = 1; root.tab-changed(1); }
                         }
+                        // 2: Tools (Sparkles)
                         TabButton {
-                            x: 197px;
+                            x: 85px;
                             y: 3px;
-                            width: 84px;
+                            tip-id: 102;
                             label: "Tools";
                             active: active-tab == 2;
-                            icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
+                            border-radius: 15px;
+                            icon-commands: "M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z M5 3v4 M3 5h4 M19 17v4 M17 19h4";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
                             clicked => { active-tab = 2; root.tab-changed(2); }
                         }
+                        // 3: Stats (Activity Bars)
                         TabButton {
-                            x: 285px;
+                            x: 126px;
                             y: 3px;
-                            width: 82px;
+                            tip-id: 103;
                             label: "Stats";
                             active: active-tab == 3;
-                            icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
+                            border-radius: 15px;
+                            icon-commands: "M18 20V10 M12 20V4 M6 20v-6";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
                             clicked => { active-tab = 3; root.tab-changed(3); }
                         }
+                        // 4: Shelf (Folder/Tray)
                         TabButton {
-                            x: 371px;
+                            x: 167px;
                             y: 3px;
-                            width: 82px;
+                            tip-id: 104;
                             label: "Shelf";
                             active: active-tab == 4;
+                            border-radius: 15px;
                             icon-commands: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
                             clicked => { active-tab = 4; root.tab-changed(4); }
                         }
+                        // 5: Clipboard
                         TabButton {
-                            x: 457px;
+                            x: 208px;
                             y: 3px;
-                            width: 106px;
+                            tip-id: 105;
                             label: "Clipboard";
                             active: active-tab == 5;
+                            border-radius: 15px;
                             icon-commands: "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
                             clicked => { active-tab = 5; root.tab-changed(5); }
                         }
                     }
@@ -1689,6 +2206,7 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         alignment: end;
 
+                        // Right-side 3 header icon buttons styling in glass mode matches frosted sub-cards
                         // 1. Battery Saver button
                         Rectangle {
                             width: 34px;
@@ -1697,7 +2215,7 @@ export component AppWindow inherits Window {
                             background: bat-btn-ta.pressed ? root.theme-accent-soft
                                 : (root.battery-popover-open ? root.theme-accent-soft
                                     : (root.battery-saver-on ? #10B98126
-                                        : (bat-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A))));
+                                        : (bat-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0A))));
                             border-width: 1px;
                             border-color: root.battery-popover-open ? root.theme-accent-border
                                 : (root.battery-low ? #F8717188
@@ -1777,7 +2295,7 @@ export component AppWindow inherits Window {
                             border-radius: 17px;
                             background: power-btn-ta.pressed ? root.theme-accent-soft
                                 : (root.power-popover-open ? root.theme-accent-soft
-                                    : (power-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? #0E1524A0 : #FFFFFF0A)));
+                                    : (power-btn-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0A)));
                             border-width: 1px;
                             border-color: root.power-popover-open ? root.theme-accent-border
                                 : (power-btn-ta.has-hover ? #FFFFFF33 : #FFFFFF16);
@@ -1828,7 +2346,7 @@ export component AppWindow inherits Window {
                             width: 34px;
                             height: 34px;
                             border-radius: 17px;
-                            background: col-ta.pressed ? #FFFFFF28 : (col-ta.has-hover ? #FFFFFF1E : (is-glass-theme ? #0E1524A0 : #FFFFFF0A));
+                            background: col-ta.pressed ? #FFFFFF28 : (col-ta.has-hover ? #FFFFFF1E : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0A));
                             border-width: 1px;
                             border-color: col-ta.has-hover ? #FFFFFF33 : #FFFFFF14;
                             animate background, border-color { duration: 140ms; easing: ease-out; }
@@ -1910,30 +2428,61 @@ export component AppWindow inherits Window {
                                     height: 104px;
                                     y: 2px;
 
-                                    // Fast layered ambient halo (zero blur!)
+                                    // Fast layered ambient halo tinted to live album-art dominant color
                                     Rectangle {
-                                        x: -4px;
-                                        y: -2px;
-                                        width: 112px;
-                                        height: 112px;
+                                        x: -6px;
+                                        y: -4px;
+                                        width: 116px;
+                                        height: 116px;
                                         border-radius: 22px;
-                                        opacity: is-playing ? 0.55 : 0.22;
-                                        background: track-index == 0
-                                            ? @radial-gradient(circle, #38BDF848 0%, transparent 72%)
-                                            : (track-index == 1
-                                                ? @radial-gradient(circle, #8B5CF648 0%, transparent 72%)
-                                                : @radial-gradient(circle, #2DD4BF48 0%, transparent 72%));
-                                        animate opacity { duration: 240ms; }
+                                        opacity: is-playing ? 0.65 : 0.28;
+                                        background: @radial-gradient(circle, root.bleed-primary.transparentize(0.55) 0%, transparent 72%);
+                                        animate opacity { duration: 260ms; }
                                     }
 
                                     AlbumArtwork {
                                         width: 104px;
                                         height: 104px;
-                                        border-radius: 18px;
+                                        border-radius: 16px;
                                         track-index: root.track-index;
                                         artwork: root.track-artwork;
                                         has-artwork: root.has-artwork;
                                         mini: false;
+                                    }
+
+                                    // Small floating source-app badge tucked at bottom-right corner of album art
+                                    if root.has-media-session && root.media-source != "" : Rectangle {
+                                        x: parent.width - self.width + 6px;
+                                        y: parent.height - self.height + 5px;
+                                        width: max(24px, src-badge-txt.preferred-width + 16px);
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: #0B0E16E0;
+                                        border-width: 1px;
+                                        border-color: root.has-artwork ? root.bleed-primary.transparentize(0.35) : #FFFFFF38;
+
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: 4px;
+                                            alignment: center;
+
+                                            Rectangle {
+                                                width: 5px;
+                                                height: 5px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 2.5px;
+                                                background: root.is-playing ? root.bleed-primary : #94A3B8;
+                                            }
+
+                                            src-badge-txt := Text {
+                                                text: root.media-source;
+                                                font-size: 9.5px;
+                                                font-weight: 600;
+                                                color: #F1F5F9;
+                                                vertical-alignment: center;
+                                            }
+                                        }
                                     }
                                 }
 
@@ -2048,7 +2597,7 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Middle: Full-width spacious scrub bar + timestamps
+                            // Middle: Animated wavy squiggly scrub bar + elapsed / remaining timestamps
                             VerticalLayout {
                                 spacing: 7px;
 
@@ -2062,15 +2611,23 @@ export component AppWindow inherits Window {
                                     property <int> hover-rem: Math.mod(hover-secs, 60);
                                     property <string> hover-time-str:
                                         hover-mins + ":" + (hover-rem < 10 ? "0" : "") + hover-rem;
+                                    property <int> hover-left-secs: max(0, root.track-total-secs - hover-secs);
+                                    property <int> hover-left-mins: Math.floor(hover-left-secs / 60);
+                                    property <int> hover-left-rem: Math.mod(hover-left-secs, 60);
+                                    property <string> hover-remaining-str:
+                                        "-" + hover-left-mins + ":" + (hover-left-rem < 10 ? "0" : "") + hover-left-rem;
+                                    property <length> head-x: parent.width * self.display-pct;
 
                                     enabled: root.is-expanded && root.has-media-session && root.track-total-secs > 0;
-                                    height: 24px;
+                                    height: 26px;
                                     mouse-cursor: pointer;
                                     pointer-event(ev) => {
                                         if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                                             self.scrubbing = true;
+                                            root.media-scrub-drag-active(true);
                                         } else if (self.scrubbing && (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel)) {
                                             self.scrubbing = false;
+                                            root.media-scrub-drag-active(false);
                                             if (ev.kind == PointerEventKind.up) {
                                                 root.seek-progress(clamp(self.mouse-x / max(self.width, 1px), 0.0, 0.995));
                                             }
@@ -2086,64 +2643,78 @@ export component AppWindow inherits Window {
                                         border-radius: 7px;
                                         background: @linear-gradient(180deg, #1E293BF5 0%, #0B1120F8 100%);
                                         border-width: 1px;
-                                        border-color: #7DD3FC77;
+                                        border-color: root.has-artwork ? root.bleed-primary.transparentize(0.35) : #7DD3FC77;
 
                                         Text {
                                             text: prog-ta.hover-time-str;
                                             font-size: 11px;
                                             font-weight: 600;
-                                            color: #E0F2FE;
+                                            color: #F8FAFC;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                         }
                                     }
 
+                                    // Remaining translucent track (right of playhead)
                                     Rectangle {
+                                        x: min(parent.width, prog-ta.head-x + 3px);
                                         y: (parent.height - self.height) / 2;
-                                        width: parent.width;
-                                        height: prog-ta.is-active ? 8px : 5px;
-                                        border-radius: self.height / 2;
-                                        background: prog-ta.is-active ? #FFFFFF2A : #FFFFFF1C;
-                                        animate height, background { duration: 140ms; easing: ease-out; }
+                                        width: max(0px, parent.width - self.x);
+                                        height: 3px;
+                                        border-radius: 1.5px;
+                                        background: prog-ta.is-active ? #FFFFFF38 : #FFFFFF2A;
+                                        animate background { duration: 140ms; easing: ease-out; }
+                                    }
 
-                                        if prog-ta.is-active : Rectangle {
-                                            x: 0px;
-                                            y: 0px;
-                                            width: parent.width * prog-ta.hover-ratio;
-                                            height: parent.height;
-                                            border-radius: parent.border-radius;
-                                            background: #FFFFFF28;
-                                        }
+                                    // Elapsed wavy squiggly sine-wave line (smoothly ripples while playing, flattens when paused)
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: max(0px, prog-ta.head-x - 2px);
+                                        height: parent.height;
+                                        clip: true;
 
+                                        // Soft flat fallback line fading in cleanly when paused so wave flattens seamlessly
                                         Rectangle {
                                             x: 0px;
-                                            y: 0px;
-                                            width: parent.width * prog-ta.display-pct;
-                                            height: parent.height;
-                                            border-radius: parent.border-radius;
-                                            background: @linear-gradient(90deg, #38BDF8 0%, #60A5FA 52%, #818CF8 100%);
-
-                                            Rectangle {
-                                                x: 2px;
-                                                y: 0.75px;
-                                                width: max(parent.width - 4px, 0px);
-                                                height: 1.25px;
-                                                background: #FFFFFF66;
-                                            }
+                                            y: (parent.height - 3.2px) / 2;
+                                            width: parent.width;
+                                            height: 3.2px;
+                                            border-radius: 1.6px;
+                                            opacity: 1.0 - root.media-wave-amp;
+                                            background: root.has-artwork ? root.bleed-primary.brighter(0.28) : #7DD3FC;
                                         }
 
-                                        Rectangle {
-                                            property <length> thumb-size: prog-ta.is-active ? 16px : 0px;
-                                            x: clamp(parent.width * prog-ta.display-pct, 8px, parent.width - 8px) - self.width / 2;
+                                        // Animated cubic/quadratic sine wave path (period = 28px, 30 periods = 840px)
+                                        Path {
+                                            x: -root.media-wave-shift * 1px;
                                             y: (parent.height - self.height) / 2;
-                                            width: thumb-size;
-                                            height: thumb-size;
-                                            border-radius: self.width / 2;
-                                            background: @radial-gradient(circle, #FFFFFF 0%, #E0F2FE 72%, #7DD3FC 100%);
-                                            border-width: prog-ta.is-active ? 1.5px : 0px;
-                                            border-color: #38BDF8CC;
-                                            animate width, height { duration: 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                                            width: 840px;
+                                            height: 11px * root.media-wave-amp + 0.5px;
+                                            opacity: clamp(root.media-wave-amp * 1.15, 0.0, 1.0);
+                                            viewbox-x: 0;
+                                            viewbox-y: -6;
+                                            viewbox-width: 840;
+                                            viewbox-height: 12;
+                                            fill: transparent;
+                                            stroke: root.has-artwork ? root.bleed-primary.brighter(0.32) : #FFFFFFF0;
+                                            stroke-width: prog-ta.is-active ? 3px : 2.6px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                            commands: "M 0 0 Q 7 -5.5 14 0 Q 21 5.5 28 0 Q 35 -5.5 42 0 Q 49 5.5 56 0 Q 63 -5.5 70 0 Q 77 5.5 84 0 Q 91 -5.5 98 0 Q 105 5.5 112 0 Q 119 -5.5 126 0 Q 133 5.5 140 0 Q 147 -5.5 154 0 Q 161 5.5 168 0 Q 175 -5.5 182 0 Q 189 5.5 196 0 Q 203 -5.5 210 0 Q 217 5.5 224 0 Q 231 -5.5 238 0 Q 245 5.5 252 0 Q 259 -5.5 266 0 Q 273 5.5 280 0 Q 287 -5.5 294 0 Q 301 5.5 308 0 Q 315 -5.5 322 0 Q 329 5.5 336 0 Q 343 -5.5 350 0 Q 357 5.5 364 0 Q 371 -5.5 378 0 Q 385 5.5 392 0 Q 399 -5.5 406 0 Q 413 5.5 420 0 Q 427 -5.5 434 0 Q 441 5.5 448 0 Q 455 -5.5 462 0 Q 469 5.5 476 0 Q 483 -5.5 490 0 Q 497 5.5 504 0 Q 511 -5.5 518 0 Q 525 5.5 532 0 Q 539 -5.5 546 0 Q 553 5.5 560 0 Q 567 -5.5 574 0 Q 581 5.5 588 0 Q 595 -5.5 602 0 Q 609 5.5 616 0 Q 623 -5.5 630 0 Q 637 5.5 644 0 Q 651 -5.5 658 0 Q 665 5.5 672 0 Q 679 -5.5 686 0 Q 693 5.5 700 0 Q 707 -5.5 714 0 Q 721 5.5 728 0 Q 735 -5.5 742 0 Q 749 5.5 756 0 Q 763 -5.5 770 0 Q 777 5.5 784 0 Q 791 -5.5 798 0 Q 805 5.5 812 0 Q 819 -5.5 826 0 Q 833 5.5 840 0";
                                         }
+                                    }
+
+                                    // Crisp vertical pill playhead indicator
+                                    Rectangle {
+                                        visible: root.has-media-session;
+                                        x: clamp(prog-ta.head-x, 2px, parent.width - 2px) - self.width / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: prog-ta.is-active ? 4.5px : 3.5px;
+                                        height: prog-ta.is-active ? 19px : 14px;
+                                        border-radius: self.width / 2;
+                                        background: #FFFFFF;
+                                        animate width, height { duration: 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                                     }
                                 }
 
@@ -2154,14 +2725,14 @@ export component AppWindow inherits Window {
                                         font-family: "Consolas";
                                         font-size: 12px;
                                         font-weight: 600;
-                                        color: #FFFFFF90;
+                                        color: #FFFFFFA8;
                                     }
                                     Text {
-                                        text: root.total-time;
+                                        text: prog-ta.scrubbing ? prog-ta.hover-remaining-str : root.remaining-time;
                                         font-family: "Consolas";
                                         font-size: 12px;
                                         font-weight: 600;
-                                        color: #FFFFFF90;
+                                        color: #FFFFFFA8;
                                     }
                                 }
                             }
@@ -2210,11 +2781,11 @@ export component AppWindow inherits Window {
                                         viewbox-width: 24;
                                         viewbox-height: 24;
                                         commands: "M6 6h2v12H6zm3.5 6 8.5 6V6z";
-                                        fill: prev-ta.has-hover ? #FFFFFF : #FFFFFFCC;
+                                        fill: prev-ta.has-hover ? #FFFFFF : #E5E7EB;
                                     }
                                 }
 
-                                // Play / Pause Circle (52px -> 56px hover, fast glossy gradient)
+                                // Play / Pause Circle (NotchPixel crisp white circular primary button)
                                 Rectangle {
                                     width: 58px;
                                     height: 58px;
@@ -2226,12 +2797,10 @@ export component AppWindow inherits Window {
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
                                         border-radius: self.width / 2;
-                                        background: play-ta.has-hover
-                                            ? @linear-gradient(180deg, #FFFFFF3E 0%, #38BDF82A 100%)
-                                            : @linear-gradient(180deg, #FFFFFF2C 0%, #FFFFFF16 100%);
-                                        border-width: 1.25px;
-                                        border-color: play-ta.has-hover ? #7DD3FC88 : #FFFFFF38;
-                                        animate width, height, background, border-color { duration: 140ms; easing: ease-out; }
+                                        background: play-ta.has-hover ? #FFFFFF : #F4F5F7;
+                                        border-width: 1px;
+                                        border-color: #FFFFFF;
+                                        animate width, height, background { duration: 140ms; easing: ease-out; }
                                     }
 
                                     play-ta := TouchArea {
@@ -2259,7 +2828,7 @@ export component AppWindow inherits Window {
                                         commands: is-playing
                                             ? "M6.5 6.2 A 1.2 1.2 0 0 1 7.7 5 H 9.1 A 1.2 1.2 0 0 1 10.3 6.2 V 17.8 A 1.2 1.2 0 0 1 9.1 19 H 7.7 A 1.2 1.2 0 0 1 6.5 17.8 Z M13.7 6.2 A 1.2 1.2 0 0 1 14.9 5 H 16.3 A 1.2 1.2 0 0 1 17.5 6.2 V 17.8 A 1.2 1.2 0 0 1 16.3 19 H 14.9 A 1.2 1.2 0 0 1 13.7 17.8 Z"
                                             : "M7 5.2v13.6a.8.8 0 0 0 1.24.67l10.6-6.8a.8.8 0 0 0 0-1.34L8.24 4.53A.8.8 0 0 0 7 5.2Z";
-                                        fill: #FFFFFF;
+                                        fill: #090A0E;
                                     }
                                 }
 
@@ -2300,7 +2869,7 @@ export component AppWindow inherits Window {
                                         viewbox-width: 24;
                                         viewbox-height: 24;
                                         commands: "M16 6h2v12h-2zM6 18l8.5-6L6 6z";
-                                        fill: next-ta.has-hover ? #FFFFFF : #FFFFFFCC;
+                                        fill: next-ta.has-hover ? #FFFFFF : #E5E7EB;
                                     }
                                 }
                             }
@@ -2366,7 +2935,7 @@ export component AppWindow inherits Window {
                                         width: 68px;
                                         height: 28px;
                                         border-radius: 9px;
-                                        background: add-ta.has-hover ? #38BDF830 : (is-glass-theme ? #0E1524B0 : #FFFFFF0E);
+                                        background: add-ta.has-hover ? #38BDF830 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0E);
                                         border-width: 1px;
                                         border-color: add-ta.has-hover ? #7DD3FC77 : #FFFFFF1E;
                                         animate background, border-color { duration: 150ms; }
@@ -2404,7 +2973,7 @@ export component AppWindow inherits Window {
                                         border-radius: 9px;
                                         background: root.share-active
                                             ? #38BDF834
-                                            : (qr-btn-ta.has-hover ? #38BDF826 : (is-glass-theme ? #0E1524B0 : #FFFFFF0E));
+                                            : (qr-btn-ta.has-hover ? #38BDF826 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0E));
                                         border-width: 1px;
                                         border-color: root.share-active
                                             ? #38BDF899
@@ -2450,7 +3019,7 @@ export component AppWindow inherits Window {
                                         height: 28px;
                                         border-radius: 9px;
                                         opacity: root.shelf-files.length > 0 ? 1.0 : 0.45;
-                                        background: (root.shelf-files.length > 0 && shelf-clr-ta.has-hover) ? #FFFFFF22 : (is-glass-theme ? #0E1524B0 : #FFFFFF0E);
+                                        background: (root.shelf-files.length > 0 && shelf-clr-ta.has-hover) ? #FFFFFF22 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0E);
                                         border-width: 1px;
                                         border-color: (root.shelf-files.length > 0 && shelf-clr-ta.has-hover) ? #FFFFFF33 : #FFFFFF18;
                                         animate background, border-color, opacity { duration: 150ms; }
@@ -2649,7 +3218,7 @@ export component AppWindow inherits Window {
                             if !root.share-active && root.shelf-files.length == 0 : Rectangle {
                                 vertical-stretch: 1;
                                 border-radius: 16px;
-                                background: root.is-shelf-drop-hover ? #38BDF818 : (empty-drop-ta.has-hover ? #FFFFFF0C : (is-glass-theme ? #0E152488 : #FFFFFF06));
+                                background: root.is-shelf-drop-hover ? #38BDF818 : (empty-drop-ta.has-hover ? #FFFFFF0C : (is-glass-theme ? rgba(255, 255, 255, 0.06) : #FFFFFF06));
                                 border-width: root.is-shelf-drop-hover ? 1.8px : 1.2px;
                                 border-color: root.is-shelf-drop-hover ? #38BDF8CC : (empty-drop-ta.has-hover ? #7DD3FC66 : #FFFFFF24);
                                 animate background, border-color { duration: 160ms; }
@@ -2731,9 +3300,9 @@ export component AppWindow inherits Window {
                                             property <bool> row-hovered: row-ta.has-hover || copy-ta.has-hover || open-ta.has-hover || reveal-ta.has-hover || rm-ta.has-hover;
                                             height: 48px;
                                             border-radius: 12px;
-                                            background: row-hovered ? #FFFFFF1E : (is-glass-theme ? #0E1524AC : #FFFFFF09);
+                                            background: row-hovered ? #FFFFFF1E : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF09);
                                             border-width: 1px;
-                                            border-color: row-hovered ? #FFFFFF2E : (is-glass-theme ? #FFFFFF22 : #FFFFFF0E);
+                                            border-color: row-hovered ? #FFFFFF2E : (is-glass-theme ? rgba(255, 255, 255, 0.14) : #FFFFFF0E);
                                             animate background, border-color { duration: 140ms; }
 
                                             row-ta := TouchArea {
@@ -3113,7 +3682,7 @@ export component AppWindow inherits Window {
                                     height: 28px;
                                     border-radius: 9px;
                                     opacity: root.clipboard-items.length > 0 ? 1.0 : 0.45;
-                                    background: (root.clipboard-items.length > 0 && clr-ta.has-hover) ? #FFFFFF22 : (is-glass-theme ? #0E1524B0 : #FFFFFF0E);
+                                    background: (root.clipboard-items.length > 0 && clr-ta.has-hover) ? #FFFFFF22 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0E);
                                     border-width: 1px;
                                     border-color: (root.clipboard-items.length > 0 && clr-ta.has-hover) ? #FFFFFF33 : #FFFFFF18;
                                     animate background, border-color, opacity { duration: 150ms; }
@@ -3179,9 +3748,9 @@ export component AppWindow inherits Window {
                                         property <bool> row-hovered: clip-ta.has-hover || del-ta.has-hover;
                                         height: 46px;
                                         border-radius: 11px;
-                                        background: row-hovered ? #FFFFFF1E : (is-glass-theme ? #0E1524AC : #FFFFFF09);
+                                        background: row-hovered ? #FFFFFF1E : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF09);
                                         border-width: 1px;
-                                        border-color: row-hovered ? #FFFFFF2E : (is-glass-theme ? #FFFFFF22 : #FFFFFF0E);
+                                        border-color: row-hovered ? #FFFFFF2E : (is-glass-theme ? rgba(255, 255, 255, 0.14) : #FFFFFF0E);
                                         animate background, border-color { duration: 140ms; }
 
                                         clip-ta := TouchArea {
@@ -3651,7 +4220,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     // =================================================
-                    // TAB 1: CONNECT (Native Wi-Fi & Bluetooth Control Center)
+                    // TAB 1: CONTROL CENTER (Decluttered: 2 Tall Sliders + 6 Unique Tiles + Split > Drawers)
                     // =================================================
                     if active-tab == 1 : Rectangle {
                         x: 24px;
@@ -3659,12 +4228,261 @@ export component AppWindow inherits Window {
                         width: 772px;
                         height: 348px;
 
-                        HorizontalLayout {
-                            spacing: 14px;
+                        // Sub-view 0: Main Control Center (default — zero bottom bar, zero duplicates)
+                        if root.control-center-subtab == 0 : HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            padding-top: 18px;
+                            padding-bottom: 18px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 24px;
+                            alignment: center;
 
-                            // -------------------------------------------------
-                            // LEFT CARD: WI-FI CONTROL PANEL
-                            // -------------------------------------------------
+                            // Left: Two taller vertical pure-white fill sliders (Brightness + Volume, 290px tall)
+                            HorizontalLayout {
+                                width: 208px;
+                                spacing: 16px;
+                                alignment: center;
+
+                                VerticalWhiteSlider {
+                                    height: 290px;
+                                    y: (parent.height - self.height) / 2;
+                                    value: root.brightness-percent;
+                                    enabled: root.brightness-available;
+                                    icon-commands: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M6.34 17.66l-1.41 1.41 M19.07 4.93l-1.41 1.41";
+                                    value-changed(v) => {
+                                        root.brightness-percent = v;
+                                        root.set-brightness(v);
+                                    }
+                                    drag-changed(dragging) => {
+                                        root.brightness-drag-active(dragging);
+                                    }
+                                }
+
+                                VerticalWhiteSlider {
+                                    height: 290px;
+                                    y: (parent.height - self.height) / 2;
+                                    value: root.volume-percent;
+                                    enabled: true;
+                                    dimmed: root.volume-muted;
+                                    icon-commands: root.volume-muted
+                                        ? "M11 5L6 9H2v6h4l5 4V5z M23 9l-6 6 M17 9l6 6"
+                                        : (root.volume-percent == 0
+                                            ? "M11 5L6 9H2v6h4l5 4V5z"
+                                            : (root.volume-percent < 50
+                                                ? "M11 5L6 9H2v6h4l5 4V5z M15.54 8.46a5 5 0 0 1 0 7.07"
+                                                : "M11 5L6 9H2v6h4l5 4V5z M15.54 8.46a5 5 0 0 1 0 7.07 M19.07 4.93a10 10 0 0 1 0 14.14"));
+                                    value-changed(v) => {
+                                        root.volume-percent = v;
+                                        if (root.volume-muted && v > 0) {
+                                            root.volume-muted = false;
+                                        }
+                                        root.set-volume(v);
+                                    }
+                                    drag-changed(dragging) => {
+                                        root.volume-drag-active(dragging);
+                                    }
+                                }
+                            }
+
+                            // Right: Clean 3-row x 2-col dark frosted squircle grid (matches 290px slider height)
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 13px;
+
+                                // Row 1: Wi-Fi (Split >) | Bluetooth (Split >)
+                                HorizontalLayout {
+                                    height: 88px;
+                                    spacing: 13px;
+
+                                    SplitControlTile {
+                                        horizontal-stretch: 1;
+                                        title: "Wi-Fi";
+                                        subtitle: !root.wifi-available ? "Unavailable"
+                                            : (!root.wifi-radio-on ? "Off"
+                                                : (root.wifi-connected && root.wifi-connected-ssid != "" ? root.wifi-connected-ssid : "On"));
+                                        active: root.wifi-available && root.wifi-radio-on;
+                                        enabled: root.wifi-available && !root.wifi-radio-busy;
+                                        active-color: #0A84FF;
+                                        inactive-bg: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : #15171F;
+                                        chevron-tip-id: 110;
+                                        chevron-tip-label: "Wi-Fi networks";
+                                        icon-commands: root.wifi-radio-on
+                                            ? "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01"
+                                            : "M2 2l20 20 M8.5 16.5a5 5 0 0 1 7 0 M5 12.5a10 10 0 0 1 4.2-2.7 M15.5 9.8a10 10 0 0 1 3.5 2.7 M12 20h.01";
+                                        toggle-clicked => { root.wifi-toggle-radio(); }
+                                        detail-clicked => {
+                                            root.control-center-subtab = 1;
+                                            root.open-connect-drawer(1);
+                                        }
+                                        hover-tip(hov, id, lbl, ax, ay, w, h) => {
+                                            if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                                        }
+                                    }
+
+                                    SplitControlTile {
+                                        horizontal-stretch: 1;
+                                        title: "Bluetooth";
+                                        subtitle: !root.bt-available ? "Unavailable"
+                                            : (!root.bt-radio-on ? "Off"
+                                                : (root.bt-connected-count > 0 ? (root.bt-connected-count + " connected") : "On"));
+                                        active: root.bt-available && root.bt-radio-on;
+                                        enabled: root.bt-available && !root.bt-radio-busy;
+                                        active-color: #0A84FF;
+                                        inactive-bg: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : #15171F;
+                                        chevron-tip-id: 111;
+                                        chevron-tip-label: "Bluetooth devices";
+                                        icon-commands: "M7 7l10 10-5 5V2l5 5L7 17";
+                                        toggle-clicked => { root.bt-toggle-radio(); }
+                                        detail-clicked => {
+                                            root.control-center-subtab = 2;
+                                            root.open-connect-drawer(2);
+                                        }
+                                        hover-tip(hov, id, lbl, ax, ay, w, h) => {
+                                            if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                                        }
+                                    }
+                                }
+
+                                // Row 2: Night Light | Mute
+                                HorizontalLayout {
+                                    height: 88px;
+                                    spacing: 13px;
+
+                                    ControlTile {
+                                        horizontal-stretch: 1;
+                                        title: "Night Light";
+                                        subtitle: root.night-light-on ? "On" : "Off";
+                                        active: root.night-light-on;
+                                        active-color: #F59E0B;
+                                        inactive-bg: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : #15171F;
+                                        icon-commands: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z";
+                                        clicked => { root.toggle-night-light(); }
+                                    }
+
+                                    ControlTile {
+                                        horizontal-stretch: 1;
+                                        title: "Mute";
+                                        subtitle: root.volume-muted ? "Muted" : "Sound on";
+                                        active: root.volume-muted;
+                                        active-color: #EF4444;
+                                        inactive-bg: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : #15171F;
+                                        icon-commands: root.volume-muted
+                                            ? "M11 5L6 9H2v6h4l5 4V5z M23 9l-6 6 M17 9l6 6"
+                                            : "M11 5L6 9H2v6h4l5 4V5z M15.54 8.46a5 5 0 0 1 0 7.07 M19.07 4.93a10 10 0 0 1 0 14.14";
+                                        clicked => { root.toggle-volume-mute(); }
+                                    }
+                                }
+
+                                // Row 3: Mic | Sound Output
+                                HorizontalLayout {
+                                    height: 88px;
+                                    spacing: 13px;
+
+                                    ControlTile {
+                                        horizontal-stretch: 1;
+                                        title: "Mic";
+                                        subtitle: !root.mic-control-available ? "Unavailable"
+                                            : (root.mic-muted ? "Muted" : "On");
+                                        active: root.mic-control-available && root.mic-muted;
+                                        enabled: root.mic-control-available;
+                                        active-color: #EF4444;
+                                        inactive-bg: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : #15171F;
+                                        icon-commands: root.mic-muted
+                                            ? "M2 2l20 20 M9 9v3a3 3 0 0 0 5.12 2.12 M15 9.34V4a3 3 0 0 0-5.94-.6 M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23 M12 19v3 M8 22h8"
+                                            : "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v3 M8 22h8";
+                                        clicked => { root.toggle-mic-mute(); }
+                                    }
+
+                                    ControlTile {
+                                        horizontal-stretch: 1;
+                                        title: "Task Manager";
+                                        subtitle: (root.cpu-percent != "--%" && root.cpu-percent != "") ? ("CPU " + root.cpu-percent) : "Open";
+                                        active: false;
+                                        inactive-bg: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : #15171F;
+                                        tip-id: 112;
+                                        tip-label: "Open Task Manager";
+                                        icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
+                                        clicked => { root.open-task-manager(); }
+                                        hover-tip(hov, id, lbl, ax, ay, w, h) => {
+                                            if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Sub-view 1: Full Wi-Fi detail drawer with clean "← Wi-Fi" back button
+                        if root.control-center-subtab == 1 : VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                height: 28px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: wifi-back-lbl.preferred-width + 34px;
+                                    height: 28px;
+                                    border-radius: 14px;
+                                    background: wifi-back-ta.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.06);
+                                    border-width: 1px;
+                                    border-color: wifi-back-ta.has-hover ? rgba(255, 255, 255, 0.24) : rgba(255, 255, 255, 0.11);
+                                    animate background, border-color { duration: 120ms; }
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 12px;
+                                        spacing: 6px;
+                                        alignment: center;
+
+                                        Path {
+                                            width: 13px;
+                                            height: 13px;
+                                            y: 7.5px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M15 18l-6-6 6-6";
+                                            fill: transparent;
+                                            stroke: #FFFFFF;
+                                            stroke-width: 2.3px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                        }
+
+                                        wifi-back-lbl := Text {
+                                            text: "Wi-Fi";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #FFFFFF;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    wifi-back-ta := TouchArea {
+                                        enabled: root.is-expanded;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.control-center-subtab = 0; }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                vertical-stretch: 1;
+                                spacing: 14px;
+
+                                // -------------------------------------------------
+                                // LEFT CARD: WI-FI CONTROL PANEL
+                                // -------------------------------------------------
                             Rectangle {
                                 horizontal-stretch: 1;
                                 border-radius: 18px;
@@ -4648,25 +5466,90 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                            } // end wifi HorizontalLayout
+                            } // end subtab 1
 
                             // -------------------------------------------------
-                            // RIGHT CARD: BLUETOOTH CONTROL PANEL
+                            // SUB-VIEW 2: FULL BLUETOOTH DETAIL DRAWER (with "← Bluetooth" back button)
                             // -------------------------------------------------
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                border-radius: 18px;
-                                background: subcard-bg;
-                                border-width: 1px;
-                                border-color: subcard-border;
-                                clip: true;
+                            if root.control-center-subtab == 2 : VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                spacing: 8px;
 
-                                // Crisp top specular rim inside glass sub-card
-                                Rectangle {
-                                    x: 18px;
-                                    y: 0.5px;
-                                    width: parent.width - 36px;
-                                    height: 1px;
-                                    background: @linear-gradient(90deg, transparent 0%, rim-highlight 26%, rim-highlight 74%, transparent 100%);
+                                HorizontalLayout {
+                                    height: 28px;
+                                    alignment: start;
+
+                                    Rectangle {
+                                        width: bt-back-lbl.preferred-width + 34px;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: bt-back-ta.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.06);
+                                        border-width: 1px;
+                                        border-color: bt-back-ta.has-hover ? rgba(255, 255, 255, 0.24) : rgba(255, 255, 255, 0.11);
+                                        animate background, border-color { duration: 120ms; }
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 12px;
+                                            spacing: 6px;
+                                            alignment: center;
+
+                                            Path {
+                                                width: 13px;
+                                                height: 13px;
+                                                y: 7.5px;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 24;
+                                                viewbox-height: 24;
+                                                commands: "M15 18l-6-6 6-6";
+                                                fill: transparent;
+                                                stroke: #FFFFFF;
+                                                stroke-width: 2.3px;
+                                                stroke-line-cap: round;
+                                                stroke-line-join: round;
+                                            }
+
+                                            bt-back-lbl := Text {
+                                                text: "Bluetooth";
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: #FFFFFF;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        bt-back-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.control-center-subtab = 0; }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    vertical-stretch: 1;
+                                    spacing: 14px;
+
+                                    Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 18px;
+                                    background: subcard-bg;
+                                    border-width: 1px;
+                                    border-color: subcard-border;
+                                    clip: true;
+
+                                    // Crisp top specular rim inside glass sub-card
+                                    Rectangle {
+                                        x: 18px;
+                                        y: 0.5px;
+                                        width: parent.width - 36px;
+                                        height: 1px;
+                                        background: @linear-gradient(90deg, transparent 0%, rim-highlight 26%, rim-highlight 74%, transparent 100%);
                                 }
 
                                 VerticalLayout {
@@ -5242,7 +6125,8 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                        }
+                            } // end bt HorizontalLayout
+                            } // end subtab 2
                     }
 
                     // =================================================
@@ -5625,21 +6509,34 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Bottom Row: Appearance / 5 Premium Theme Swatches
+                            // Bottom Row: Appearance / 7 Premium Theme Swatches
                             VerticalLayout {
-                                spacing: 7px;
+                                spacing: 6px;
 
                                 HorizontalLayout {
                                     padding-left: 2px;
                                     padding-right: 2px;
                                     alignment: space-between;
 
-                                    Text {
-                                        text: "APPEARANCE";
-                                        font-size: 10.5px;
-                                        font-weight: 700;
-                                        color: #FFFFFF80;
-                                        vertical-alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: "APPEARANCE";
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: #FFFFFF80;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if root.theme-id == 2 : Text {
+                                            text: "Bends & blurs behind notch (hidden from capture)";
+                                            font-size: 10px;
+                                            font-weight: 500;
+                                            color: #7DD3FCC0;
+                                            vertical-alignment: center;
+                                        }
                                     }
 
                                     Text {
@@ -5653,14 +6550,14 @@ export component AppWindow inherits Window {
 
                                 HorizontalLayout {
                                     height: 108px;
-                                    spacing: 11px;
+                                    spacing: 8px;
 
                                     // 0: Obsidian
                                     Rectangle {
                                         property <bool> active: root.theme-id == 0;
                                         horizontal-stretch: 1;
-                                        border-radius: 14px;
-                                        background: @linear-gradient(155deg, #1B1E2A 0%, #0E1016 55%, #07080C 100%);
+                                        border-radius: 13px;
+                                        background: @linear-gradient(155deg, #161822 0%, #0B0D12 55%, #06070B 100%);
                                         border-width: self.active ? 1.8px : 1px;
                                         border-color: self.active ? #7DD3FC : (th0-ta.has-hover ? #FFFFFF55 : #FFFFFF20);
                                         clip: true;
@@ -5672,42 +6569,28 @@ export component AppWindow inherits Window {
                                         }
 
                                         Rectangle {
-                                            x: 10px;
-                                            y: 12px;
-                                            width: parent.width - 20px;
-                                            height: 22px;
-                                            border-radius: 11px;
-                                            background: #FFFFFF10;
-                                            border-width: 1px;
-                                            border-color: #FFFFFF2A;
-                                            Rectangle {
-                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
-                                                background: #38BDF8;
-                                            }
-                                            Rectangle {
-                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
-                                                background: #FFFFFF55;
-                                            }
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #FFFFFF10; border-width: 1px; border-color: #FFFFFF2A;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #38BDF8; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #FFFFFF55; }
                                         }
 
                                         HorizontalLayout {
-                                            x: 10px;
-                                            y: parent.height - 28px;
-                                            width: parent.width - 20px;
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
                                             alignment: space-between;
-                                            Text { text: "Obsidian"; font-size: 11px; font-weight: root.theme-id == 0 ? 700 : 500; color: #F8FAFC; vertical-alignment: center; }
-                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #38BDF8; }
+                                            Text { text: "Obsidian"; font-size: 10px; font-weight: root.theme-id == 0 ? 700 : 500; color: #F8FAFC; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #38BDF8; }
                                         }
                                     }
 
-                                    // 1: Liquid Glass
+                                    // 1: Pure Black
                                     Rectangle {
                                         property <bool> active: root.theme-id == 1;
                                         horizontal-stretch: 1;
-                                        border-radius: 14px;
-                                        background: @linear-gradient(145deg, #2B3B59E6 0%, #162033E0 55%, #0B101CE6 100%);
+                                        border-radius: 13px;
+                                        background: #000000;
                                         border-width: self.active ? 1.8px : 1px;
-                                        border-color: self.active ? #BAE6FD : (th1-ta.has-hover ? #FFFFFF70 : #FFFFFF40);
+                                        border-color: self.active ? #FFFFFF : (th1-ta.has-hover ? #FFFFFF55 : #FFFFFF1C);
                                         clip: true;
 
                                         th1-ta := TouchArea {
@@ -5717,42 +6600,28 @@ export component AppWindow inherits Window {
                                         }
 
                                         Rectangle {
-                                            x: 10px;
-                                            y: 12px;
-                                            width: parent.width - 20px;
-                                            height: 22px;
-                                            border-radius: 11px;
-                                            background: #FFFFFF1E;
-                                            border-width: 1px;
-                                            border-color: #FFFFFF55;
-                                            Rectangle {
-                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
-                                                background: #7DD3FC;
-                                            }
-                                            Rectangle {
-                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
-                                                background: #FFFFFF99;
-                                            }
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #0B0D12; border-width: 1px; border-color: #FFFFFF22;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #F4F5F7; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #FFFFFF44; }
                                         }
 
                                         HorizontalLayout {
-                                            x: 10px;
-                                            y: parent.height - 28px;
-                                            width: parent.width - 20px;
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
                                             alignment: space-between;
-                                            Text { text: "Liquid Glass"; font-size: 11px; font-weight: root.theme-id == 1 ? 700 : 500; color: #F8FAFC; vertical-alignment: center; }
-                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #7DD3FC; }
+                                            Text { text: "Pure Black"; font-size: 10px; font-weight: root.theme-id == 1 ? 700 : 500; color: #FFFFFF; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #FFFFFF; }
                                         }
                                     }
 
-                                    // 2: Midnight Violet
+                                    // 2: Liquid Glass
                                     Rectangle {
                                         property <bool> active: root.theme-id == 2;
                                         horizontal-stretch: 1;
-                                        border-radius: 14px;
-                                        background: @linear-gradient(155deg, #271C4D 0%, #150F2B 55%, #090614 100%);
+                                        border-radius: 13px;
+                                        background: @linear-gradient(145deg, #2B3B59E6 0%, #162033E0 55%, #0B101CE6 100%);
                                         border-width: self.active ? 1.8px : 1px;
-                                        border-color: self.active ? #C4B5FD : (th2-ta.has-hover ? #A78BFA99 : #A78BFA40);
+                                        border-color: self.active ? #BAE6FD : (th2-ta.has-hover ? #FFFFFF70 : #FFFFFF40);
                                         clip: true;
 
                                         th2-ta := TouchArea {
@@ -5762,42 +6631,28 @@ export component AppWindow inherits Window {
                                         }
 
                                         Rectangle {
-                                            x: 10px;
-                                            y: 12px;
-                                            width: parent.width - 20px;
-                                            height: 22px;
-                                            border-radius: 11px;
-                                            background: #8B5CF628;
-                                            border-width: 1px;
-                                            border-color: #C4B5FD55;
-                                            Rectangle {
-                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
-                                                background: #A78BFA;
-                                            }
-                                            Rectangle {
-                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
-                                                background: #E9D5FFAA;
-                                            }
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #FFFFFF22; border-width: 1px; border-color: #FFFFFF58;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #7DD3FC; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #FFFFFFAA; }
                                         }
 
                                         HorizontalLayout {
-                                            x: 10px;
-                                            y: parent.height - 28px;
-                                            width: parent.width - 20px;
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
                                             alignment: space-between;
-                                            Text { text: "Midnight"; font-size: 11px; font-weight: root.theme-id == 2 ? 700 : 500; color: #F5F3FF; vertical-alignment: center; }
-                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #A78BFA; }
+                                            Text { text: "Glass"; font-size: 10px; font-weight: root.theme-id == 2 ? 700 : 500; color: #F8FAFC; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #7DD3FC; }
                                         }
                                     }
 
-                                    // 3: Emerald Carbon
+                                    // 3: Smoked Frost
                                     Rectangle {
                                         property <bool> active: root.theme-id == 3;
                                         horizontal-stretch: 1;
-                                        border-radius: 14px;
-                                        background: @linear-gradient(155deg, #143028 0%, #0B1B16 55%, #050C0A 100%);
+                                        border-radius: 13px;
+                                        background: @linear-gradient(155deg, #272E3D 0%, #161B26 55%, #10141E 100%);
                                         border-width: self.active ? 1.8px : 1px;
-                                        border-color: self.active ? #6EE7B7 : (th3-ta.has-hover ? #34D39999 : #34D39940);
+                                        border-color: self.active ? #93C5FD : (th3-ta.has-hover ? #FFFFFF66 : #FFFFFF34);
                                         clip: true;
 
                                         th3-ta := TouchArea {
@@ -5807,42 +6662,28 @@ export component AppWindow inherits Window {
                                         }
 
                                         Rectangle {
-                                            x: 10px;
-                                            y: 12px;
-                                            width: parent.width - 20px;
-                                            height: 22px;
-                                            border-radius: 11px;
-                                            background: #10B98126;
-                                            border-width: 1px;
-                                            border-color: #6EE7B755;
-                                            Rectangle {
-                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
-                                                background: #34D399;
-                                            }
-                                            Rectangle {
-                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
-                                                background: #A7F3D0AA;
-                                            }
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #FFFFFF1A; border-width: 1px; border-color: #FFFFFF40;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #93C5FD; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #FFFFFF88; }
                                         }
 
                                         HorizontalLayout {
-                                            x: 10px;
-                                            y: parent.height - 28px;
-                                            width: parent.width - 20px;
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
                                             alignment: space-between;
-                                            Text { text: "Emerald"; font-size: 11px; font-weight: root.theme-id == 3 ? 700 : 500; color: #ECFDF5; vertical-alignment: center; }
-                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #34D399; }
+                                            Text { text: "Frost"; font-size: 10px; font-weight: root.theme-id == 3 ? 700 : 500; color: #F1F5F9; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #93C5FD; }
                                         }
                                     }
 
-                                    // 4: Titanium Amber
+                                    // 4: Midnight Violet
                                     Rectangle {
                                         property <bool> active: root.theme-id == 4;
                                         horizontal-stretch: 1;
-                                        border-radius: 14px;
-                                        background: @linear-gradient(155deg, #30261D 0%, #19140F 55%, #0B0907 100%);
+                                        border-radius: 13px;
+                                        background: @linear-gradient(155deg, #271C4D 0%, #150F2B 55%, #090614 100%);
                                         border-width: self.active ? 1.8px : 1px;
-                                        border-color: self.active ? #FCD34D : (th4-ta.has-hover ? #F59E0B99 : #F59E0B40);
+                                        border-color: self.active ? #C4B5FD : (th4-ta.has-hover ? #A78BFA99 : #A78BFA40);
                                         clip: true;
 
                                         th4-ta := TouchArea {
@@ -5852,31 +6693,79 @@ export component AppWindow inherits Window {
                                         }
 
                                         Rectangle {
-                                            x: 10px;
-                                            y: 12px;
-                                            width: parent.width - 20px;
-                                            height: 22px;
-                                            border-radius: 11px;
-                                            background: #F59E0B26;
-                                            border-width: 1px;
-                                            border-color: #FCD34D55;
-                                            Rectangle {
-                                                x: 8px; y: 8px; width: 22px; height: 6px; border-radius: 3px;
-                                                background: #FBBF24;
-                                            }
-                                            Rectangle {
-                                                x: parent.width - 14px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
-                                                background: #FEF3C7AA;
-                                            }
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #8B5CF628; border-width: 1px; border-color: #C4B5FD55;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #A78BFA; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #E9D5FFAA; }
                                         }
 
                                         HorizontalLayout {
-                                            x: 10px;
-                                            y: parent.height - 28px;
-                                            width: parent.width - 20px;
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
                                             alignment: space-between;
-                                            Text { text: "Titanium"; font-size: 11px; font-weight: root.theme-id == 4 ? 700 : 500; color: #FFFBEB; vertical-alignment: center; }
-                                            if parent.active : Rectangle { width: 7px; height: 7px; y: 5px; border-radius: 3.5px; background: #FBBF24; }
+                                            Text { text: "Midnight"; font-size: 10px; font-weight: root.theme-id == 4 ? 700 : 500; color: #F5F3FF; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #A78BFA; }
+                                        }
+                                    }
+
+                                    // 5: Emerald Carbon
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 5;
+                                        horizontal-stretch: 1;
+                                        border-radius: 13px;
+                                        background: @linear-gradient(155deg, #143028 0%, #0B1B16 55%, #050C0A 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #6EE7B7 : (th5-ta.has-hover ? #34D39999 : #34D39940);
+                                        clip: true;
+
+                                        th5-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(5); }
+                                        }
+
+                                        Rectangle {
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #10B98126; border-width: 1px; border-color: #6EE7B755;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #34D399; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #A7F3D0AA; }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
+                                            alignment: space-between;
+                                            Text { text: "Emerald"; font-size: 10px; font-weight: root.theme-id == 5 ? 700 : 500; color: #ECFDF5; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #34D399; }
+                                        }
+                                    }
+
+                                    // 6: Titanium Amber
+                                    Rectangle {
+                                        property <bool> active: root.theme-id == 6;
+                                        horizontal-stretch: 1;
+                                        border-radius: 13px;
+                                        background: @linear-gradient(155deg, #30261D 0%, #19140F 55%, #0B0907 100%);
+                                        border-width: self.active ? 1.8px : 1px;
+                                        border-color: self.active ? #FCD34D : (th6-ta.has-hover ? #F59E0B99 : #F59E0B40);
+                                        clip: true;
+
+                                        th6-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-theme(6); }
+                                        }
+
+                                        Rectangle {
+                                            x: 8px; y: 12px; width: parent.width - 16px; height: 20px; border-radius: 10px;
+                                            background: #F59E0B26; border-width: 1px; border-color: #FCD34D55;
+                                            Rectangle { x: 7px; y: 7px; width: 18px; height: 6px; border-radius: 3px; background: #FBBF24; }
+                                            Rectangle { x: parent.width - 12px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: #FEF3C7AA; }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 8px; y: parent.height - 26px; width: parent.width - 16px;
+                                            alignment: space-between;
+                                            Text { text: "Titanium"; font-size: 10px; font-weight: root.theme-id == 6 ? 700 : 500; color: #FFFBEB; vertical-alignment: center; overflow: elide; }
+                                            if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #FBBF24; }
                                         }
                                     }
                                 }

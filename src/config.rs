@@ -20,8 +20,12 @@ impl Default for AppConfig {
 }
 
 pub fn normalize_theme(theme: &str) -> &'static str {
-    if theme.eq_ignore_ascii_case("glass") {
+    if theme.eq_ignore_ascii_case("pure_black") {
+        "pure_black"
+    } else if theme.eq_ignore_ascii_case("glass") {
         "glass"
+    } else if theme.eq_ignore_ascii_case("frost") {
+        "frost"
     } else if theme.eq_ignore_ascii_case("midnight") {
         "midnight"
     } else if theme.eq_ignore_ascii_case("emerald") {
@@ -36,23 +40,30 @@ pub fn normalize_theme(theme: &str) -> &'static str {
 pub fn theme_name_to_id(theme: &str) -> i32 {
     match normalize_theme(theme) {
         "obsidian" => 0,
-        "glass" => 1,
-        "midnight" => 2,
-        "emerald" => 3,
-        "titanium" => 4,
+        "pure_black" => 1,
+        "glass" => 2,
+        "frost" => 3,
+        "midnight" => 4,
+        "emerald" => 5,
+        "titanium" => 6,
         _ => 0,
     }
 }
 
 pub fn theme_id_to_name(id: i32) -> &'static str {
     match id {
-        1 => "glass",
-        2 => "midnight",
-        3 => "emerald",
-        4 => "titanium",
+        1 => "pure_black",
+        2 => "glass",
+        3 => "frost",
+        4 => "midnight",
+        5 => "emerald",
+        6 => "titanium",
         _ => "obsidian",
     }
 }
+
+pub const THEME_COUNT: i32 = 7;
+pub const THEME_ID_GLASS: i32 = 2;
 
 impl AppConfig {
     pub fn theme_id(&self) -> i32 {
@@ -486,10 +497,12 @@ mod tests {
     fn round_trip_all_premium_themes() {
         for (id, slug) in [
             (0, "obsidian"),
-            (1, "glass"),
-            (2, "midnight"),
-            (3, "emerald"),
-            (4, "titanium"),
+            (1, "pure_black"),
+            (2, "glass"),
+            (3, "frost"),
+            (4, "midnight"),
+            (5, "emerald"),
+            (6, "titanium"),
         ] {
             let mut cfg = AppConfig::default();
             cfg.set_theme_id(id);

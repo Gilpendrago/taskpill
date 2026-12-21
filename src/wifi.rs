@@ -121,6 +121,7 @@ pub struct WifiSnapshot {
 #[derive(Debug)]
 pub enum WifiCommand {
     SetTabOpen(bool),
+    RefreshNow,
     ScanNearbyOptIn,
     ToggleRadio(bool),
     Disconnect,
@@ -978,6 +979,11 @@ where
                                 status_clear_at = None;
                                 connect_wait_deadline = None;
                             }
+                        }
+                        WifiCommand::RefreshNow => {
+                            should_emit = true;
+                            force_full = true;
+                            last_link_poll = Instant::now();
                         }
                         WifiCommand::ScanNearbyOptIn => {
                             if let Some(h) = handle {

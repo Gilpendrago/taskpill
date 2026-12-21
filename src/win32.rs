@@ -17,7 +17,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+    CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, SetWindowRgn,
 };
@@ -55,7 +55,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLIPBOARDUPDATE, WM_DROPFILES,
     WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WNDCLASSW, WNDPROC, WS_BORDER,
     WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
@@ -67,16 +68,15 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub const WINDOW_W: f64 = 840.0;
 pub const WINDOW_H: f64 = 460.0;
 
-const COLLAPSED_PILL_W: f64 = 268.0;
-const COLLAPSED_PILL_H: f64 = 42.0;
-const COLLAPSED_REGION_W: f64 = 288.0;
-const COLLAPSED_REGION_H: f64 = 56.0;
-const WIDE_PILL_W: f64 = 348.0;
-const WIDE_PILL_H: f64 = 46.0;
-const WIDE_REGION_W: f64 = 368.0;
-const WIDE_REGION_H: f64 = 60.0;
-const EXPANDED_CARD_W: f64 = 820.0;
-const EXPANDED_CARD_H: f64 = 440.0;
+pub const COLLAPSED_PILL_W: f64 = 220.0;
+pub const COLLAPSED_PILL_H: f64 = 36.0;
+const COLLAPSED_CORNER_RADIUS: f64 = 18.0;
+pub const WIDE_PILL_W: f64 = 348.0;
+pub const WIDE_PILL_H: f64 = 46.0;
+const WIDE_CORNER_RADIUS: f64 = 23.0;
+pub const EXPANDED_CARD_W: f64 = 820.0;
+pub const EXPANDED_CARD_H: f64 = 440.0;
+const EXPANDED_CORNER_RADIUS: f64 = 28.0;
 
 const COLLAPSED_HITBOX_PAD: f64 = 6.0;
 const EXPANDED_HITBOX_PAD: f64 = 10.0;
@@ -85,7 +85,7 @@ const MAGNETIC_SNAP_LOGICAL: f64 = 24.0;
 /// Window top offset in logical pixels; combined with the card's 4px inner top
 /// padding this places the notch ~8px below the top edge of the monitor.
 const WINDOW_TOP_MARGIN_LOGICAL: f64 = 4.0;
-const CARD_INNER_TOP_LOGICAL: f64 = 4.0;
+pub const CARD_INNER_TOP_LOGICAL: f64 = 4.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenRect {
@@ -297,6 +297,78 @@ const GUID_POWER_SAVING_STATUS: WinGuid = WinGuid {
     data3: 0x4ACE,
     data4: [0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5],
 };
+
+const WDA_NONE: u32 = 0x0000_0000;
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+/// Cached display-affinity state (`0 = unknown, 1 = WDA_NONE, 2 = WDA_EXCLUDEFROMCAPTURE`).
+static EXCLUDE_CAPTURE_CACHE: AtomicU8 = AtomicU8::new(0);
+
+/// Excludes or includes `hwnd` in Windows screen capture / GDI `GetDC(0)` reads.
+/// Used strictly when `theme == "glass"` so live Liquid Glass can sample behind the notch
+/// without capturing itself, while all other themes remain 100% capturable in screenshots.
+pub fn set_hwnd_exclude_from_capture(hwnd: HWND, exclude: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    let ok = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+    if ok != 0 {
+        EXCLUDE_CAPTURE_CACHE.store(if exclude { 2 } else { 1 }, Ordering::Relaxed);
+    }
+}
+
+/// Cached wrapper around `SetWindowDisplayAffinity` for `slint::Window`.
+pub fn set_exclude_from_capture(window: &slint::Window, exclude: bool) {
+    let target = if exclude { 2 } else { 1 };
+    if EXCLUDE_CAPTURE_CACHE.load(Ordering::Relaxed) == target {
+        return;
+    }
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            set_hwnd_exclude_from_capture(hwnd, exclude);
+        }
+    });
+}
+
+/// Forces `SetWindowDisplayAffinity` regardless of cached state.
+pub fn force_exclude_from_capture(window: &slint::Window, exclude: bool) {
+    EXCLUDE_CAPTURE_CACHE.store(0, Ordering::Relaxed);
+    set_exclude_from_capture(window, exclude);
+}
+
+/// Returns the current physical screen rectangle `(left, top, width, height)` for a
+/// centered card/pill of logical dimensions `(logical_w, logical_h)` inside the `840x460` HWND.
+pub fn card_screen_rect_for_logical_size(
+    window: &slint::Window,
+    logical_w: f64,
+    logical_h: f64,
+) -> Option<(i32, i32, i32, i32)> {
+    window
+        .with_winit_window(|winit_win| {
+            let hwnd = extract_hwnd(winit_win)?;
+            let scale = winit_win.scale_factor();
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
+                return None;
+            }
+            let pad_x = ((WINDOW_W - logical_w) * 0.5 * scale).round() as i32;
+            let pad_top = (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
+            let card_w = (logical_w * scale).round().max(1.0) as i32;
+            let card_h = (logical_h * scale).round().max(1.0) as i32;
+            Some((wr.left + pad_x, wr.top + pad_top, card_w, card_h))
+        })
+        .flatten()
+}
 
 type WtsRegisterSessionNotificationFn = unsafe extern "system" fn(HWND, u32) -> i32;
 type WtsUnRegisterSessionNotificationFn = unsafe extern "system" fn(HWND) -> i32;
@@ -870,6 +942,13 @@ pub fn try_configure_floating_window(
                     (&raw const disable_transitions).cast::<c_void>(),
                     size_of::<i32>() as u32,
                 );
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             }
             configured = true;
         }
@@ -923,9 +1002,10 @@ pub enum HitRegionMode {
     Full = 2,
     WidePill = 3,
     Hidden = 4,
+    Expanded = 5,
 }
 
-/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = compact, 2 = full, 3 = wide, 4 = hidden`)
+/// Tracks the current Win32 `SetWindowRgn` state (`0 = unset, 1 = compact, 2 = full, 3 = wide, 4 = hidden, 5 = expanded`)
 /// so `SetWindowRgn` is strictly invoked only on actual state transitions.
 static HIT_REGION_STATE: AtomicU8 = AtomicU8::new(0);
 
@@ -947,7 +1027,8 @@ pub fn set_collapsed_hit_region(window: &slint::Window, collapsed_only: bool) {
     );
 }
 
-/// Applies a discrete hit-test region (`CompactPill` ~288x56, `WidePill` ~368x60, `Full`, or empty `Hidden` `0x0`).
+/// Applies a discrete rounded region (`CompactPill` 216x36 r=18, `WidePill` 348x46 r=23,
+/// `Expanded` 820x440 r=28, `Full` unclipped transit, or empty `Hidden` `0x0`).
 /// Passes `bRedraw = 0` to `SetWindowRgn` and guards against redundant updates.
 pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
     set_hit_region_mode_ex(window, mode, false);
@@ -957,6 +1038,22 @@ pub fn set_hit_region_mode(window: &slint::Window, mode: HitRegionMode) {
 pub fn apply_hit_region_force(window: &slint::Window, mode: HitRegionMode, redraw: bool) {
     HIT_REGION_STATE.store(0, Ordering::Relaxed);
     set_hit_region_mode_ex(window, mode, redraw);
+}
+
+fn create_card_round_rgn(scale: f64, logical_w: f64, logical_h: f64, corner_r: f64) -> *mut c_void {
+    let win_w = (WINDOW_W * scale).round() as i32;
+    let card_w = (logical_w * scale).round() as i32;
+    let card_h = (logical_h * scale).round() as i32;
+    // Expand region outward by +3px (DPI-scaled) on all 4 sides so Win32's 1-bit pixel mask
+    // never clips or stair-steps Slint's GPU-anti-aliased rounded border.
+    let pad = (3.0 * scale).round().max(3.0) as i32;
+    let left = ((win_w - card_w) / 2 - pad).max(0);
+    let top = ((CARD_INNER_TOP_LOGICAL * scale).round() as i32 - pad).max(0);
+    let right = ((win_w - card_w) / 2 + card_w + 1 + pad).min(win_w);
+    let bottom = (CARD_INNER_TOP_LOGICAL * scale).round() as i32 + card_h + 1 + pad;
+    let ellipse_w = ((corner_r + 3.0) * 2.0 * scale).round() as i32;
+    let ellipse_h = ((corner_r + 3.0) * 2.0 * scale).round() as i32;
+    unsafe { CreateRoundRectRgn(left, top, right, bottom, ellipse_w, ellipse_h) }
 }
 
 fn set_hit_region_mode_ex(window: &slint::Window, mode: HitRegionMode, redraw: bool) {
@@ -970,21 +1067,47 @@ fn set_hit_region_mode_ex(window: &slint::Window, mode: HitRegionMode, redraw: b
         let Some(hwnd) = extract_hwnd(winit_win) else {
             return;
         };
+        let scale = winit_win.scale_factor();
 
         unsafe {
             match mode {
-                HitRegionMode::CompactPill | HitRegionMode::WidePill => {
-                    let scale = winit_win.scale_factor();
-                    let win_w = (WINDOW_W * scale).round() as i32;
-                    let (rw, rh) = if mode == HitRegionMode::WidePill {
-                        (WIDE_REGION_W, WIDE_REGION_H)
-                    } else {
-                        (COLLAPSED_REGION_W, COLLAPSED_REGION_H)
-                    };
-                    let reg_w = (rw * scale).round() as i32;
-                    let reg_h = (rh * scale).round() as i32;
-                    let left = (win_w - reg_w) / 2;
-                    let rgn = CreateRectRgn(left, 0, left + reg_w, reg_h);
+                HitRegionMode::CompactPill => {
+                    let rgn = create_card_round_rgn(
+                        scale,
+                        COLLAPSED_PILL_W,
+                        COLLAPSED_PILL_H,
+                        COLLAPSED_CORNER_RADIUS,
+                    );
+                    if !rgn.is_null() {
+                        if SetWindowRgn(hwnd, rgn, b_redraw) == 0 {
+                            DeleteObject(rgn);
+                        } else {
+                            HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                        }
+                    }
+                }
+                HitRegionMode::WidePill => {
+                    let rgn = create_card_round_rgn(
+                        scale,
+                        WIDE_PILL_W,
+                        WIDE_PILL_H,
+                        WIDE_CORNER_RADIUS,
+                    );
+                    if !rgn.is_null() {
+                        if SetWindowRgn(hwnd, rgn, b_redraw) == 0 {
+                            DeleteObject(rgn);
+                        } else {
+                            HIT_REGION_STATE.store(target_state, Ordering::Relaxed);
+                        }
+                    }
+                }
+                HitRegionMode::Expanded => {
+                    let rgn = create_card_round_rgn(
+                        scale,
+                        EXPANDED_CARD_W,
+                        EXPANDED_CARD_H,
+                        EXPANDED_CORNER_RADIUS,
+                    );
                     if !rgn.is_null() {
                         if SetWindowRgn(hwnd, rgn, b_redraw) == 0 {
                             DeleteObject(rgn);
@@ -1020,9 +1143,14 @@ pub fn force_redraw_now(window: &slint::Window) {
 /// Atomically recovers the window after unlock / sleep / display change with zero square flash:
 /// - Never clears the region with `SetWindowRgn(hwnd, null, 1)`.
 /// - Never passes `SWP_FRAMECHANGED` or `RDW_ERASE`.
-/// - Applies the exact `CompactPill` or `WidePill` region in ONE call (`bRedraw = 0`),
-///   re-asserts topmost silently (`SWP_NOREDRAW`), re-extends DWM margins, and requests repaint.
-pub fn recover_window_after_wake(window: &slint::Window, mode: HitRegionMode) {
+/// - Applies the exact rounded `CompactPill` or `WidePill` region in ONE call (`bRedraw = 0`),
+///   re-asserts topmost silently (`SWP_NOREDRAW`), re-extends DWM margins, syncs
+///   `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` iff `glass_enabled`), and requests repaint.
+pub fn recover_window_after_wake(
+    window: &slint::Window,
+    mode: HitRegionMode,
+    glass_enabled: bool,
+) {
     HIT_REGION_STATE.store(0, Ordering::Relaxed);
     set_hit_region_mode_ex(window, mode, false);
 
@@ -1046,6 +1174,8 @@ pub fn recover_window_after_wake(window: &slint::Window, mode: HitRegionMode) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
                 );
             }
+            EXCLUDE_CAPTURE_CACHE.store(0, Ordering::Relaxed);
+            set_hwnd_exclude_from_capture(hwnd, glass_enabled);
         }
     });
     window.request_redraw();
@@ -1210,7 +1340,7 @@ pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
 }
 
 /// Computes the exact physical-pixel hitboxes centered at `(anchor_x, anchor_y)`
-/// for the collapsed pill (compact `268x42` or wide `348x46`, + ~6px pad) and expanded card (`820x440` + ~10px pad).
+/// for the collapsed pill (compact `216x36` or wide `348x46`, + ~6px pad) and expanded card (`820x440` + ~10px pad).
 pub fn notch_hitboxes(
     window: &slint::Window,
     anchor_x: i32,
@@ -1468,6 +1598,80 @@ pub fn trigger_ctrl_v_paste() {
                 ups.as_ptr(),
                 size_of::<INPUT>() as i32,
             );
+        }
+    });
+}
+
+/// Launches Windows Task Manager cleanly via `ShellExecuteW` on a background thread
+/// so UAC elevation is handled natively with zero console window flash.
+pub fn open_task_manager() {
+    std::thread::spawn(|| {
+        let verb = to_wide_null("open");
+        let target = to_wide_null("taskmgr.exe");
+        unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    });
+}
+
+/// Triggers the native Windows 11 Sound Output switcher flyout (`Win + Ctrl + V`),
+/// falling back to `ms-settings:sound` if the foreground window is elevated or UIPI blocks `SendInput`.
+pub fn trigger_sound_output_flyout() {
+    std::thread::spawn(|| {
+        if is_foreground_window_elevated() {
+            open_ms_settings("ms-settings:sound");
+            return;
+        }
+        let make_key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let downs = [
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+            make_key(VK_CONTROL, 0),
+            make_key(VK_V, 0),
+        ];
+        let down_sent = unsafe {
+            SendInput(
+                downs.len() as u32,
+                downs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if down_sent == 0 {
+            open_ms_settings("ms-settings:sound");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let ups = [
+            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ];
+        let up_sent = unsafe {
+            SendInput(
+                ups.len() as u32,
+                ups.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if up_sent == 0 {
+            open_ms_settings("ms-settings:sound");
         }
     });
 }

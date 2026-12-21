@@ -128,6 +128,7 @@ pub struct BtSnapshot {
 #[derive(Debug)]
 pub enum BtCommand {
     SetTabOpen(bool),
+    RefreshNow,
     ToggleRadio(bool),
     StartScan,
     StopScan,
@@ -970,6 +971,10 @@ where
                                 status_text.clear();
                                 status_clear_at = None;
                             }
+                        }
+                        BtCommand::RefreshNow => {
+                            should_emit = true;
+                            last_poll = Instant::now();
                         }
                         BtCommand::ToggleRadio(turn_on) => {
                             if !turn_on {
