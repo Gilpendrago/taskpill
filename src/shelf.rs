@@ -416,7 +416,7 @@ impl ShelfController {
             return;
         }
         if self.add_paths(paths) > 0 {
-            app.set_active_tab(1);
+            app.set_active_tab(4);
             app.set_shelf_copied_index(-1);
         }
         app.set_is_shelf_drop_hover(false);

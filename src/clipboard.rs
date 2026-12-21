@@ -965,10 +965,10 @@ impl ClipboardController {
     }
 
     /// Keeps the relative-timestamp refresh timer active ONLY while the notch
-    /// is visible, expanded, and on the Clipboard tab (`active_tab == 2`).
+    /// is visible, expanded, and on the Clipboard tab (`active_tab == 5`).
     pub fn sync_timer(self: &Rc<Self>, app: &AppWindow) {
         let should_run =
-            app.get_is_notch_visible() && app.get_is_expanded() && app.get_active_tab() == 2;
+            app.get_is_notch_visible() && app.get_is_expanded() && app.get_active_tab() == 5;
         if should_run {
             self.refresh_timestamps();
             if !self.refresh_timer_active.get() {
@@ -985,7 +985,7 @@ impl ClipboardController {
                         };
                         if !app.get_is_notch_visible()
                             || !app.get_is_expanded()
-                            || app.get_active_tab() != 2
+                            || app.get_active_tab() != 5
                         {
                             ctrl.refresh_timer_active.set(false);
                             ctrl.refresh_timer.stop();

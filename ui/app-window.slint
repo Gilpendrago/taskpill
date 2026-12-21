@@ -319,7 +319,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-notch-visible: true;
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
-    in-out property <int> active-tab: 0; // 0: Media, 1: Shelf, 2: Clipboard, 3: Stats, 4: Connect, 5: Tools
+    in-out property <int> active-tab: 0; // 0: Media, 1: Connect, 2: Tools, 3: Stats, 4: Shelf, 5: Clipboard
     in-out property <int> redraw-nonce: 0;
 
     // Live 12-hour local clock (updated via Win32 GetLocalTime)
@@ -439,7 +439,7 @@ export component AppWindow inherits Window {
     property <int> connect-spin-step: 0;
     Timer {
         interval: 90ms;
-        running: root.is-expanded && root.active-tab == 4 && (root.wifi-scanning || root.bt-scanning);
+        running: root.is-expanded && root.active-tab == 1 && (root.wifi-scanning || root.bt-scanning);
         triggered => { root.connect-spin-step = Math.mod(root.connect-spin-step + 1, 8); }
     }
 
@@ -818,7 +818,7 @@ export component AppWindow inherits Window {
 
             // Subtle ambient glow inside the expanded card matching active tab & theme
             Rectangle {
-                x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : (active-tab == 4 ? parent.width / 2 - 190px : parent.width - 280px));
+                x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : (active-tab == 1 ? parent.width / 2 - 190px : parent.width - 280px));
                 y: parent.height - 280px;
                 width: 360px;
                 height: 360px;
@@ -833,7 +833,7 @@ export component AppWindow inherits Window {
                             ? @radial-gradient(circle, #F59E0B26 0%, #FBBF2412 44%, transparent 74%)
                             : (active-tab == 0
                                 ? @radial-gradient(circle, #38BDF824 0%, #818CF812 42%, transparent 74%)
-                                : (active-tab == 4
+                                : (active-tab == 1
                                     ? @radial-gradient(circle, #38BDF822 0%, #60A5FA14 44%, transparent 74%)
                                     : @radial-gradient(circle, #38BDF81A 0%, #818CF80E 45%, transparent 74%)))));
             }
@@ -1528,7 +1528,7 @@ export component AppWindow inherits Window {
                 opacity: 0.0;
                 visible: self.opacity > 0.01;
 
-                // Full header drag area behind tabs & action buttons (click < 5px collapses, drag >= 5px moves)
+                // Full header drag area behind tabs & action buttons (drag-only >= 5px moves; plain click does nothing)
                 header-drag-ta := TouchArea {
                     enabled: root.is-expanded;
                     x: 0px;
@@ -1565,9 +1565,9 @@ export component AppWindow inherits Window {
 
                         // Sliding glossy indicator pill
                         Rectangle {
-                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 93px : (active-tab == 2 ? 179px : (active-tab == 3 ? 289px : (active-tab == 4 ? 375px : 479px))));
+                            x: active-tab == 0 ? 3px : (active-tab == 1 ? 93px : (active-tab == 2 ? 197px : (active-tab == 3 ? 285px : (active-tab == 4 ? 371px : 457px))));
                             y: 3px;
-                            width: active-tab == 0 ? 86px : (active-tab == 1 ? 82px : (active-tab == 2 ? 106px : (active-tab == 3 ? 82px : (active-tab == 4 ? 100px : 84px))));
+                            width: active-tab == 0 ? 86px : (active-tab == 1 ? 100px : (active-tab == 2 ? 84px : (active-tab == 3 ? 82px : (active-tab == 4 ? 82px : 106px))));
                             height: 32px;
                             border-radius: 10px;
                             background: theme-id >= 2
@@ -1594,23 +1594,23 @@ export component AppWindow inherits Window {
                         TabButton {
                             x: 93px;
                             y: 3px;
-                            width: 82px;
-                            label: "Shelf";
+                            width: 100px;
+                            label: "Connect";
                             active: active-tab == 1;
-                            icon-commands: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z";
+                            icon-commands: "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
                             clicked => { active-tab = 1; root.tab-changed(1); }
                         }
                         TabButton {
-                            x: 179px;
+                            x: 197px;
                             y: 3px;
-                            width: 106px;
-                            label: "Clipboard";
+                            width: 84px;
+                            label: "Tools";
                             active: active-tab == 2;
-                            icon-commands: "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2";
+                            icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
                             clicked => { active-tab = 2; root.tab-changed(2); }
                         }
                         TabButton {
-                            x: 289px;
+                            x: 285px;
                             y: 3px;
                             width: 82px;
                             label: "Stats";
@@ -1619,21 +1619,21 @@ export component AppWindow inherits Window {
                             clicked => { active-tab = 3; root.tab-changed(3); }
                         }
                         TabButton {
-                            x: 375px;
+                            x: 371px;
                             y: 3px;
-                            width: 100px;
-                            label: "Connect";
+                            width: 82px;
+                            label: "Shelf";
                             active: active-tab == 4;
-                            icon-commands: "M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
+                            icon-commands: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z";
                             clicked => { active-tab = 4; root.tab-changed(4); }
                         }
                         TabButton {
-                            x: 479px;
+                            x: 457px;
                             y: 3px;
-                            width: 84px;
-                            label: "Tools";
+                            width: 106px;
+                            label: "Clipboard";
                             active: active-tab == 5;
-                            icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
+                            icon-commands: "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2";
                             clicked => { active-tab = 5; root.tab-changed(5); }
                         }
                     }
@@ -2266,9 +2266,9 @@ export component AppWindow inherits Window {
                     }
 
                     // =================================================
-                    // TAB 1: SHELF (820x440 spacious live drop tray & QR Share)
+                    // TAB 4: SHELF (820x440 spacious live drop tray & QR Share)
                     // =================================================
-                    if active-tab == 1 : Rectangle {
+                    if active-tab == 4 : Rectangle {
                         x: 24px;
                         y: 10px;
                         width: 772px;
@@ -3041,9 +3041,9 @@ export component AppWindow inherits Window {
                     }
 
                     // =================================================
-                    // TAB 2: CLIPBOARD (820x440 roomy rows, crisp 13px text)
+                    // TAB 5: CLIPBOARD (820x440 roomy rows, crisp 13px text)
                     // =================================================
-                    if active-tab == 2 : Rectangle {
+                    if active-tab == 5 : Rectangle {
                         x: 24px;
                         y: 10px;
                         width: 772px;
@@ -3609,9 +3609,9 @@ export component AppWindow inherits Window {
                         }
                     }
                     // =================================================
-                    // TAB 4: CONNECT (Native Wi-Fi & Bluetooth Control Center)
+                    // TAB 1: CONNECT (Native Wi-Fi & Bluetooth Control Center)
                     // =================================================
-                    if active-tab == 4 : Rectangle {
+                    if active-tab == 1 : Rectangle {
                         x: 24px;
                         y: 10px;
                         width: 772px;
@@ -5204,9 +5204,9 @@ export component AppWindow inherits Window {
                     }
 
                     // =================================================
-                    // TAB 5: TOOLS (Screen Record, Focus Timer, 5 Premium Themes)
+                    // TAB 2: TOOLS (Screen Record, Focus Timer, 5 Premium Themes)
                     // =================================================
-                    if active-tab == 5 : Rectangle {
+                    if active-tab == 2 : Rectangle {
                         x: 24px;
                         y: 14px;
                         width: 772px;

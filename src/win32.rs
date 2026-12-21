@@ -39,7 +39,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R, VK_V,
+    KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_R, VK_RBUTTON, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, QUNS_PRESENTATION_MODE,
@@ -746,10 +746,6 @@ pub fn set_focus_handoff(window: &slint::Window, active: bool) {
     });
 }
 
-pub fn is_focus_handoff_active() -> bool {
-    FOCUS_HANDOFF_ACTIVE.load(Ordering::Acquire)
-}
-
 /// Opens a Windows `ms-settings:` URI safely via `ShellExecuteW`.
 pub fn open_ms_settings(uri: &str) {
     let verb = to_wide_null("open");
@@ -1267,6 +1263,41 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
 /// Returns true while the physical left mouse button is held down.
 pub fn is_left_mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Returns true while the physical right mouse button is held down.
+pub fn is_right_mouse_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Returns the actual physical screen rect of the enlarged `820x440` card,
+/// derived from `GetWindowRect(hwnd)` adjusted by DPI-scaled transparent canvas padding.
+pub fn expanded_card_screen_rect(window: &slint::Window) -> Option<ScreenRect> {
+    window
+        .with_winit_window(|winit_win| {
+            let hwnd = extract_hwnd(winit_win)?;
+            let scale = winit_win.scale_factor();
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
+                return None;
+            }
+            let pad_x = ((WINDOW_W - EXPANDED_CARD_W) * 0.5 * scale).round() as i32;
+            let pad_top = (CARD_INNER_TOP_LOGICAL * scale).round() as i32;
+            let card_w = (EXPANDED_CARD_W * scale).round() as i32;
+            let card_h = (EXPANDED_CARD_H * scale).round() as i32;
+            Some(ScreenRect {
+                left: wr.left + pad_x,
+                top: wr.top + pad_top,
+                right: wr.left + pad_x + card_w,
+                bottom: wr.top + pad_top + card_h,
+            })
+        })
+        .flatten()
 }
 
 pub fn is_foreground_window_elevated() -> bool {

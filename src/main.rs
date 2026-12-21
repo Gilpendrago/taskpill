@@ -84,10 +84,43 @@ struct ConnectUiContext {
     tab_open: Cell<bool>,
 }
 
+struct OutsideClickState {
+    armed: Cell<bool>,
+    prev_l: Cell<bool>,
+    prev_r: Cell<bool>,
+    context_menu_open: Cell<bool>,
+    timer: Timer,
+}
+
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
     static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
     static CONNECT_UI_CTX: RefCell<Option<ConnectUiContext>> = const { RefCell::new(None) };
+    static OUTSIDE_CLICK_CTX: RefCell<Option<Rc<OutsideClickState>>> = const { RefCell::new(None) };
+}
+
+fn stop_outside_click_watcher() {
+    OUTSIDE_CLICK_CTX.with(|cell| {
+        if let Some(st) = cell.borrow().as_ref() {
+            st.timer.stop();
+            st.armed.set(false);
+            st.prev_l.set(false);
+            st.prev_r.set(false);
+        }
+    });
+}
+
+fn set_context_menu_open(open: bool) {
+    OUTSIDE_CLICK_CTX.with(|cell| {
+        if let Some(st) = cell.borrow().as_ref() {
+            st.context_menu_open.set(open);
+            if !open {
+                st.armed.set(false);
+                st.prev_l.set(win32::is_left_mouse_down());
+                st.prev_r.set(win32::is_right_mouse_down());
+            }
+        }
+    });
 }
 
 fn clear_wifi_password_focus(app: &AppWindow) {
@@ -105,7 +138,7 @@ fn sync_connect_tab(app: &AppWindow) {
     let want_open = app.get_is_notch_visible()
         && !app.get_fullscreen_hidden()
         && app.get_is_expanded()
-        && app.get_active_tab() == 4;
+        && app.get_active_tab() == 1;
     if !want_open {
         clear_wifi_password_focus(app);
     }
@@ -1119,6 +1152,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let collapse_trim_timer = Rc::new(Timer::default());
 
+    OUTSIDE_CLICK_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::new(OutsideClickState {
+            armed: Cell::new(false),
+            prev_l: Cell::new(false),
+            prev_r: Cell::new(false),
+            context_menu_open: Cell::new(false),
+            timer: Timer::default(),
+        }));
+    });
+
 const DRAG_CLICK_THRESHOLD_PX: i32 = 5;
 
 fn should_end_active_drag() -> bool {
@@ -1158,6 +1201,7 @@ fn collapse_notch_now(
     app.set_shelf_copied_index(-1);
     app.set_copied_row_index(-1);
     app.set_is_expanded(false);
+    stop_outside_click_watcher();
     clear_wifi_password_focus(app);
     sync_wave_timer(app, wave_timer, wave_phase);
     stats_ctrl.sync(app);
@@ -1165,6 +1209,108 @@ fn collapse_notch_now(
     sync_connect_tab(app);
     region_shrink_deadline.set(Some(now + Duration::from_millis(460)));
     schedule_collapse_trim(collapse_trim_timer);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_outside_click_watcher(
+    app: &AppWindow,
+    is_dragging: &Rc<Cell<bool>>,
+    shelf_ctrl: &Rc<ShelfController>,
+    leave_deadline: &Rc<Cell<Option<Instant>>>,
+    region_shrink_deadline: &Rc<Cell<Option<Instant>>>,
+    allow_mid_collapse_reenter: &Rc<Cell<bool>>,
+    morph_active_until: &Rc<Cell<Option<Instant>>>,
+    wave_timer: &Rc<Timer>,
+    wave_phase: &Rc<Cell<f32>>,
+    stats_ctrl: &Rc<StatsController>,
+    clipboard_ctrl: &Rc<ClipboardController>,
+    collapse_trim_timer: &Rc<Timer>,
+) {
+    OUTSIDE_CLICK_CTX.with(|cell| {
+        let Some(st) = cell.borrow().clone() else {
+            return;
+        };
+        let l_now = win32::is_left_mouse_down();
+        let r_now = win32::is_right_mouse_down();
+        st.armed.set(!l_now && !r_now);
+        st.prev_l.set(l_now);
+        st.prev_r.set(r_now);
+
+        let weak = app.as_weak();
+        let st_tick = Rc::clone(&st);
+        let is_dragging = is_dragging.clone();
+        let shelf_ctrl = shelf_ctrl.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+
+        st.timer
+            .start(TimerMode::Repeated, Duration::from_millis(25), move || {
+                let Some(app) = weak.upgrade() else {
+                    st_tick.timer.stop();
+                    return;
+                };
+                if !app.get_is_expanded()
+                    || !app.get_is_notch_visible()
+                    || app.get_fullscreen_hidden()
+                {
+                    st_tick.timer.stop();
+                    st_tick.armed.set(false);
+                    return;
+                }
+
+                let l_down = win32::is_left_mouse_down();
+                let r_down = win32::is_right_mouse_down();
+                let was_l = st_tick.prev_l.replace(l_down);
+                let was_r = st_tick.prev_r.replace(r_down);
+                let fresh_l = l_down && !was_l;
+                let fresh_r = r_down && !was_r;
+
+                if is_dragging.get()
+                    || shelf_ctrl.is_drag_out_active()
+                    || st_tick.context_menu_open.get()
+                {
+                    return;
+                }
+
+                if !st_tick.armed.get() {
+                    if !l_down && !r_down {
+                        st_tick.armed.set(true);
+                    }
+                    return;
+                }
+
+                if fresh_l || fresh_r {
+                    let Some((cx, cy)) = win32::cursor_pos() else {
+                        return;
+                    };
+                    let Some(card_rect) = win32::expanded_card_screen_rect(app.window()) else {
+                        return;
+                    };
+                    if !card_rect.contains(cx, cy) {
+                        collapse_notch_now(
+                            &app,
+                            false,
+                            &leave_deadline,
+                            &region_shrink_deadline,
+                            &allow_mid_collapse_reenter,
+                            &morph_active_until,
+                            &wave_timer,
+                            &wave_phase,
+                            &stats_ctrl,
+                            &clipboard_ctrl,
+                            &collapse_trim_timer,
+                        );
+                    }
+                }
+            });
+    });
 }
 
 fn open_notch_now(
@@ -1270,22 +1416,8 @@ fn end_active_drag(
             stats_ctrl,
             clipboard_ctrl,
         );
-    } else if app.get_is_expanded() {
-        // Clean click (< 5px movement) on expanded header drag bar: collapse smoothly.
-        collapse_notch_now(
-            app,
-            false,
-            leave_deadline,
-            region_shrink_deadline,
-            allow_mid_collapse_reenter,
-            morph_active_until,
-            wave_timer,
-            wave_phase,
-            stats_ctrl,
-            clipboard_ctrl,
-            collapse_trim_timer,
-        );
     }
+    // Expanded drag handle is strictly drag-only: plain click (< 5px) never collapses.
 }
 
     // Fast global drag timer (~10ms) driven by Win32 GetCursorPos;
@@ -1523,6 +1655,7 @@ fn end_active_drag(
             app.set_battery_popover_open(false);
             app.set_power_popover_open(false);
             power_ctrl.on_closed(app);
+            stop_outside_click_watcher();
             clear_wifi_password_focus(app);
 
             win32::apply_hit_region_force(app.window(), win32::HitRegionMode::CompactPill, false);
@@ -1583,6 +1716,7 @@ fn end_active_drag(
             app.set_battery_popover_open(false);
             app.set_power_popover_open(false);
             power_ctrl.on_closed(app);
+            stop_outside_click_watcher();
             clear_wifi_password_focus(app);
 
             let target_mode = if app.get_pill_live_wide() {
@@ -1660,9 +1794,10 @@ fn end_active_drag(
                 }
             }
             if let Some((mx, my)) = win32::take_context_menu_request() {
-                // Pause the 1.5s hover-leave collapse timer while the context menu is open
                 leave_deadline.set(None);
+                set_context_menu_open(true);
                 let quit = win32::show_quit_context_menu(mx, my);
+                set_context_menu_open(false);
                 leave_deadline.set(None);
                 if quit {
                     let _ = slint::quit_event_loop();
@@ -1823,44 +1958,40 @@ fn end_active_drag(
                 }
 
                 if external_drag.get() && expanded_rect.contains(cx, cy) {
-                    if app.get_active_tab() != 1 {
-                        app.set_active_tab(1);
+                    if app.get_active_tab() != 4 {
+                        app.set_active_tab(4);
                         stats_ctrl.sync(&app);
                         clipboard_ctrl.sync_timer(&app);
+                        sync_connect_tab(&app);
                     }
                     app.set_is_shelf_drop_hover(true);
                 } else {
                     app.set_is_shelf_drop_hover(false);
                 }
 
-                if expanded_rect.contains(cx, cy)
-                    || lbutton_down
-                    || !app.get_auto_hide()
-                    || win32::is_focus_handoff_active()
-                {
-                    leave_deadline.set(None);
-                } else {
-                    match leave_deadline.get() {
-                        None => {
-                            leave_deadline.set(Some(now + Duration::from_millis(1500)));
-                        }
-                        Some(deadline) if now >= deadline => {
-                            collapse_notch_now(
-                                &app,
-                                true,
-                                &leave_deadline,
-                                &region_shrink_deadline,
-                                &allow_mid_collapse_reenter,
-                                &morph_active_until,
-                                &wave_timer,
-                                &wave_phase,
-                                &stats_ctrl,
-                                &clipboard_ctrl,
-                                &collapse_trim_timer,
-                            );
-                        }
-                        Some(_) => {}
-                    }
+                // Hover-leave auto-collapse is disabled: keep expanded open until explicit Collapse
+                // button click, click outside the 820x440 card, or an explicit system/action collapse.
+                leave_deadline.set(None);
+                if !OUTSIDE_CLICK_CTX.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .map(|s| s.timer.running())
+                        .unwrap_or(false)
+                }) {
+                    start_outside_click_watcher(
+                        &app,
+                        &is_dragging,
+                        &shelf_ctrl,
+                        &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
+                        &morph_active_until,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                        &collapse_trim_timer,
+                    );
                 }
             } else {
                 leave_deadline.set(None);
@@ -1875,7 +2006,7 @@ fn end_active_drag(
 
                 if external_drag_over || mid_collapse_reenter {
                     if external_drag_over {
-                        app.set_active_tab(1);
+                        app.set_active_tab(4);
                         app.set_is_shelf_drop_hover(true);
                     } else {
                         app.set_is_shelf_drop_hover(false);
@@ -1974,6 +2105,7 @@ fn end_active_drag(
             app.set_is_shelf_drop_hover(false);
             app.set_is_expanded(false);
             app.set_fullscreen_hidden(true);
+            stop_outside_click_watcher();
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
@@ -2913,6 +3045,7 @@ fn end_active_drag(
                         allow_mid_collapse_reenter.set(false);
                         wide_shrink_deadline.set(None);
                         app.set_is_expanded(false);
+                        stop_outside_click_watcher();
                         app.set_is_notch_visible(next_vis);
 
                         win32::set_window_visible(app.window(), next_vis);
@@ -2950,6 +3083,9 @@ fn end_active_drag(
     win32::unregister_session_notification();
     win32::unregister_clipboard_listener();
     win32::destroy_menu_helper();
+    OUTSIDE_CLICK_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     CONNECT_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
