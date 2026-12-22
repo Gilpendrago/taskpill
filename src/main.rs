@@ -14,6 +14,7 @@ mod stats;
 mod status;
 mod tray;
 mod volume;
+mod weather;
 mod wifi;
 mod win32;
 
@@ -31,6 +32,7 @@ use slint::{
     Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
 use stats::{StatsCollector, StatsSnapshot};
+use weather::{CachedGeo, WeatherCommand, WeatherSnapshot};
 use wifi::WifiCommand;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::window::WindowLevel;
@@ -117,6 +119,7 @@ thread_local! {
     static OUTSIDE_CLICK_CTX: RefCell<Option<Rc<OutsideClickState>>> = const { RefCell::new(None) };
     static GLASS_UI_CTX: RefCell<Option<GlassUiContext>> = const { RefCell::new(None) };
     static HARDWARE_UI_CTX: RefCell<Option<HardwareUiContext>> = const { RefCell::new(None) };
+    static CONFIG_UI_CTX: RefCell<Option<Rc<RefCell<config::AppConfig>>>> = const { RefCell::new(None) };
 }
 
 fn compute_glass_target(app: &AppWindow, is_dragging: bool) -> glass::GlassFrameTarget {
@@ -1092,6 +1095,28 @@ fn update_bar_model(model: &Rc<VecModel<f32>>, values: &[f32; stats::HISTORY_BAR
     }
 }
 
+fn apply_weather_snapshot(app: &AppWindow, snap: WeatherSnapshot) {
+    if let Some(geo) = snap.resolved_geo {
+        CONFIG_UI_CTX.with(|cell| {
+            if let Some(config_state) = cell.borrow().as_ref() {
+                let mut cfg = config_state.borrow_mut();
+                cfg.weather_city = Some(geo.city);
+                cfg.weather_lat = Some(geo.lat);
+                cfg.weather_lon = Some(geo.lon);
+                config::save_config(&cfg);
+            }
+        });
+    }
+    app.set_weather_temp(SharedString::from(snap.temp_text));
+    app.set_weather_condition(SharedString::from(snap.condition));
+    app.set_weather_high_low(SharedString::from(snap.high_low));
+    app.set_weather_city(SharedString::from(snap.city));
+    app.set_weather_icon_kind(snap.icon_kind);
+    app.set_weather_is_day(snap.is_day);
+    app.set_weather_has_data(snap.has_data);
+    app.set_weather_loading(snap.loading);
+}
+
 fn apply_stats_snapshot(
     app: &AppWindow,
     snap: StatsSnapshot,
@@ -1101,13 +1126,21 @@ fn apply_stats_snapshot(
     if let Some(cpu_percent) = snap.cpu_percent {
         app.set_cpu_percent(SharedString::from(cpu_percent));
     }
+    if let Some(cpu_ratio) = snap.cpu_ratio {
+        app.set_cpu_ratio(cpu_ratio);
+    }
     if let Some(cpu_freq) = snap.cpu_freq {
         app.set_cpu_freq(SharedString::from(cpu_freq));
     }
+    app.set_gpu_label(SharedString::from(snap.gpu_label));
+    app.set_gpu_value(SharedString::from(snap.gpu_value));
+    app.set_gpu_ratio(snap.gpu_ratio);
     app.set_mem_percent(SharedString::from(snap.mem_percent));
     app.set_mem_ratio(snap.mem_ratio);
     app.set_mem_detail(SharedString::from(snap.mem_detail));
     app.set_notch_ram(SharedString::from(snap.notch_ram));
+    app.set_net_down_str(SharedString::from(snap.net_down_str));
+    app.set_net_up_str(SharedString::from(snap.net_up_str));
     if let Some(cpu_bars) = snap.cpu_bars {
         update_bar_model(cpu_bars_model, &cpu_bars);
     }
@@ -1155,8 +1188,9 @@ impl StatsController {
     }
 
     fn sync(self: &Rc<Self>, app: &AppWindow) {
-        let should_poll =
-            app.get_is_notch_visible() && app.get_is_expanded() && app.get_active_tab() == 3;
+        let should_poll = app.get_is_notch_visible()
+            && app.get_is_expanded()
+            && matches!(app.get_active_tab(), 3 | 6);
         if should_poll == self.active.get() {
             return;
         }
@@ -1192,7 +1226,7 @@ impl StatsController {
                     if !ctrl.active.get()
                         || !app.get_is_notch_visible()
                         || !app.get_is_expanded()
-                        || app.get_active_tab() != 3
+                        || !matches!(app.get_active_tab(), 3 | 6)
                     {
                         ctrl.active.set(false);
                         ctrl.refresh_timer.stop();
@@ -1229,7 +1263,7 @@ impl StatsController {
                             if !ctrl_rep.active.get()
                                 || !app.get_is_notch_visible()
                                 || !app.get_is_expanded()
-                                || app.get_active_tab() != 3
+                                || !matches!(app.get_active_tab(), 3 | 6)
                             {
                                 ctrl_rep.active.set(false);
                                 ctrl_rep.refresh_timer.stop();
@@ -1277,6 +1311,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load persistent config (%LOCALAPPDATA%\notchrs\config.json) and apply saved theme before first paint
     let config_state = Rc::new(RefCell::new(config::load_config()));
+    CONFIG_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(config_state.clone());
+    });
     app.set_theme_id(config_state.borrow().theme_id());
     app.set_is_glass_theme(config_state.borrow().is_glass());
     let fullscreen_auto_hide = Rc::new(Cell::new(config_state.borrow().fullscreen_auto_hide));
@@ -1484,6 +1521,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tab_open: Cell::new(false),
         });
     });
+
+    // Location-free WinHTTP Weather worker for Widgets Bento tab (Tab 6)
+    let initial_weather_geo = {
+        let cfg = config_state.borrow();
+        match (cfg.weather_city.as_ref(), cfg.weather_lat, cfg.weather_lon) {
+            (Some(city), Some(lat), Some(lon)) if !city.trim().is_empty() && lat.is_finite() && lon.is_finite() => {
+                app.set_weather_city(SharedString::from(city.as_str()));
+                Some(CachedGeo {
+                    city: city.clone(),
+                    lat,
+                    lon,
+                })
+            }
+            _ => None,
+        }
+    };
+    let weather_tx = {
+        let weak = app.as_weak();
+        weather::spawn_weather_backend(initial_weather_geo, move |snap| {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    apply_weather_snapshot(&app, snap);
+                }
+            });
+        })
+    };
 
     // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
     let startup_trim_timer = Timer::default();
@@ -3234,6 +3298,21 @@ fn end_active_drag(
             if let Some(app) = weak.upgrade() {
                 focus.reset(&app);
             }
+        });
+    }
+
+    // Widgets Bento tab manual weather refresh callback
+    {
+        let weak = app.as_weak();
+        let tx = weather_tx.clone();
+        app.on_weather_refresh(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_weather_loading(true);
+                if !app.get_weather_has_data() {
+                    app.set_weather_condition(SharedString::from("Updating..."));
+                }
+            }
+            let _ = tx.send(WeatherCommand::Refresh);
         });
     }
 

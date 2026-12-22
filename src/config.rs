@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AppConfig {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub theme: String,
     pub fullscreen_auto_hide: bool,
+    pub weather_city: Option<String>,
+    pub weather_lat: Option<f64>,
+    pub weather_lon: Option<f64>,
 }
 
 impl Default for AppConfig {
@@ -15,6 +18,9 @@ impl Default for AppConfig {
             y: None,
             theme: "obsidian".to_string(),
             fullscreen_auto_hide: true,
+            weather_city: None,
+            weather_lat: None,
+            weather_lon: None,
         }
     }
 }
@@ -138,14 +144,42 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         Some(v) => v.to_string(),
         None => "null".to_string(),
     };
+    let city_str = match &cfg.weather_city {
+        Some(s) if !s.trim().is_empty() => format!("\"{}\"", escape_json_str(s.trim())),
+        _ => "null".to_string(),
+    };
+    let lat_str = match cfg.weather_lat {
+        Some(v) if v.is_finite() => format!("{v:.4}"),
+        _ => "null".to_string(),
+    };
+    let lon_str = match cfg.weather_lon {
+        Some(v) if v.is_finite() => format!("{v:.4}"),
+        _ => "null".to_string(),
+    };
     format!(
-        "{{\n  \"x\": {x_str},\n  \"y\": {y_str},\n  \"theme\": \"{theme}\",\n  \"fullscreen_auto_hide\": {}\n}}\n",
+        "{{\n  \"x\": {x_str},\n  \"y\": {y_str},\n  \"theme\": \"{theme}\",\n  \"fullscreen_auto_hide\": {},\n  \"weather_city\": {city_str},\n  \"weather_lat\": {lat_str},\n  \"weather_lon\": {lon_str}\n}}\n",
         if cfg.fullscreen_auto_hide {
             "true"
         } else {
             "false"
         }
     )
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn parse_config_json(input: &str) -> Option<AppConfig> {
@@ -176,6 +210,9 @@ pub fn parse_config_json(input: &str) -> Option<AppConfig> {
                 cfg.theme = s;
             }
             "fullscreen_auto_hide" => cfg.fullscreen_auto_hide = parser.parse_bool()?,
+            "weather_city" => cfg.weather_city = parser.parse_opt_string()?,
+            "weather_lat" => cfg.weather_lat = parser.parse_opt_f64()?,
+            "weather_lon" => cfg.weather_lon = parser.parse_opt_f64()?,
             _ => parser.skip_value()?,
         }
 
@@ -287,6 +324,72 @@ impl<'a> JsonParser<'a> {
         let num_str = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
         let val = num_str.parse::<i32>().ok()?;
         Some(Some(val))
+    }
+
+    fn parse_opt_string(&mut self) -> Option<Option<String>> {
+        if self.consume_lit(b"null") {
+            return Some(None);
+        }
+        let s = self.parse_string()?;
+        Some(Some(s))
+    }
+
+    fn parse_opt_f64(&mut self) -> Option<Option<f64>> {
+        if self.consume_lit(b"null") {
+            return Some(None);
+        }
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        if self.consume_byte(b'.') {
+            let frac_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos == frac_start {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        let num_str = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let val = num_str.parse::<f64>().ok()?;
+        if val.is_finite() {
+            Some(Some(val))
+        } else {
+            None
+        }
     }
 
     fn parse_string(&mut self) -> Option<String> {
@@ -444,6 +547,9 @@ mod tests {
             y: Some(42),
             theme: "glass".to_string(),
             fullscreen_auto_hide: false,
+            weather_city: Some("Bengaluru".to_string()),
+            weather_lat: Some(12.9716),
+            weather_lon: Some(77.5946),
         };
         let json = serialize_config_json(&cfg);
         let parsed = parse_config_json(&json).expect("valid json");

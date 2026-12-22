@@ -40,6 +40,140 @@ export struct BtDeviceItem {
     battery: int,  // -1 if unavailable, else 0..=100
 }
 
+export struct CalendarDayItem {
+    label: string,
+    day-num: string,
+    is-today: bool,
+}
+
+component FocusProgressRing inherits Rectangle {
+    in property <float> progress: 1.0;
+    in property <color> track-color: rgba(255, 255, 255, 0.12);
+    in property <color> fill-color: #38BDF8;
+    property <float> clamped: clamp(root.progress, 0.0, 0.9999);
+    property <angle> end-angle: -90deg + root.clamped * 360deg;
+    property <float> ex: 50.0 + 42.0 * Math.cos(root.end-angle);
+    property <float> ey: 50.0 + 42.0 * Math.sin(root.end-angle);
+
+    width: 88px;
+    height: 88px;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        commands: "M 50 8 A 42 42 0 1 1 49.99 8 Z";
+        fill: transparent;
+        stroke: root.track-color;
+        stroke-width: 6.5px;
+    }
+
+    if root.progress > 0.002 : Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fill: transparent;
+        stroke: root.fill-color;
+        stroke-width: 6.5px;
+        stroke-line-cap: round;
+        MoveTo { x: 50; y: 8; }
+        ArcTo {
+            radius-x: 42;
+            radius-y: 42;
+            x-rotation: 0;
+            large-arc: root.clamped > 0.5;
+            sweep: true;
+            x: root.ex;
+            y: root.ey;
+        }
+    }
+}
+
+component WeatherGlyph inherits Rectangle {
+    in property <int> icon-kind: 1; // 0=Clear, 1=Partly cloudy, 2=Overcast, 3=Fog, 4=Rain, 5=Snow, 6=Showers, 7=Thunderstorm
+    in property <bool> is-day: true;
+
+    width: 34px;
+    height: 34px;
+
+    // 0: Clear (Sun or Moon)
+    if root.icon-kind == 0 && root.is-day : Path {
+        width: 28px; height: 28px; x: 3px; y: 3px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M6.34 17.66l-1.41 1.41 M19.07 4.93l-1.41 1.41";
+        fill: transparent; stroke: #FBBF24; stroke-width: 2px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    if root.icon-kind == 0 && !root.is-day : Path {
+        width: 26px; height: 26px; x: 4px; y: 4px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z";
+        fill: #CBD5E122; stroke: #E2E8F0; stroke-width: 1.9px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    // 1: Partly cloudy
+    if root.icon-kind == 1 && root.is-day : Path {
+        width: 16px; height: 16px; x: 14px; y: 3px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M12 2v2 M17.66 6.34l1.41-1.41 M20 12h2";
+        fill: transparent; stroke: #FBBF24; stroke-width: 2.2px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    if root.icon-kind == 1 : Path {
+        width: 28px; height: 28px; x: 1px; y: 6px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z";
+        fill: #E2E8F020; stroke: #F1F5F9; stroke-width: 1.8px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    // 2: Overcast
+    if root.icon-kind == 2 : Path {
+        width: 30px; height: 30px; x: 2px; y: 3px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z";
+        fill: #94A3B828; stroke: #CBD5E1; stroke-width: 1.9px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    // 3: Fog
+    if root.icon-kind == 3 : Path {
+        width: 28px; height: 28px; x: 3px; y: 3px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242 M4 19h16 M6 22h12";
+        fill: transparent; stroke: #CBD5E1; stroke-width: 1.9px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    // 4 & 6: Rain / Showers
+    if root.icon-kind == 4 || root.icon-kind == 6 : Path {
+        width: 28px; height: 28px; x: 3px; y: 2px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242 M8 19v2 M12 17v4 M16 19v2";
+        fill: transparent; stroke: #7DD3FC; stroke-width: 1.9px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    // 5: Snow
+    if root.icon-kind == 5 : Path {
+        width: 28px; height: 28px; x: 3px; y: 2px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242 M8 18h.01 M12 20h.01 M16 18h.01 M10 22h.01 M14 22h.01";
+        fill: transparent; stroke: #E0F2FE; stroke-width: 2.2px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+    // 7: Thunderstorm
+    if root.icon-kind == 7 : Path {
+        width: 28px; height: 28px; x: 3px; y: 2px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        commands: "M6 16.326A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 .5 8.973 M13 12l-3 5h4l-3 5";
+        fill: transparent; stroke: #FCD34D; stroke-width: 1.9px;
+        stroke-line-cap: round; stroke-line-join: round;
+    }
+}
+
 component TogglePill inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> busy: false;
@@ -539,10 +673,9 @@ component ControlTile inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        spacing: 12px;
-        alignment: start;
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 10px;
 
         Rectangle {
             width: 36px;
@@ -641,21 +774,20 @@ component SplitControlTile inherits Rectangle {
                 y: 0px;
                 width: parent.width;
                 height: parent.height;
-                padding-left: 14px;
-                padding-right: 10px;
-                spacing: 12px;
-                alignment: start;
+                padding-left: 12px;
+                padding-right: 8px;
+                spacing: 10px;
 
                 Rectangle {
-                    width: 38px;
-                    height: 38px;
+                    width: 34px;
+                    height: 34px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 19px;
+                    border-radius: 17px;
                     background: root.active ? rgba(255, 255, 255, 0.22) : rgba(255, 255, 255, 0.08);
 
                     Path {
-                        width: 18px;
-                        height: 18px;
+                        width: 16px;
+                        height: 16px;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         viewbox-x: 0;
@@ -721,9 +853,9 @@ component SplitControlTile inherits Rectangle {
             }
         }
 
-        // Right zone: dedicated 44px full-height expand button with bright crisp '>' chevron
+        // Right zone: dedicated 36px full-height expand button with bright crisp '>' chevron
         Rectangle {
-            width: 44px;
+            width: 36px;
             height: parent.height;
             clip: true;
             background: right-ta.pressed
@@ -798,7 +930,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-notch-visible: true;
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
-    in-out property <int> active-tab: 0; // 0: Media, 1: Control Center, 2: Tools, 3: Stats, 4: Shelf, 5: Clipboard
+    in-out property <int> active-tab: 0; // 0: Media, 1: Control Center, 2: Tools, 3: Stats, 4: Shelf, 5: Clipboard, 6: Widgets
     in-out property <int> control-center-subtab: 0; // 0: Controls, 1: Wi-Fi, 2: Bluetooth
     in-out property <int> brightness-percent: 70;
     in-out property <bool> brightness-available: true;
@@ -1070,16 +1202,40 @@ export component AppWindow inherits Window {
     in-out property <[ClipboardItem]> clipboard-items: [];
     in-out property <int> copied-row-index: -1;
 
-    // Stats tab live state (NO CPU temperatures per spec)
+    // Stats tab & Widgets Bento live state (NO CPU temperatures per spec)
     in-out property <string> cpu-percent: "--%";
+    in-out property <float> cpu-ratio: 0.0;
     in-out property <string> cpu-freq: "-- GHz";
+    in-out property <string> gpu-label: "GPU";
+    in-out property <string> gpu-value: "--%";
+    in-out property <float> gpu-ratio: 0.0;
     in-out property <string> mem-percent: "--%";
     in-out property <float> mem-ratio: 0.0;
     in-out property <string> mem-detail: "-- / -- GB";
     in-out property <string> notch-ram: "Notch RAM: -- MB";
+    in-out property <string> net-down-str: "0 B/s";
+    in-out property <string> net-up-str: "0 B/s";
     in-out property <[float]> cpu-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     in-out property <[float]> mem-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     in-out property <bool> auto-hide: true;
+
+    // Widgets Bento tab (Tab 6): Date & 7-Day Week Strip
+    in-out property <string> cal-day-num: "22";
+    in-out property <string> cal-weekday: "TUE";
+    in-out property <string> cal-month: "DEC";
+    in-out property <string> cal-week-label: "Week 52";
+    in-out property <[CalendarDayItem]> cal-week-days: [];
+
+    // Widgets Bento tab (Tab 6): Live Weather (Location-free IP geo + Open-Meteo)
+    in-out property <string> weather-temp: "--°";
+    in-out property <string> weather-condition: "Updating...";
+    in-out property <string> weather-high-low: "";
+    in-out property <string> weather-city: "";
+    in-out property <int> weather-icon-kind: 1;
+    in-out property <bool> weather-is-day: true;
+    in-out property <bool> weather-has-data: false;
+    in-out property <bool> weather-loading: false;
+    callback weather-refresh();
 
     // Callbacks to Rust
     callback start-drag();
@@ -1439,7 +1595,7 @@ export component AppWindow inherits Window {
 
             // Subtle ambient glow inside the expanded card matching active tab & theme (when no Media art bleed)
             Rectangle {
-                x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : (active-tab == 1 ? parent.width / 2 - 190px : parent.width - 280px));
+                x: active-tab == 0 ? -36px : (active-tab == 3 ? -18px : (active-tab == 1 || active-tab == 6 ? parent.width / 2 - 190px : parent.width - 280px));
                 y: parent.height - 280px;
                 width: 360px;
                 height: 360px;
@@ -2072,18 +2228,18 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Header bar: centered compact monochrome 6-icon tab switcher + ONLY 3 circular icon buttons right
+                // Header bar: centered compact monochrome 7-icon tab switcher + ONLY 3 circular icon buttons right
                 Rectangle {
                     x: 24px;
                     y: 14px;
                     width: 772px;
                     height: 38px;
 
-                    // Center: Compact NotchPixel-style icon-only 6-tab switcher with sliding frosted capsule pill
+                    // Center: Compact NotchPixel-style icon-only 7-tab switcher with sliding frosted capsule pill
                     Rectangle {
                         x: (parent.width - self.width) / 2;
                         y: 1px;
-                        width: 249px;
+                        width: 290px;
                         height: 36px;
                         border-radius: 18px;
                         background: is-glass-theme ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.05);
@@ -2194,6 +2350,20 @@ export component AppWindow inherits Window {
                                 if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
                             }
                             clicked => { active-tab = 5; root.tab-changed(5); }
+                        }
+                        // 6: Widgets (2x2 Glass Bento Grid)
+                        TabButton {
+                            x: 249px;
+                            y: 3px;
+                            tip-id: 106;
+                            label: "Widgets";
+                            active: active-tab == 6;
+                            border-radius: 15px;
+                            icon-commands: "M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z";
+                            hover-changed(hov, id, lbl, ax, ay, w, h) => {
+                                if (hov) { root.show-tip(id, lbl, ax, ay, w, h); } else { root.hide-tip(id); }
+                            }
+                            clicked => { active-tab = 6; root.tab-changed(6); }
                         }
                     }
 
@@ -4223,9 +4393,9 @@ export component AppWindow inherits Window {
                     // TAB 1: CONTROL CENTER (Decluttered: 2 Tall Sliders + 6 Unique Tiles + Split > Drawers)
                     // =================================================
                     if active-tab == 1 : Rectangle {
-                        x: 24px;
+                        x: 0px;
                         y: 10px;
-                        width: 772px;
+                        width: 820px;
                         height: 348px;
 
                         // Sub-view 0: Main Control Center (default — zero bottom bar, zero duplicates)
@@ -4236,10 +4406,9 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             padding-top: 18px;
                             padding-bottom: 18px;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            spacing: 24px;
-                            alignment: center;
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            spacing: 16px;
 
                             // Left: Two taller vertical pure-white fill sliders (Brightness + Volume, 290px tall)
                             HorizontalLayout {
@@ -4418,9 +4587,9 @@ export component AppWindow inherits Window {
 
                         // Sub-view 1: Full Wi-Fi detail drawer with clean "← Wi-Fi" back button
                         if root.control-center-subtab == 1 : VerticalLayout {
-                            x: 0px;
+                            x: 24px;
                             y: 0px;
-                            width: parent.width;
+                            width: 772px;
                             height: parent.height;
                             spacing: 8px;
 
@@ -5473,9 +5642,9 @@ export component AppWindow inherits Window {
                             // SUB-VIEW 2: FULL BLUETOOTH DETAIL DRAWER (with "← Bluetooth" back button)
                             // -------------------------------------------------
                             if root.control-center-subtab == 2 : VerticalLayout {
-                                x: 0px;
+                                x: 24px;
                                 y: 0px;
-                                width: parent.width;
+                                width: 772px;
                                 height: parent.height;
                                 spacing: 8px;
 
@@ -6766,6 +6935,743 @@ export component AppWindow inherits Window {
                                             alignment: space-between;
                                             Text { text: "Titanium"; font-size: 10px; font-weight: root.theme-id == 6 ? 700 : 500; color: #FFFBEB; vertical-alignment: center; overflow: elide; }
                                             if parent.active : Rectangle { width: 6px; height: 6px; y: 5px; border-radius: 3px; background: #FBBF24; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // =================================================
+                    // TAB 6: WIDGETS (2x2 NotchPixel Glass Bento Dashboard)
+                    // =================================================
+                    if active-tab == 6 : Rectangle {
+                        x: 20px;
+                        y: 12px;
+                        width: 780px;
+                        height: 350px;
+
+                        // Top-Left Bento Card: Date & 7-Day Calendar Strip
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 383px;
+                            height: 168px;
+                            border-radius: 20px;
+                            background: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : root.subcard-bg;
+                            border-width: 1px;
+                            border-color: root.subcard-border;
+                            clip: true;
+
+                            // Subtle top specular inner rim
+                            Rectangle {
+                                x: 18px; y: 0.5px; width: parent.width - 36px; height: 1px;
+                                background: @linear-gradient(90deg, transparent 0%, root.rim-highlight 30%, root.rim-highlight 70%, transparent 100%);
+                                opacity: root.is-glass-theme ? 0.9 : 0.45;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                padding-top: 16px;
+                                padding-bottom: 16px;
+                                alignment: space-between;
+
+                                // Top date header row
+                                HorizontalLayout {
+                                    alignment: space-between;
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: root.cal-day-num;
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 46px;
+                                            font-weight: 800;
+                                            color: #F8FAFC;
+                                            vertical-alignment: center;
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 1px;
+
+                                            Text {
+                                                text: root.cal-weekday;
+                                                font-family: "Segoe UI Variable";
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                letter-spacing: 1.0px;
+                                                color: root.theme-accent;
+                                            }
+                                            Text {
+                                                text: root.cal-month;
+                                                font-family: "Segoe UI Variable";
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                letter-spacing: 1.0px;
+                                                color: #94A3B8;
+                                            }
+                                        }
+                                    }
+
+                                    // Week badge pill
+                                    Rectangle {
+                                        y: 6px;
+                                        height: 24px;
+                                        width: week-lbl.preferred-width + 20px;
+                                        border-radius: 12px;
+                                        background: rgba(255, 255, 255, 0.08);
+                                        border-width: 1px;
+                                        border-color: rgba(255, 255, 255, 0.14);
+
+                                        week-lbl := Text {
+                                            text: root.cal-week-label;
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: #CBD5E1;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // 7-column Monday-to-Sunday strip
+                                HorizontalLayout {
+                                    spacing: 6px;
+
+                                    for day in root.cal-week-days : Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 54px;
+                                        border-radius: 14px;
+                                        background: day.is-today
+                                            ? #F8FAFC
+                                            : (root.is-glass-theme ? rgba(255, 255, 255, 0.05) : rgba(255, 255, 255, 0.03));
+                                        border-width: day.is-today ? 0px : 1px;
+                                        border-color: rgba(255, 255, 255, 0.06);
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 4px;
+
+                                            Text {
+                                                text: day.label;
+                                                font-family: "Segoe UI Variable";
+                                                font-size: 10.5px;
+                                                font-weight: 600;
+                                                color: day.is-today ? #475569 : #94A3B8;
+                                                horizontal-alignment: center;
+                                            }
+                                            Text {
+                                                text: day.day-num;
+                                                font-family: "Consolas";
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                color: day.is-today ? #090B10 : #E2E8F0;
+                                                horizontal-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Top-Right Bento Card: Circular Focus Timer (synced 100% with pill & Tools tab)
+                        Rectangle {
+                            x: 397px;
+                            y: 0px;
+                            width: 383px;
+                            height: 168px;
+                            border-radius: 20px;
+                            background: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : root.subcard-bg;
+                            border-width: 1px;
+                            border-color: root.timer-done-pulse ? #34D399CC : root.subcard-border;
+                            clip: true;
+
+                            Rectangle {
+                                x: 18px; y: 0.5px; width: parent.width - 36px; height: 1px;
+                                background: @linear-gradient(90deg, transparent 0%, root.rim-highlight 30%, root.rim-highlight 70%, transparent 100%);
+                                opacity: root.is-glass-theme ? 0.9 : 0.45;
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 22px;
+                                padding-right: 22px;
+                                spacing: 22px;
+                                alignment: start;
+
+                                // Left: Crisp circular progress ring with monospace MM:SS inside
+                                Rectangle {
+                                    width: 96px;
+                                    height: 96px;
+                                    y: (parent.height - self.height) / 2;
+
+                                    FocusProgressRing {
+                                        width: 96px;
+                                        height: 96px;
+                                        progress: root.timer-progress;
+                                        track-color: rgba(255, 255, 255, 0.12);
+                                        fill-color: root.timer-done-pulse ? #34D399
+                                            : (root.timer-running ? root.theme-accent
+                                                : (root.timer-badge-visible ? #F59E0B : root.theme-accent));
+                                    }
+
+                                    Text {
+                                        text: root.timer-text;
+                                        font-family: "Consolas";
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                        color: root.timer-done-pulse ? #6EE7B7
+                                            : (root.timer-running ? #F8FAFC
+                                                : (root.timer-badge-visible ? #FDE68A : #F8FAFC));
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                // Right: Title, target subtitle, Play/Pause white button, -5/+5 steppers, reset
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 14px;
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: "Focus timer";
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 16px;
+                                            font-weight: 700;
+                                            color: #F8FAFC;
+                                        }
+                                        Text {
+                                            text: root.timer-running
+                                                ? (root.timer-preset-mins + " min · Running")
+                                                : (root.timer-badge-visible
+                                                    ? (root.timer-preset-mins + " min · Paused")
+                                                    : (root.timer-preset-mins + " min"));
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            color: root.timer-running ? root.theme-accent
+                                                : (root.timer-badge-visible ? #FCD34D : #94A3B8);
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+
+                                        // Circular white Play / Pause button
+                                        Rectangle {
+                                            width: 40px;
+                                            height: 40px;
+                                            border-radius: 20px;
+                                            background: wf-play-ta.pressed ? #CBD5E1
+                                                : (wf-play-ta.has-hover ? #FFFFFF : #F1F5F9);
+                                            animate background { duration: 120ms; }
+
+                                            wf-play-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(201, root.timer-running ? "Pause Timer" : "Start Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(201);
+                                                    }
+                                                }
+                                                clicked => { root.timer-toggle-run(); }
+                                            }
+
+                                            Path {
+                                                width: 15px;
+                                                height: 15px;
+                                                x: root.timer-running ? 12.5px : 13.5px;
+                                                y: 12.5px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                commands: root.timer-running
+                                                    ? "M6 4h4v16H6z M14 4h4v16h-4z"
+                                                    : "M6 4l14 8-14 8V4z";
+                                                fill: #090B10;
+                                            }
+                                        }
+
+                                        // -5m stepper (enabled when paused)
+                                        Rectangle {
+                                            width: 34px;
+                                            height: 34px;
+                                            y: 3px;
+                                            border-radius: 17px;
+                                            opacity: root.timer-running ? 0.35 : 1.0;
+                                            background: wf-minus-ta.pressed ? rgba(255, 255, 255, 0.22)
+                                                : (wf-minus-ta.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.08));
+                                            border-width: 1px;
+                                            border-color: rgba(255, 255, 255, 0.14);
+                                            animate background, opacity { duration: 120ms; }
+
+                                            wf-minus-ta := TouchArea {
+                                                enabled: root.is-expanded && !root.timer-running;
+                                                mouse-cursor: !root.timer-running ? pointer : default;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(202, "-5 min", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(202);
+                                                    }
+                                                }
+                                                clicked => { root.timer-adjust-mins(-5); }
+                                            }
+
+                                            Path {
+                                                width: 14px; height: 14px; x: 10px; y: 10px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                commands: "M5 12h14";
+                                                fill: transparent; stroke: #F8FAFC; stroke-width: 2.3px; stroke-line-cap: round;
+                                            }
+                                        }
+
+                                        // +5m stepper (enabled when paused)
+                                        Rectangle {
+                                            width: 34px;
+                                            height: 34px;
+                                            y: 3px;
+                                            border-radius: 17px;
+                                            opacity: root.timer-running ? 0.35 : 1.0;
+                                            background: wf-plus-ta.pressed ? rgba(255, 255, 255, 0.22)
+                                                : (wf-plus-ta.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.08));
+                                            border-width: 1px;
+                                            border-color: rgba(255, 255, 255, 0.14);
+                                            animate background, opacity { duration: 120ms; }
+
+                                            wf-plus-ta := TouchArea {
+                                                enabled: root.is-expanded && !root.timer-running;
+                                                mouse-cursor: !root.timer-running ? pointer : default;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(203, "+5 min", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(203);
+                                                    }
+                                                }
+                                                clicked => { root.timer-adjust-mins(5); }
+                                            }
+
+                                            Path {
+                                                width: 14px; height: 14px; x: 10px; y: 10px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                commands: "M12 5v14 M5 12h14";
+                                                fill: transparent; stroke: #F8FAFC; stroke-width: 2.3px; stroke-line-cap: round;
+                                            }
+                                        }
+
+                                        // Reset icon button
+                                        Rectangle {
+                                            width: 34px;
+                                            height: 34px;
+                                            y: 3px;
+                                            border-radius: 17px;
+                                            background: wf-reset-ta.pressed ? rgba(255, 255, 255, 0.20)
+                                                : (wf-reset-ta.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.06));
+                                            border-width: 1px;
+                                            border-color: rgba(255, 255, 255, 0.12);
+                                            animate background { duration: 120ms; }
+
+                                            wf-reset-ta := TouchArea {
+                                                enabled: root.is-expanded;
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        root.show-tip(204, "Reset Timer", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        root.hide-tip(204);
+                                                    }
+                                                }
+                                                clicked => { root.timer-reset(); }
+                                            }
+
+                                            Path {
+                                                width: 14px; height: 14px; x: 10px; y: 10px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                commands: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5";
+                                                fill: transparent;
+                                                stroke: wf-reset-ta.has-hover ? #FFFFFF : #CBD5E1;
+                                                stroke-width: 2px;
+                                                stroke-line-cap: round;
+                                                stroke-line-join: round;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bottom-Left Bento Card: Live Weather (Location-free IP geo + Open-Meteo)
+                        Rectangle {
+                            x: 0px;
+                            y: 182px;
+                            width: 383px;
+                            height: 168px;
+                            border-radius: 20px;
+                            background: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : root.subcard-bg;
+                            border-width: 1px;
+                            border-color: root.subcard-border;
+                            clip: true;
+
+                            Rectangle {
+                                x: 18px; y: 0.5px; width: parent.width - 36px; height: 1px;
+                                background: @linear-gradient(90deg, transparent 0%, root.rim-highlight 30%, root.rim-highlight 70%, transparent 100%);
+                                opacity: root.is-glass-theme ? 0.9 : 0.45;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 22px;
+                                padding-right: 20px;
+                                padding-top: 18px;
+                                padding-bottom: 18px;
+                                alignment: space-between;
+
+                                // Top row: large temperature left | weather glyph + city + refresh right
+                                HorizontalLayout {
+                                    alignment: space-between;
+
+                                    Text {
+                                        text: root.weather-temp;
+                                        font-family: "Segoe UI Variable";
+                                        font-size: 52px;
+                                        font-weight: 700;
+                                        color: #F8FAFC;
+                                        vertical-alignment: center;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            alignment: end;
+                                            spacing: 8px;
+
+                                            WeatherGlyph {
+                                                icon-kind: root.weather-icon-kind;
+                                                is-day: root.weather-is-day;
+                                            }
+
+                                            // Manual refresh button
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                y: 3px;
+                                                border-radius: 14px;
+                                                background: wref-ta.pressed ? rgba(255, 255, 255, 0.20)
+                                                    : (wref-ta.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.06));
+                                                border-width: 1px;
+                                                border-color: rgba(255, 255, 255, 0.12);
+                                                animate background { duration: 120ms; }
+
+                                                wref-ta := TouchArea {
+                                                    enabled: root.is-expanded;
+                                                    mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.show-tip(205, "Refresh weather", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                        } else {
+                                                            root.hide-tip(205);
+                                                        }
+                                                    }
+                                                    clicked => { root.weather-refresh(); }
+                                                }
+
+                                                Path {
+                                                    width: 13px; height: 13px; x: 7.5px; y: 7.5px;
+                                                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                    commands: "M21 12a9 9 0 1 1-2.64-6.36L21 8 M21 3v5h-5";
+                                                    fill: transparent;
+                                                    stroke: root.weather-loading ? root.theme-accent : (wref-ta.has-hover ? #FFFFFF : #CBD5E1);
+                                                    stroke-width: 2px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.weather-city != "" ? root.weather-city : "Auto location";
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            color: #94A3B8;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                // Bottom row: condition (clickable retry when offline) | H/L range
+                                HorizontalLayout {
+                                    alignment: space-between;
+
+                                    Rectangle {
+                                        height: 24px;
+                                        horizontal-stretch: 1;
+                                        background: transparent;
+
+                                        TouchArea {
+                                            enabled: root.is-expanded && !root.weather-has-data && !root.weather-loading;
+                                            mouse-cursor: (!root.weather-has-data && !root.weather-loading) ? pointer : default;
+                                            clicked => { root.weather-refresh(); }
+                                        }
+
+                                        Text {
+                                            text: root.weather-condition;
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 13.5px;
+                                            font-weight: 600;
+                                            color: root.weather-has-data ? #E2E8F0 : root.theme-accent;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    if root.weather-high-low != "" : Text {
+                                        text: root.weather-high-low;
+                                        font-family: "Consolas";
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        color: #94A3B8;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bottom-Right Bento Card: Compact Live System Stats (CPU, GPU/CLK, RAM, Net ↓/↑)
+                        Rectangle {
+                            x: 397px;
+                            y: 182px;
+                            width: 383px;
+                            height: 168px;
+                            border-radius: 20px;
+                            background: root.is-glass-theme ? rgba(255, 255, 255, 0.08) : root.subcard-bg;
+                            border-width: 1px;
+                            border-color: root.subcard-border;
+                            clip: true;
+
+                            Rectangle {
+                                x: 18px; y: 0.5px; width: parent.width - 36px; height: 1px;
+                                background: @linear-gradient(90deg, transparent 0%, root.rim-highlight 30%, root.rim-highlight 70%, transparent 100%);
+                                opacity: root.is-glass-theme ? 0.9 : 0.45;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 22px;
+                                padding-right: 22px;
+                                padding-top: 22px;
+                                padding-bottom: 18px;
+                                alignment: space-between;
+
+                                // 3 sleek horizontal bars: CPU, GPU/CLK, RAM
+                                VerticalLayout {
+                                    spacing: 16px;
+
+                                    // CPU row
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        height: 18px;
+
+                                        Text {
+                                            width: 34px;
+                                            text: "CPU";
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.6px;
+                                            color: #94A3B8;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 7px;
+                                            y: 5.5px;
+                                            border-radius: 3.5px;
+                                            background: rgba(255, 255, 255, 0.10);
+                                            clip: true;
+
+                                            Rectangle {
+                                                x: 0px; y: 0px;
+                                                width: parent.width * clamp(root.cpu-ratio, 0.0, 1.0);
+                                                height: parent.height;
+                                                border-radius: 3.5px;
+                                                background: @linear-gradient(90deg, #38BDF8 0%, #60A5FA 100%);
+                                                animate width { duration: 320ms; easing: ease-out; }
+                                            }
+                                        }
+
+                                        Text {
+                                            width: 62px;
+                                            text: root.cpu-percent;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #F8FAFC;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // GPU (or CLK fallback) row
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        height: 18px;
+
+                                        Text {
+                                            width: 34px;
+                                            text: root.gpu-label;
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.6px;
+                                            color: #94A3B8;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 7px;
+                                            y: 5.5px;
+                                            border-radius: 3.5px;
+                                            background: rgba(255, 255, 255, 0.10);
+                                            clip: true;
+
+                                            Rectangle {
+                                                x: 0px; y: 0px;
+                                                width: parent.width * clamp(root.gpu-ratio, 0.0, 1.0);
+                                                height: parent.height;
+                                                border-radius: 3.5px;
+                                                background: @linear-gradient(90deg, #818CF8 0%, #A78BFA 100%);
+                                                animate width { duration: 320ms; easing: ease-out; }
+                                            }
+                                        }
+
+                                        Text {
+                                            width: 62px;
+                                            text: root.gpu-value;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #F8FAFC;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // RAM row
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        height: 18px;
+
+                                        Text {
+                                            width: 34px;
+                                            text: "RAM";
+                                            font-family: "Segoe UI Variable";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.6px;
+                                            color: #94A3B8;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 7px;
+                                            y: 5.5px;
+                                            border-radius: 3.5px;
+                                            background: rgba(255, 255, 255, 0.10);
+                                            clip: true;
+
+                                            Rectangle {
+                                                x: 0px; y: 0px;
+                                                width: parent.width * clamp(root.mem-ratio, 0.0, 1.0);
+                                                height: parent.height;
+                                                border-radius: 3.5px;
+                                                background: @linear-gradient(90deg, #34D399 0%, #38BDF8 100%);
+                                                animate width { duration: 320ms; easing: ease-out; }
+                                            }
+                                        }
+
+                                        Text {
+                                            width: 62px;
+                                            text: root.mem-percent;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #F8FAFC;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Bottom micro-row: live network Download / Upload speeds
+                                Rectangle {
+                                    height: 28px;
+                                    border-radius: 10px;
+                                    background: rgba(255, 255, 255, 0.04);
+                                    border-width: 1px;
+                                    border-color: rgba(255, 255, 255, 0.07);
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            Text {
+                                                text: "↓";
+                                                font-family: "Segoe UI Variable";
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: #38BDF8;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: root.net-down-str;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: #E2E8F0;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: end;
+
+                                            Text {
+                                                text: "↑";
+                                                font-family: "Segoe UI Variable";
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: #A78BFA;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: root.net-up-str;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: #E2E8F0;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                 }

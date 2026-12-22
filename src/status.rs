@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, SharedString, Timer, TimerMode};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, SYSTEMTIME};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::{AppWindow, power, win32};
+use crate::{AppWindow, CalendarDayItem, power, win32};
 
 // Helper macro to keep UTF-16 literals compact without runtime allocations.
 macro_rules! wide_null {
@@ -191,17 +191,149 @@ pub fn read_power_status() -> Option<PowerStatus> {
     })
 }
 
-/// Formats the current local time in 12-hour format (e.g. `"10:32 PM"`) using Win32 `GetLocalTime`.
-pub fn format_local_clock() -> String {
-    let mut st = SYSTEMTIME::default();
-    unsafe { GetLocalTime(&mut st) };
-    let (hour12, suffix) = match st.wHour {
-        0 => (12, "AM"),
-        1..=11 => (st.wHour, "AM"),
-        12 => (12, "PM"),
-        h => (h - 12, "PM"),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalendarDay {
+    pub label: &'static str,
+    pub day_num: String,
+    pub is_today: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalendarSnapshot {
+    pub key: (u16, u16, u16), // (year, month, day)
+    pub day_num: String,
+    pub weekday: &'static str,
+    pub month: &'static str,
+    pub week_label: String,
+    pub days: [CalendarDay; 7],
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: i32) -> i32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn day_of_year(y: i32, m: i32, d: i32) -> i32 {
+    let mut doy = 0;
+    for mm in 1..m {
+        doy += days_in_month(y, mm);
+    }
+    doy + d
+}
+
+fn iso_week_number(y: i32, m: i32, d: i32, iso_dow: i32) -> i32 {
+    // Shift to the Thursday of the current ISO week (1=Mon..7=Sun)
+    let doy = day_of_year(y, m, d);
+    let mut ty = y;
+    let mut tdoy = doy + (4 - iso_dow);
+    if tdoy < 1 {
+        ty -= 1;
+        tdoy += if is_leap_year(ty) { 366 } else { 365 };
+    } else {
+        let len = if is_leap_year(ty) { 366 } else { 365 };
+        if tdoy > len {
+            tdoy -= len;
+            ty += 1;
+        }
+    }
+    let _ = ty;
+    ((tdoy - 1) / 7) + 1
+}
+
+fn shift_date(mut y: i32, mut m: i32, mut d: i32, delta_days: i32) -> (i32, i32, i32) {
+    d += delta_days;
+    while d < 1 {
+        m -= 1;
+        if m < 1 {
+            m = 12;
+            y -= 1;
+        }
+        d += days_in_month(y, m);
+    }
+    loop {
+        let dim = days_in_month(y, m);
+        if d <= dim {
+            break;
+        }
+        d -= dim;
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    (y, m, d)
+}
+
+pub fn build_calendar_snapshot(year: u16, month: u16, day: u16, day_of_week: u16) -> CalendarSnapshot {
+    let y = year as i32;
+    let m = (month as i32).clamp(1, 12);
+    let d = (day as i32).clamp(1, 31);
+    let iso_dow = if day_of_week == 0 {
+        7
+    } else {
+        (day_of_week as i32).clamp(1, 6)
     };
-    format!("{hour12}:{:02} {suffix}", st.wMinute)
+
+    let weekday = match iso_dow {
+        1 => "MON",
+        2 => "TUE",
+        3 => "WED",
+        4 => "THU",
+        5 => "FRI",
+        6 => "SAT",
+        _ => "SUN",
+    };
+    let month_short = match m {
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        _ => "DEC",
+    };
+
+    let week = iso_week_number(y, m, d, iso_dow);
+    const LABELS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+    let mon_offset = 1 - iso_dow;
+    let days = core::array::from_fn(|idx| {
+        let off = mon_offset + idx as i32;
+        let (_sy, _sm, sd) = shift_date(y, m, d, off);
+        CalendarDay {
+            label: LABELS[idx],
+            day_num: sd.to_string(),
+            is_today: off == 0,
+        }
+    });
+
+    CalendarSnapshot {
+        key: (year, month, day),
+        day_num: d.to_string(),
+        weekday,
+        month: month_short,
+        week_label: format!("Week {week}"),
+        days,
+    }
 }
 
 /// Lightweight UI-thread controller for live mic privacy dot, live local clock, & instant iPhone-style
@@ -217,6 +349,8 @@ pub struct StatusController {
     last_battery_low: Cell<bool>,
     last_battery_saver_on: Cell<bool>,
     last_clock_text: RefCell<String>,
+    last_calendar_key: Cell<Option<(u16, u16, u16)>>,
+    cal_days_model: Rc<VecModel<CalendarDayItem>>,
     prev_is_charging: Cell<Option<bool>>,
     low_banner_shown: Cell<bool>,
     on_live_state_changed: RefCell<Option<Rc<dyn Fn(&AppWindow)>>>,
@@ -236,13 +370,16 @@ impl StatusController {
             last_battery_low: Cell::new(false),
             last_battery_saver_on: Cell::new(false),
             last_clock_text: RefCell::new(String::new()),
+            last_calendar_key: Cell::new(None),
+            cal_days_model: Rc::new(VecModel::default()),
             prev_is_charging: Cell::new(None),
             low_banner_shown: Cell::new(false),
             on_live_state_changed: RefCell::new(None),
             morph_active_until: RefCell::new(None),
         });
 
-        // Perform initial read immediately so clock/dots/percent reflect real state right away
+        // Perform initial read immediately so clock/calendar/dots/percent reflect real state right away
+        app.set_cal_week_days(ModelRc::from(ctrl.cal_days_model.clone()));
         ctrl.poll_clock(app);
         ctrl.poll_mic(app);
         ctrl.poll_battery(app);
@@ -305,10 +442,43 @@ impl StatusController {
     }
 
     fn poll_clock(&self, app: &AppWindow) {
-        let now_str = format_local_clock();
+        let mut st = SYSTEMTIME::default();
+        unsafe { GetLocalTime(&mut st) };
+        let (hour12, suffix) = match st.wHour {
+            0 => (12, "AM"),
+            1..=11 => (st.wHour, "AM"),
+            12 => (12, "PM"),
+            h => (h - 12, "PM"),
+        };
+        let now_str = format!("{hour12}:{:02} {suffix}", st.wMinute);
         if *self.last_clock_text.borrow() != now_str {
             *self.last_clock_text.borrow_mut() = now_str.clone();
             app.set_clock_text(SharedString::from(now_str));
+        }
+        let date_key = (st.wYear, st.wMonth, st.wDay);
+        if self.last_calendar_key.get() != Some(date_key) {
+            self.last_calendar_key.set(Some(date_key));
+            let cal = build_calendar_snapshot(st.wYear, st.wMonth, st.wDay, st.wDayOfWeek);
+            app.set_cal_day_num(SharedString::from(cal.day_num));
+            app.set_cal_weekday(SharedString::from(cal.weekday));
+            app.set_cal_month(SharedString::from(cal.month));
+            app.set_cal_week_label(SharedString::from(cal.week_label));
+            let items: Vec<CalendarDayItem> = cal
+                .days
+                .iter()
+                .map(|d| CalendarDayItem {
+                    label: SharedString::from(d.label),
+                    day_num: SharedString::from(d.day_num.as_str()),
+                    is_today: d.is_today,
+                })
+                .collect();
+            if self.cal_days_model.row_count() == items.len() {
+                for (i, item) in items.into_iter().enumerate() {
+                    self.cal_days_model.set_row_data(i, item);
+                }
+            } else {
+                self.cal_days_model.set_vec(items);
+            }
         }
     }
 
@@ -474,5 +644,32 @@ impl StatusController {
         if low && !self.low_banner_shown.replace(true) {
             self.trigger_banner(app, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_snapshot_matches_known_dates() {
+        // 2026-12-22 is a Tuesday (day_of_week = 2), ISO Week 52
+        let cal = build_calendar_snapshot(2026, 12, 22, 2);
+        assert_eq!(cal.day_num, "22");
+        assert_eq!(cal.weekday, "TUE");
+        assert_eq!(cal.month, "DEC");
+        assert_eq!(cal.week_label, "Week 52");
+        assert_eq!(cal.days[0].label, "M");
+        assert_eq!(cal.days[0].day_num, "21");
+        assert!(!cal.days[0].is_today);
+        assert_eq!(cal.days[1].day_num, "22");
+        assert!(cal.days[1].is_today);
+        assert_eq!(cal.days[6].day_num, "27");
+
+        // Year rollover: 2027-01-01 is a Friday (5), ISO Week 53 of 2026
+        let ny = build_calendar_snapshot(2027, 1, 1, 5);
+        assert_eq!(ny.days[0].day_num, "28"); // Mon Dec 28
+        assert_eq!(ny.days[4].day_num, "1");  // Fri Jan 1
+        assert!(ny.days[4].is_today);
     }
 }
