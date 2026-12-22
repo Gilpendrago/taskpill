@@ -1676,6 +1676,56 @@ pub fn trigger_sound_output_flyout() {
     });
 }
 
+/// Triggers the native Windows 11 Notification Center flyout (`Win + N`),
+/// skipping `SendInput` safely if the foreground window is elevated (UIPI-protected).
+pub fn open_windows_notifications() {
+    const VK_N: u16 = 0x4E;
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if is_foreground_window_elevated() {
+            return;
+        }
+        let make_key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let downs = [
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+            make_key(VK_N, 0),
+        ];
+        let down_sent = unsafe {
+            SendInput(
+                downs.len() as u32,
+                downs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if down_sent == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let ups = [
+            make_key(VK_N, KEYEVENTF_KEYUP),
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ];
+        let _ = unsafe {
+            SendInput(
+                ups.len() as u32,
+                ups.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+    });
+}
+
 /// Shows or hides the OS window without stealing keyboard focus.
 pub fn set_window_visible(window: &slint::Window, visible: bool) {
     window.with_winit_window(|winit_win| {

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod awake;
 mod bluetooth;
 mod brightness;
 mod clipboard;
@@ -7,6 +8,7 @@ mod config;
 mod glass;
 mod media;
 mod nightlight;
+mod notifications;
 mod power;
 mod share;
 mod shelf;
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 use bluetooth::BtCommand;
 use clipboard::ClipboardController;
 use media::{MediaCommand, MediaUpdate};
+use notifications::{NotificationsCommand, NotificationsSnapshot};
 use share::ShareController;
 use shelf::ShelfController;
 use slint::{
@@ -112,14 +115,76 @@ struct HardwareUiContext {
     night_light: nightlight::NightLightHandle,
 }
 
+struct NotificationsUiContext {
+    tx: Sender<NotificationsCommand>,
+    tab_open: Cell<bool>,
+    model: Rc<VecModel<NotificationRowItem>>,
+}
+
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
     static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
     static CONNECT_UI_CTX: RefCell<Option<ConnectUiContext>> = const { RefCell::new(None) };
+    static NOTIF_UI_CTX: RefCell<Option<NotificationsUiContext>> = const { RefCell::new(None) };
     static OUTSIDE_CLICK_CTX: RefCell<Option<Rc<OutsideClickState>>> = const { RefCell::new(None) };
     static GLASS_UI_CTX: RefCell<Option<GlassUiContext>> = const { RefCell::new(None) };
     static HARDWARE_UI_CTX: RefCell<Option<HardwareUiContext>> = const { RefCell::new(None) };
     static CONFIG_UI_CTX: RefCell<Option<Rc<RefCell<config::AppConfig>>>> = const { RefCell::new(None) };
+    static KEEP_AWAKE_CTX: RefCell<Option<Rc<awake::KeepAwakeController>>> = const { RefCell::new(None) };
+}
+
+fn release_keep_awake() {
+    KEEP_AWAKE_CTX.with(|cell| {
+        if let Some(ctrl) = cell.borrow().as_ref() {
+            ctrl.release();
+        }
+    });
+}
+
+fn sync_notifications_tab(app: &AppWindow) {
+    let open = app.get_is_notch_visible()
+        && !app.get_fullscreen_hidden()
+        && app.get_is_expanded()
+        && app.get_active_tab() == 0;
+    NOTIF_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            if ctx.tab_open.replace(open) != open {
+                let _ = ctx.tx.send(NotificationsCommand::SetActive(open));
+            }
+        }
+    });
+}
+
+fn apply_notifications_snapshot(app: &AppWindow, snap: NotificationsSnapshot) {
+    app.set_notif_unread_count(snap.unread_count);
+    let rows: Vec<NotificationRowItem> = snap
+        .items
+        .into_iter()
+        .map(|item| NotificationRowItem {
+            id: item.id as i32,
+            app_name: SharedString::from(item.app_name),
+            app_initial: SharedString::from(item.app_initial),
+            badge_color: slint::Color::from_rgb_u8(
+                item.badge_rgb.0,
+                item.badge_rgb.1,
+                item.badge_rgb.2,
+            ),
+            title: SharedString::from(item.title),
+            preview: SharedString::from(item.preview),
+            time_label: SharedString::from(item.time_label),
+        })
+        .collect();
+    NOTIF_UI_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow().as_ref() {
+            if ctx.model.row_count() == rows.len() {
+                for (i, row) in rows.into_iter().enumerate() {
+                    ctx.model.set_row_data(i, row);
+                }
+            } else {
+                ctx.model.set_vec(rows);
+            }
+        }
+    });
 }
 
 fn compute_glass_target(app: &AppWindow, is_dragging: bool) -> glass::GlassFrameTarget {
@@ -1087,7 +1152,7 @@ fn sync_wave_timer(app: &AppWindow, wave_timer: &Timer, wave_phase: &Rc<Cell<f32
     }
 }
 
-fn update_bar_model(model: &Rc<VecModel<f32>>, values: &[f32; stats::HISTORY_BARS]) {
+fn update_bar_model<const N: usize>(model: &Rc<VecModel<f32>>, values: &[f32; N]) {
     for (i, &val) in values.iter().enumerate() {
         if model.row_data(i) != Some(val) {
             model.set_row_data(i, val);
@@ -1122,6 +1187,7 @@ fn apply_stats_snapshot(
     snap: StatsSnapshot,
     cpu_bars_model: &Rc<VecModel<f32>>,
     mem_bars_model: &Rc<VecModel<f32>>,
+    gpu_bars_model: &Rc<VecModel<f32>>,
 ) {
     if let Some(cpu_percent) = snap.cpu_percent {
         app.set_cpu_percent(SharedString::from(cpu_percent));
@@ -1135,16 +1201,25 @@ fn apply_stats_snapshot(
     app.set_gpu_label(SharedString::from(snap.gpu_label));
     app.set_gpu_value(SharedString::from(snap.gpu_value));
     app.set_gpu_ratio(snap.gpu_ratio);
+    app.set_gpu_temp(SharedString::from(snap.gpu_temp));
+    app.set_gpu_vram(SharedString::from(snap.gpu_vram));
     app.set_mem_percent(SharedString::from(snap.mem_percent));
     app.set_mem_ratio(snap.mem_ratio);
     app.set_mem_detail(SharedString::from(snap.mem_detail));
     app.set_notch_ram(SharedString::from(snap.notch_ram));
     app.set_net_down_str(SharedString::from(snap.net_down_str));
     app.set_net_up_str(SharedString::from(snap.net_up_str));
+    app.set_net_down_ratio(snap.net_down_ratio);
+    app.set_net_up_ratio(snap.net_up_ratio);
+    app.set_disk_read_str(SharedString::from(snap.disk_read_str));
+    app.set_disk_write_str(SharedString::from(snap.disk_write_str));
+    app.set_disk_used_ratio(snap.disk_used_ratio);
+    app.set_disk_label(SharedString::from(snap.disk_label));
     if let Some(cpu_bars) = snap.cpu_bars {
         update_bar_model(cpu_bars_model, &cpu_bars);
     }
     update_bar_model(mem_bars_model, &snap.mem_bars);
+    update_bar_model(gpu_bars_model, &snap.gpu_bars);
 }
 
 fn schedule_collapse_trim(collapse_trim_timer: &Timer) {
@@ -1162,9 +1237,11 @@ fn is_morph_active(morph_active_until: &Cell<Option<Instant>>) -> bool {
 
 struct StatsController {
     active: Cell<bool>,
+    last_heavy: Cell<bool>,
     collector: RefCell<StatsCollector>,
     cpu_bars_model: Rc<VecModel<f32>>,
     mem_bars_model: Rc<VecModel<f32>>,
+    gpu_bars_model: Rc<VecModel<f32>>,
     baseline_timer: Timer,
     refresh_timer: Timer,
     morph_active_until: Rc<Cell<Option<Instant>>>,
@@ -1174,13 +1251,16 @@ impl StatsController {
     fn new(
         cpu_bars_model: Rc<VecModel<f32>>,
         mem_bars_model: Rc<VecModel<f32>>,
+        gpu_bars_model: Rc<VecModel<f32>>,
         morph_active_until: Rc<Cell<Option<Instant>>>,
     ) -> Rc<Self> {
         Rc::new(Self {
             active: Cell::new(false),
+            last_heavy: Cell::new(false),
             collector: RefCell::new(StatsCollector::new()),
             cpu_bars_model,
             mem_bars_model,
+            gpu_bars_model,
             baseline_timer: Timer::default(),
             refresh_timer: Timer::default(),
             morph_active_until,
@@ -1188,12 +1268,28 @@ impl StatsController {
     }
 
     fn sync(self: &Rc<Self>, app: &AppWindow) {
-        let should_poll = app.get_is_notch_visible()
-            && app.get_is_expanded()
-            && matches!(app.get_active_tab(), 3 | 6);
+        sync_notifications_tab(app);
+        let tab = app.get_active_tab();
+        let should_poll =
+            app.get_is_notch_visible() && app.get_is_expanded() && matches!(tab, 0 | 3);
+        let is_heavy = should_poll && tab == 3;
         if should_poll == self.active.get() {
+            // Switching Home -> Stats: fetch heavy Disk C: & I/O immediately
+            if is_heavy && !self.last_heavy.replace(true) && !is_morph_active(&self.morph_active_until) {
+                let snap = self.collector.borrow_mut().sample_live(true);
+                apply_stats_snapshot(
+                    app,
+                    snap,
+                    &self.cpu_bars_model,
+                    &self.mem_bars_model,
+                    &self.gpu_bars_model,
+                );
+            } else if !is_heavy {
+                self.last_heavy.set(false);
+            }
             return;
         }
+        self.last_heavy.set(is_heavy);
 
         if should_poll {
             self.active.set(true);
@@ -1205,12 +1301,13 @@ impl StatsController {
                 0
             };
             if delay_ms == 0 {
-                let baseline = self.collector.borrow_mut().sample_baseline();
+                let baseline = self.collector.borrow_mut().sample_baseline(is_heavy);
                 apply_stats_snapshot(
                     app,
                     baseline,
                     &self.cpu_bars_model,
                     &self.mem_bars_model,
+                    &self.gpu_bars_model,
                 );
             }
 
@@ -1226,28 +1323,33 @@ impl StatsController {
                     if !ctrl.active.get()
                         || !app.get_is_notch_visible()
                         || !app.get_is_expanded()
-                        || !matches!(app.get_active_tab(), 3 | 6)
+                        || !matches!(app.get_active_tab(), 0 | 3)
                     {
                         ctrl.active.set(false);
+                        ctrl.last_heavy.set(false);
                         ctrl.refresh_timer.stop();
                         return;
                     }
 
+                    let heavy_now = app.get_active_tab() == 3;
+                    ctrl.last_heavy.set(heavy_now);
                     if needs_baseline {
-                        let baseline = ctrl.collector.borrow_mut().sample_baseline();
+                        let baseline = ctrl.collector.borrow_mut().sample_baseline(heavy_now);
                         apply_stats_snapshot(
                             &app,
                             baseline,
                             &ctrl.cpu_bars_model,
                             &ctrl.mem_bars_model,
+                            &ctrl.gpu_bars_model,
                         );
                     } else {
-                        let snap = ctrl.collector.borrow_mut().sample_live();
+                        let snap = ctrl.collector.borrow_mut().sample_live(heavy_now);
                         apply_stats_snapshot(
                             &app,
                             snap,
                             &ctrl.cpu_bars_model,
                             &ctrl.mem_bars_model,
+                            &ctrl.gpu_bars_model,
                         );
                     }
 
@@ -1263,27 +1365,32 @@ impl StatsController {
                             if !ctrl_rep.active.get()
                                 || !app.get_is_notch_visible()
                                 || !app.get_is_expanded()
-                                || !matches!(app.get_active_tab(), 3 | 6)
+                                || !matches!(app.get_active_tab(), 0 | 3)
                             {
                                 ctrl_rep.active.set(false);
+                                ctrl_rep.last_heavy.set(false);
                                 ctrl_rep.refresh_timer.stop();
                                 return;
                             }
                             if is_morph_active(&ctrl_rep.morph_active_until) {
                                 return;
                             }
-                            let snap = ctrl_rep.collector.borrow_mut().sample_live();
+                            let heavy_rep = app.get_active_tab() == 3;
+                            ctrl_rep.last_heavy.set(heavy_rep);
+                            let snap = ctrl_rep.collector.borrow_mut().sample_live(heavy_rep);
                             apply_stats_snapshot(
                                 &app,
                                 snap,
                                 &ctrl_rep.cpu_bars_model,
                                 &ctrl_rep.mem_bars_model,
+                                &ctrl_rep.gpu_bars_model,
                             );
                         },
                     );
                 });
         } else {
             self.active.set(false);
+            self.last_heavy.set(false);
             self.baseline_timer.stop();
             self.refresh_timer.stop();
         }
@@ -1395,11 +1502,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fixed-size pre-allocated bar models for Stats tab (updated in-place without reallocations)
     let cpu_bars_model = Rc::new(VecModel::from(vec![0.0_f32; stats::HISTORY_BARS]));
     let mem_bars_model = Rc::new(VecModel::from(vec![0.0_f32; stats::HISTORY_BARS]));
+    let gpu_bars_model = Rc::new(VecModel::from(vec![0.0_f32; stats::GPU_HISTORY_BARS]));
     app.set_cpu_bars(ModelRc::from(cpu_bars_model.clone()));
     app.set_mem_bars(ModelRc::from(mem_bars_model.clone()));
+    app.set_gpu_bars(ModelRc::from(gpu_bars_model.clone()));
 
-    // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded + Stats tab)
-    let stats_ctrl = StatsController::new(cpu_bars_model, mem_bars_model, morph_active_until.clone());
+    // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded on Home or Stats)
+    let stats_ctrl = StatsController::new(
+        cpu_bars_model,
+        mem_bars_model,
+        gpu_bars_model,
+        morph_active_until.clone(),
+    );
+
+    // Native Win32 Keep Awake (Caffeine utility in Tools Tab 2)
+    let keep_awake_ctrl = awake::KeepAwakeController::new();
+    KEEP_AWAKE_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(keep_awake_ctrl.clone());
+    });
+    keep_awake_ctrl.sync_ui(&app);
 
     // Live Mic privacy dot, live 12-hour clock, & instant iPhone-style Charging/Low-Battery Dynamic Banners
     let status_ctrl = status::StatusController::start(&app);
@@ -1548,6 +1669,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         })
     };
+
+    // Real Live Windows 11 Notification reader for Home Bento (Tab 0, strictly read-only winsqlite3.dll)
+    let notif_model: Rc<VecModel<NotificationRowItem>> = Rc::new(VecModel::default());
+    app.set_notif_items(ModelRc::from(notif_model.clone()));
+    let notif_tx = {
+        let weak = app.as_weak();
+        notifications::spawn_notifications_backend(move |snap| {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    apply_notifications_snapshot(&app, snap);
+                }
+            });
+        })
+    };
+    NOTIF_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(NotificationsUiContext {
+            tx: notif_tx.clone(),
+            tab_open: Cell::new(false),
+            model: notif_model,
+        });
+    });
 
     // Release unused startup / WinRT DLL pages once ~3s after startup, and ~500ms after collapsing back to idle
     let startup_trim_timer = Timer::default();
@@ -2232,6 +2375,7 @@ fn end_active_drag(
                 set_context_menu_open(false);
                 leave_deadline.set(None);
                 if quit {
+                    release_keep_awake();
                     let _ = slint::quit_event_loop();
                     return;
                 }
@@ -3301,7 +3445,7 @@ fn end_active_drag(
         });
     }
 
-    // Widgets Bento tab manual weather refresh callback
+    // Home Bento manual weather refresh callback
     {
         let weak = app.as_weak();
         let tx = weather_tx.clone();
@@ -3313,6 +3457,50 @@ fn end_active_drag(
                 }
             }
             let _ = tx.send(WeatherCommand::Refresh);
+        });
+    }
+
+    // Home Bento Live Notifications callbacks (in-memory clear/dismiss + collapse & Win+N)
+    {
+        let tx = notif_tx.clone();
+        app.on_notif_clear_all(move || {
+            let _ = tx.send(NotificationsCommand::ClearAll);
+        });
+    }
+    {
+        let tx = notif_tx.clone();
+        app.on_notif_dismiss(move |id| {
+            let _ = tx.send(NotificationsCommand::Dismiss(id as i64));
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let morph_active_until = morph_active_until.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+        app.on_notif_open_center(move || {
+            if let Some(app) = weak.upgrade() {
+                collapse_notch_now(
+                    &app,
+                    false,
+                    &leave_deadline,
+                    &region_shrink_deadline,
+                    &allow_mid_collapse_reenter,
+                    &morph_active_until,
+                    &wave_timer,
+                    &wave_phase,
+                    &stats_ctrl,
+                    &clipboard_ctrl,
+                    &collapse_trim_timer,
+                );
+            }
+            win32::open_windows_notifications();
         });
     }
 
@@ -3514,8 +3702,29 @@ fn end_active_drag(
         });
     }
 
+    // Keep Awake (Caffeine) callbacks in Tools Tab 2
+    {
+        let weak = app.as_weak();
+        let ctrl = keep_awake_ctrl.clone();
+        app.on_keep_awake_toggle(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.toggle(&app);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let ctrl = keep_awake_ctrl.clone();
+        app.on_keep_awake_select_mode(move |mode| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.select_mode(&app, mode);
+            }
+        });
+    }
+
     // In-notch Quit button (uses the exact same clean shutdown path as Tray -> Quit)
     app.on_request_quit(|| {
+        release_keep_awake();
         let _ = slint::quit_event_loop();
     });
 
@@ -3561,6 +3770,7 @@ fn end_active_drag(
             }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == quit_id {
+                    release_keep_awake();
                     let _ = slint::quit_event_loop();
                     return;
                 } else if event.id == switch_theme_id {

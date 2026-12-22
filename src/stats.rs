@@ -2,11 +2,12 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::{null, null_mut};
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, STATUS_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, FreeLibrary, STATUS_SUCCESS};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE,
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
@@ -28,6 +29,17 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetSystemTimes};
 const GIB_BYTES: f64 = (1024u64 * 1024 * 1024) as f64;
 const MIB_BYTES: f64 = (1024u64 * 1024) as f64;
 pub const HISTORY_BARS: usize = 16;
+pub const GPU_HISTORY_BARS: usize = 24;
+const DISK_SPACE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+unsafe extern "system" {
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
 
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
@@ -189,6 +201,269 @@ impl Drop for PdhCpuPerf {
     }
 }
 
+#[repr(C)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+type FnNvmlInitV2 = unsafe extern "C" fn() -> i32;
+type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
+type FnNvmlGetHandleByIndexV2 = unsafe extern "C" fn(index: u32, device: *mut *mut c_void) -> i32;
+type FnNvmlGetUtilizationRates =
+    unsafe extern "C" fn(device: *mut c_void, util: *mut NvmlUtilization) -> i32;
+type FnNvmlGetTemperature =
+    unsafe extern "C" fn(device: *mut c_void, sensor_type: u32, temp: *mut u32) -> i32;
+type FnNvmlGetMemoryInfo =
+    unsafe extern "C" fn(device: *mut c_void, memory: *mut NvmlMemory) -> i32;
+
+struct NvmlGpu {
+    hmod: windows_sys::Win32::Foundation::HMODULE,
+    device: *mut c_void,
+    shutdown: FnNvmlShutdown,
+    get_util: FnNvmlGetUtilizationRates,
+    get_temp: Option<FnNvmlGetTemperature>,
+    get_mem: Option<FnNvmlGetMemoryInfo>,
+}
+
+impl NvmlGpu {
+    fn open() -> Option<Self> {
+        let dll = to_wide_z("nvml.dll");
+        let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        unsafe {
+            let Some(p_init) = GetProcAddress(hmod, b"nvmlInit_v2\0".as_ptr()) else {
+                FreeLibrary(hmod);
+                return None;
+            };
+            let Some(p_shut) = GetProcAddress(hmod, b"nvmlShutdown\0".as_ptr()) else {
+                FreeLibrary(hmod);
+                return None;
+            };
+            let Some(p_dev) = GetProcAddress(hmod, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr())
+            else {
+                FreeLibrary(hmod);
+                return None;
+            };
+            let Some(p_util) = GetProcAddress(hmod, b"nvmlDeviceGetUtilizationRates\0".as_ptr())
+            else {
+                FreeLibrary(hmod);
+                return None;
+            };
+            let init: FnNvmlInitV2 = core::mem::transmute(p_init);
+            let shutdown: FnNvmlShutdown = core::mem::transmute(p_shut);
+            let get_dev: FnNvmlGetHandleByIndexV2 = core::mem::transmute(p_dev);
+            let get_util: FnNvmlGetUtilizationRates = core::mem::transmute(p_util);
+            let get_temp: Option<FnNvmlGetTemperature> =
+                GetProcAddress(hmod, b"nvmlDeviceGetTemperature\0".as_ptr())
+                    .map(|p| core::mem::transmute(p));
+            let get_mem: Option<FnNvmlGetMemoryInfo> =
+                GetProcAddress(hmod, b"nvmlDeviceGetMemoryInfo\0".as_ptr())
+                    .map(|p| core::mem::transmute(p));
+
+            if init() != 0 {
+                FreeLibrary(hmod);
+                return None;
+            }
+            let mut device: *mut c_void = null_mut();
+            if get_dev(0, &mut device) != 0 || device.is_null() {
+                shutdown();
+                FreeLibrary(hmod);
+                return None;
+            }
+            Some(Self {
+                hmod,
+                device,
+                shutdown,
+                get_util,
+                get_temp,
+                get_mem,
+            })
+        }
+    }
+
+    fn read_percent(&self) -> Option<f32> {
+        let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+        if unsafe { (self.get_util)(self.device, &mut util) } == 0 && util.gpu <= 100 {
+            Some(util.gpu as f32)
+        } else {
+            None
+        }
+    }
+
+    fn read_temp_str(&self) -> Option<String> {
+        let f = self.get_temp?;
+        let mut temp_c: u32 = 0;
+        if unsafe { f(self.device, 0, &mut temp_c) } == 0 && (1..=140).contains(&temp_c) {
+            Some(format!("{temp_c}°C"))
+        } else {
+            None
+        }
+    }
+
+    fn read_vram_str(&self) -> Option<String> {
+        let f = self.get_mem?;
+        let mut mem = NvmlMemory {
+            total: 0,
+            free: 0,
+            used: 0,
+        };
+        if unsafe { f(self.device, &mut mem) } == 0 && mem.total > 0 {
+            let used_gb = (mem.used as f64) / GIB_BYTES;
+            let total_gb = (mem.total as f64) / GIB_BYTES;
+            Some(format!("{used_gb:.1} / {total_gb:.1} GB"))
+        } else {
+            None
+        }
+    }
+}
+
+struct PdhDiskIo {
+    query: PDH_HQUERY,
+    read_counter: PDH_HCOUNTER,
+    write_counter: PDH_HCOUNTER,
+}
+
+impl PdhDiskIo {
+    fn open() -> Option<Self> {
+        let mut query: PDH_HQUERY = null_mut();
+        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != ERROR_SUCCESS || query.is_null() {
+            return None;
+        }
+        let read_path = to_wide_z(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
+        let write_path = to_wide_z(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec");
+        let mut read_counter: PDH_HCOUNTER = null_mut();
+        let mut write_counter: PDH_HCOUNTER = null_mut();
+        let r_ok = unsafe { PdhAddEnglishCounterW(query, read_path.as_ptr(), 0, &mut read_counter) };
+        let w_ok =
+            unsafe { PdhAddEnglishCounterW(query, write_path.as_ptr(), 0, &mut write_counter) };
+        if r_ok != ERROR_SUCCESS || w_ok != ERROR_SUCCESS || read_counter.is_null() || write_counter.is_null() {
+            unsafe { PdhCloseQuery(query) };
+            return None;
+        }
+        Some(Self {
+            query,
+            read_counter,
+            write_counter,
+        })
+    }
+
+    fn collect_baseline(&self) {
+        unsafe {
+            PdhCollectQueryData(self.query);
+        }
+    }
+
+    fn read_bytes_per_sec(&self) -> Option<(f64, f64)> {
+        if unsafe { PdhCollectQueryData(self.query) } != ERROR_SUCCESS {
+            return None;
+        }
+        let read_one = |counter: PDH_HCOUNTER| -> Option<f64> {
+            let mut val = PDH_FMT_COUNTERVALUE::default();
+            let status = unsafe {
+                PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val)
+            };
+            if status == ERROR_SUCCESS
+                && (val.CStatus == PDH_CSTATUS_VALID_DATA || val.CStatus == PDH_CSTATUS_NEW_DATA)
+            {
+                let v = unsafe { val.Anonymous.doubleValue };
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v);
+                }
+            }
+            None
+        };
+        Some((read_one(self.read_counter)?, read_one(self.write_counter)?))
+    }
+}
+
+impl Drop for PdhDiskIo {
+    fn drop(&mut self) {
+        if !self.query.is_null() {
+            unsafe { PdhCloseQuery(self.query) };
+            self.query = null_mut();
+            self.read_counter = null_mut();
+            self.write_counter = null_mut();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DiskSpaceSample {
+    used_ratio: f32,
+    label: String,
+}
+
+fn read_c_drive_space() -> Option<DiskSpaceSample> {
+    let root = to_wide_z("C:\\");
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok == 0 || total == 0 {
+        return None;
+    }
+    let used = total.saturating_sub(free);
+    let ratio = (used as f64 / total as f64).clamp(0.0, 1.0) as f32;
+    let used_gb = (used as f64) / GIB_BYTES;
+    let total_gb = (total as f64) / GIB_BYTES;
+    let pct = (ratio * 100.0).round() as u32;
+    Some(DiskSpaceSample {
+        used_ratio: ratio,
+        label: format!("{used_gb:.0} / {total_gb:.0} GB ({pct}%)"),
+    })
+}
+
+fn net_speed_ratio(bytes_per_sec: f64) -> f32 {
+    if !bytes_per_sec.is_finite() || bytes_per_sec < 1.0 {
+        return 0.0;
+    }
+    let kb = bytes_per_sec / 1024.0;
+    let max_kb = 50.0 * 1024.0_f64;
+    ((kb + 1.0).ln() / (max_kb + 1.0).ln()).clamp(0.0, 1.0) as f32
+}
+
+impl Drop for NvmlGpu {
+    fn drop(&mut self) {
+        unsafe {
+            (self.shutdown)();
+            if !self.hmod.is_null() {
+                FreeLibrary(self.hmod);
+            }
+        }
+    }
+}
+
+fn wide_slice_contains_ascii_icase(name: *const u16, pat: &[u8]) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 512 && *name.add(len) != 0 {
+            len += 1;
+        }
+        if len < pat.len() {
+            return false;
+        }
+        let s = core::slice::from_raw_parts(name, len);
+        s.windows(pat.len()).any(|w| {
+            w.iter()
+                .zip(pat.iter())
+                .all(|(&wc, &pc)| wc < 128 && (wc as u8).eq_ignore_ascii_case(&pc))
+        })
+    }
+}
+
 struct PdhGpuUtil {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
@@ -202,7 +477,7 @@ impl PdhGpuUtil {
         if status != ERROR_SUCCESS || query.is_null() {
             return None;
         }
-        let path = to_wide_z(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+        let path = to_wide_z(r"\GPU Engine(*)\Utilization Percentage");
         let mut counter: PDH_HCOUNTER = null_mut();
         let add_status = unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) };
         if add_status != ERROR_SUCCESS || counter.is_null() {
@@ -212,7 +487,7 @@ impl PdhGpuUtil {
         Some(Self {
             query,
             counter,
-            buf: Vec::with_capacity(4096),
+            buf: Vec::with_capacity(8192),
         })
     }
 
@@ -239,10 +514,10 @@ impl PdhGpuUtil {
             return None;
         }
         if buf_size == 0 || item_count == 0 {
-            return Some(0.0);
+            return None;
         }
         // Cap allocation defensively in case of pathological engine instance counts
-        let needed = (buf_size as usize).min(256 * 1024);
+        let needed = (buf_size as usize).min(512 * 1024);
         if self.buf.len() < needed {
             self.buf.resize(needed, 0u8);
         }
@@ -265,20 +540,40 @@ impl PdhGpuUtil {
                 item_count as usize,
             )
         };
-        let mut sum = 0.0_f64;
+        // Sum per engine class (matching Task Manager's GPU % = max across engine types)
+        let (mut sum_3d, mut sum_copy, mut sum_vdec, mut sum_venc, mut sum_comp, mut sum_other) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         let mut any_valid = false;
         for item in items {
             let cs = item.FmtValue.CStatus;
             if cs == PDH_CSTATUS_VALID_DATA || cs == PDH_CSTATUS_NEW_DATA {
                 let v = unsafe { item.FmtValue.Anonymous.doubleValue };
                 if v.is_finite() && v >= 0.0 {
-                    sum += v;
                     any_valid = true;
+                    if wide_slice_contains_ascii_icase(item.szName, b"engtype_3D") {
+                        sum_3d += v;
+                    } else if wide_slice_contains_ascii_icase(item.szName, b"engtype_Copy") {
+                        sum_copy += v;
+                    } else if wide_slice_contains_ascii_icase(item.szName, b"engtype_VideoDecode") {
+                        sum_vdec += v;
+                    } else if wide_slice_contains_ascii_icase(item.szName, b"engtype_VideoEncode") {
+                        sum_venc += v;
+                    } else if wide_slice_contains_ascii_icase(item.szName, b"engtype_Compute") {
+                        sum_comp += v;
+                    } else {
+                        sum_other += v;
+                    }
                 }
             }
         }
         if any_valid {
-            Some(sum.clamp(0.0, 100.0) as f32)
+            let peak = sum_3d
+                .max(sum_copy)
+                .max(sum_vdec)
+                .max(sum_venc)
+                .max(sum_comp)
+                .max(sum_other);
+            Some(peak.clamp(0.0, 100.0) as f32)
         } else {
             None
         }
@@ -427,27 +722,35 @@ fn read_process_private_mb() -> Option<u64> {
     }
 }
 
-fn push_sample(history: &mut VecDeque<f32>, ratio: f32) {
+fn push_sample_cap(history: &mut VecDeque<f32>, ratio: f32, cap: usize) {
     let clamped = ratio.clamp(0.0, 1.0);
     if history.is_empty() {
-        for _ in 0..HISTORY_BARS {
+        for _ in 0..cap {
             history.push_back(clamped);
         }
     } else {
-        if history.len() >= HISTORY_BARS {
+        if history.len() >= cap {
             history.pop_front();
         }
         history.push_back(clamped);
     }
 }
 
-fn history_to_array(history: &VecDeque<f32>) -> [f32; HISTORY_BARS] {
-    let mut out = [0.0_f32; HISTORY_BARS];
-    let offset = HISTORY_BARS.saturating_sub(history.len());
-    for (i, &val) in history.iter().take(HISTORY_BARS).enumerate() {
+fn push_sample(history: &mut VecDeque<f32>, ratio: f32) {
+    push_sample_cap(history, ratio, HISTORY_BARS);
+}
+
+fn history_to_array_n<const N: usize>(history: &VecDeque<f32>) -> [f32; N] {
+    let mut out = [0.0_f32; N];
+    let offset = N.saturating_sub(history.len());
+    for (i, &val) in history.iter().take(N).enumerate() {
         out[offset + i] = val;
     }
     out
+}
+
+fn history_to_array(history: &VecDeque<f32>) -> [f32; HISTORY_BARS] {
+    history_to_array_n(history)
 }
 
 pub struct StatsSnapshot {
@@ -457,12 +760,21 @@ pub struct StatsSnapshot {
     pub gpu_label: String,
     pub gpu_value: String,
     pub gpu_ratio: f32,
+    pub gpu_temp: String,
+    pub gpu_vram: String,
+    pub gpu_bars: [f32; GPU_HISTORY_BARS],
     pub mem_percent: String,
     pub mem_ratio: f32,
     pub mem_detail: String,
     pub notch_ram: String,
     pub net_down_str: String,
     pub net_up_str: String,
+    pub net_down_ratio: f32,
+    pub net_up_ratio: f32,
+    pub disk_read_str: String,
+    pub disk_write_str: String,
+    pub disk_used_ratio: f32,
+    pub disk_label: String,
     pub cpu_bars: Option<[f32; HISTORY_BARS]>,
     pub mem_bars: [f32; HISTORY_BARS],
 }
@@ -471,13 +783,18 @@ pub struct StatsCollector {
     cpu_count: usize,
     base_mhz: u32,
     pdh: Option<PdhCpuPerf>,
+    nvml_gpu: Option<NvmlGpu>,
     gpu_pdh: Option<PdhGpuUtil>,
+    disk_pdh: Option<PdhDiskIo>,
     pdh_init_attempted: bool,
+    disk_pdh_init_attempted: bool,
+    disk_cache: Option<(Instant, DiskSpaceSample)>,
     prev_times: Option<(u64, u64, u64)>,
     prev_net: Option<(Instant, u64, u64)>,
     has_live_freq: bool,
     cpu_history: VecDeque<f32>,
     mem_history: VecDeque<f32>,
+    gpu_history: VecDeque<f32>,
 }
 
 impl StatsCollector {
@@ -488,13 +805,18 @@ impl StatsCollector {
             cpu_count,
             base_mhz,
             pdh: None,
+            nvml_gpu: None,
             gpu_pdh: None,
+            disk_pdh: None,
             pdh_init_attempted: false,
+            disk_pdh_init_attempted: false,
+            disk_cache: None,
             prev_times: None,
             prev_net: None,
             has_live_freq: false,
             cpu_history: VecDeque::with_capacity(HISTORY_BARS),
             mem_history: VecDeque::with_capacity(HISTORY_BARS),
+            gpu_history: VecDeque::with_capacity(GPU_HISTORY_BARS),
         }
     }
 
@@ -502,21 +824,57 @@ impl StatsCollector {
         if !self.pdh_init_attempted {
             self.pdh_init_attempted = true;
             self.pdh = PdhCpuPerf::open();
-            self.gpu_pdh = PdhGpuUtil::open();
+            self.nvml_gpu = NvmlGpu::open();
+            if self.nvml_gpu.is_none() {
+                self.gpu_pdh = PdhGpuUtil::open();
+            }
         }
+    }
+
+    fn ensure_disk_pdh(&mut self) {
+        if !self.disk_pdh_init_attempted {
+            self.disk_pdh_init_attempted = true;
+            self.disk_pdh = PdhDiskIo::open();
+            if let Some(d) = &self.disk_pdh {
+                d.collect_baseline();
+            }
+        }
+    }
+
+    fn get_cached_disk_space(&mut self) -> DiskSpaceSample {
+        let now = Instant::now();
+        if let Some((fetched_at, ref sample)) = self.disk_cache {
+            if now.duration_since(fetched_at) < DISK_SPACE_CACHE_TTL {
+                return sample.clone();
+            }
+        }
+        let sample = read_c_drive_space().unwrap_or(DiskSpaceSample {
+            used_ratio: 0.0,
+            label: "-- / -- GB".to_string(),
+        });
+        self.disk_cache = Some((now, sample.clone()));
+        sample
     }
 
     /// Takes an immediate baseline sample (`GetSystemTimes` + first `PdhCollectQueryData` + `GetIfTable2`)
     /// and reads live RAM + private working set right away so the Memory card updates
-    /// instantaneously when opening or switching to the Stats or Widgets tab.
-    pub fn sample_baseline(&mut self) -> StatsSnapshot {
+    /// instantaneously when opening or switching to the Home or Stats tab.
+    pub fn sample_baseline(&mut self, include_heavy: bool) -> StatsSnapshot {
         self.ensure_pdh();
+        if include_heavy {
+            self.ensure_disk_pdh();
+        }
         self.prev_times = read_system_times();
         if let Some(pdh) = &self.pdh {
             let _ = pdh.collect_baseline();
         }
         if let Some(gpu) = &self.gpu_pdh {
             let _ = gpu.collect_baseline();
+        }
+        if include_heavy {
+            if let Some(d) = &self.disk_pdh {
+                d.collect_baseline();
+            }
         }
         if let Some((rx, tx)) = read_net_octets() {
             self.prev_net = Some((Instant::now(), rx, tx));
@@ -541,14 +899,42 @@ impl StatsCollector {
             None
         };
 
-        let (gpu_label, gpu_value, gpu_ratio) = if self.gpu_pdh.is_some() {
+        let (gpu_label, gpu_value, gpu_ratio) = if let Some(pct) =
+            self.nvml_gpu.as_ref().and_then(|g| g.read_percent())
+        {
+            push_sample_cap(&mut self.gpu_history, pct / 100.0, GPU_HISTORY_BARS);
+            (
+                "GPU".to_string(),
+                format!("{}%", pct.round() as u32),
+                (pct / 100.0).clamp(0.0, 1.0),
+            )
+        } else if self.gpu_pdh.is_some() {
             ("GPU".to_string(), "--%".to_string(), 0.0)
         } else {
-            (
-                "CLK".to_string(),
-                format!("{fallback_ghz:.2} GHz"),
-                ((fallback_ghz / 5.0) as f32).clamp(0.0, 1.0),
-            )
+            let r = ((fallback_ghz / 5.0) as f32).clamp(0.0, 1.0);
+            push_sample_cap(&mut self.gpu_history, r, GPU_HISTORY_BARS);
+            ("CLK".to_string(), format!("{fallback_ghz:.2} GHz"), r)
+        };
+        let gpu_temp = self
+            .nvml_gpu
+            .as_ref()
+            .and_then(|g| g.read_temp_str())
+            .unwrap_or_default();
+        let gpu_vram = self
+            .nvml_gpu
+            .as_ref()
+            .and_then(|g| g.read_vram_str())
+            .unwrap_or_default();
+        let disk_space = if include_heavy {
+            self.get_cached_disk_space()
+        } else {
+            self.disk_cache
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or(DiskSpaceSample {
+                    used_ratio: 0.0,
+                    label: "-- / -- GB".to_string(),
+                })
         };
 
         StatsSnapshot {
@@ -558,20 +944,32 @@ impl StatsCollector {
             gpu_label,
             gpu_value,
             gpu_ratio,
+            gpu_temp,
+            gpu_vram,
+            gpu_bars: history_to_array_n(&self.gpu_history),
             mem_percent: format!("{}%", mem.percent),
             mem_ratio: mem.ratio,
             mem_detail: mem.detail,
             notch_ram,
             net_down_str: "0 B/s".to_string(),
             net_up_str: "0 B/s".to_string(),
+            net_down_ratio: 0.0,
+            net_up_ratio: 0.0,
+            disk_read_str: "0 B/s".to_string(),
+            disk_write_str: "0 B/s".to_string(),
+            disk_used_ratio: disk_space.used_ratio,
+            disk_label: disk_space.label,
             cpu_bars: None,
             mem_bars: history_to_array(&self.mem_history),
         }
     }
 
-    /// Collects a live CPU %, boosted GHz, GPU % (or CLK fallback), RAM, Notch RAM, and Network speeds.
-    pub fn sample_live(&mut self) -> StatsSnapshot {
+    /// Collects a live CPU %, boosted GHz, GPU %/temp/VRAM, RAM, Notch RAM, Network, and Disk sample.
+    pub fn sample_live(&mut self, include_heavy: bool) -> StatsSnapshot {
         self.ensure_pdh();
+        if include_heavy {
+            self.ensure_disk_pdh();
+        }
 
         // 1. Live CPU % via GetSystemTimes delta
         let cur_times = read_system_times();
@@ -608,8 +1006,13 @@ impl StatsCollector {
             .unwrap_or_else(|| read_power_info_avg_ghz(self.cpu_count, self.base_mhz));
         self.has_live_freq = true;
 
-        // 3. Live GPU 3D engine utilization % via PDH (graceful CLK GHz fallback)
-        let (gpu_label, gpu_value, gpu_ratio) = match self.gpu_pdh.as_mut().and_then(|g| g.collect_percent()) {
+        // 3. Live GPU utilization % + NVML temp & VRAM
+        let gpu_pct_opt = self
+            .nvml_gpu
+            .as_ref()
+            .and_then(|g| g.read_percent())
+            .or_else(|| self.gpu_pdh.as_mut().and_then(|g| g.collect_percent()));
+        let (gpu_label, gpu_value, gpu_ratio) = match gpu_pct_opt {
             Some(pct) => (
                 "GPU".to_string(),
                 format!("{}%", pct.round() as u32),
@@ -621,29 +1024,67 @@ impl StatsCollector {
                 ((live_ghz / 5.0) as f32).clamp(0.0, 1.0),
             ),
         };
+        push_sample_cap(&mut self.gpu_history, gpu_ratio, GPU_HISTORY_BARS);
+        let gpu_temp = self
+            .nvml_gpu
+            .as_ref()
+            .and_then(|g| g.read_temp_str())
+            .unwrap_or_default();
+        let gpu_vram = self
+            .nvml_gpu
+            .as_ref()
+            .and_then(|g| g.read_vram_str())
+            .unwrap_or_default();
 
-        // 4. Live Network Download / Upload speed via GetIfTable2 delta
+        // 4. Live Network Download / Upload speed + log-scaled activity ratios
         let now = Instant::now();
-        let (net_down_str, net_up_str) = match (self.prev_net, read_net_octets()) {
-            (Some((prev_at, prev_in, prev_out)), Some((cur_in, cur_out))) => {
-                let dt = now.duration_since(prev_at).as_secs_f64();
-                self.prev_net = Some((now, cur_in, cur_out));
-                if dt > 0.05 {
-                    let down_bps = (cur_in.saturating_sub(prev_in) as f64) / dt;
-                    let up_bps = (cur_out.saturating_sub(prev_out) as f64) / dt;
-                    (format_net_speed(down_bps), format_net_speed(up_bps))
-                } else {
-                    ("0 B/s".to_string(), "0 B/s".to_string())
+        let (net_down_str, net_up_str, net_down_ratio, net_up_ratio) =
+            match (self.prev_net, read_net_octets()) {
+                (Some((prev_at, prev_in, prev_out)), Some((cur_in, cur_out))) => {
+                    let dt = now.duration_since(prev_at).as_secs_f64();
+                    self.prev_net = Some((now, cur_in, cur_out));
+                    if dt > 0.05 {
+                        let down_bps = (cur_in.saturating_sub(prev_in) as f64) / dt;
+                        let up_bps = (cur_out.saturating_sub(prev_out) as f64) / dt;
+                        (
+                            format_net_speed(down_bps),
+                            format_net_speed(up_bps),
+                            net_speed_ratio(down_bps),
+                            net_speed_ratio(up_bps),
+                        )
+                    } else {
+                        ("0 B/s".to_string(), "0 B/s".to_string(), 0.0, 0.0)
+                    }
                 }
-            }
-            (_, Some((cur_in, cur_out))) => {
-                self.prev_net = Some((now, cur_in, cur_out));
-                ("0 B/s".to_string(), "0 B/s".to_string())
-            }
-            _ => ("-- B/s".to_string(), "-- B/s".to_string()),
+                (_, Some((cur_in, cur_out))) => {
+                    self.prev_net = Some((now, cur_in, cur_out));
+                    ("0 B/s".to_string(), "0 B/s".to_string(), 0.0, 0.0)
+                }
+                _ => ("-- B/s".to_string(), "-- B/s".to_string(), 0.0, 0.0),
+            };
+
+        // 5. Live Disk R/W throughput (PDH) + cached C: storage usage (30s TTL) — heavy, Tab 3 only
+        let (disk_read_str, disk_write_str, disk_space) = if include_heavy {
+            let (r, w) = self
+                .disk_pdh
+                .as_ref()
+                .and_then(|d| d.read_bytes_per_sec())
+                .map(|(r, w)| (format_net_speed(r), format_net_speed(w)))
+                .unwrap_or_else(|| ("0 B/s".to_string(), "0 B/s".to_string()));
+            (r, w, self.get_cached_disk_space())
+        } else {
+            let cached = self
+                .disk_cache
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or(DiskSpaceSample {
+                    used_ratio: 0.0,
+                    label: "-- / -- GB".to_string(),
+                });
+            ("0 B/s".to_string(), "0 B/s".to_string(), cached)
         };
 
-        // 5. Live RAM usage
+        // 6. Live RAM usage
         let mem = read_memory_status().unwrap_or(MemorySample {
             percent: 0,
             ratio: 0.0,
@@ -663,12 +1104,21 @@ impl StatsCollector {
             gpu_label,
             gpu_value,
             gpu_ratio,
+            gpu_temp,
+            gpu_vram,
+            gpu_bars: history_to_array_n(&self.gpu_history),
             mem_percent: format!("{}%", mem.percent),
             mem_ratio: mem.ratio,
             mem_detail: mem.detail,
             notch_ram,
             net_down_str,
             net_up_str,
+            net_down_ratio,
+            net_up_ratio,
+            disk_read_str,
+            disk_write_str,
+            disk_used_ratio: disk_space.used_ratio,
+            disk_label: disk_space.label,
             cpu_bars: Some(history_to_array(&self.cpu_history)),
             mem_bars: history_to_array(&self.mem_history),
         }
@@ -686,16 +1136,18 @@ mod tests {
         let mut collector = StatsCollector::new();
         assert!(collector.base_mhz > 0);
 
-        let base = collector.sample_baseline();
+        let base = collector.sample_baseline(true);
         assert!(base.cpu_percent.is_none());
         assert!(base.mem_percent.ends_with('%'));
         assert!((0.0..=1.0).contains(&base.mem_ratio));
         assert!(base.mem_detail.ends_with(" GB"));
         assert!(base.notch_ram.starts_with("Notch RAM: "));
         assert!(base.mem_bars.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        assert!(base.gpu_bars.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        assert!((0.0..=1.0).contains(&base.disk_used_ratio));
 
         thread::sleep(Duration::from_millis(260));
-        let live = collector.sample_live();
+        let live = collector.sample_live(true);
         let cpu_str = live.cpu_percent.expect("live cpu percent");
         let cpu_val: u32 = cpu_str.trim_end_matches('%').parse().expect("numeric cpu %");
         assert!(cpu_val <= 100);
