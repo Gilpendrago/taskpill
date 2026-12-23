@@ -12,6 +12,7 @@ pub struct AppConfig {
     // Step 3 settings (backwards-compatible defaults)
     pub corner_roundness: f32,
     pub glass_tint_opacity: f32,
+    pub glass_capture_visible: bool,
     pub pill_scroll_mode: String,
     pub pill_media_art: bool,
     pub charging_animation: bool,
@@ -50,6 +51,7 @@ impl Default for AppConfig {
             weather_lon: None,
             corner_roundness: 100.0,
             glass_tint_opacity: 32.0,
+            glass_capture_visible: true,
             pill_scroll_mode: "volume".to_string(),
             pill_media_art: true,
             charging_animation: true,
@@ -529,6 +531,7 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         \x20\x20\"weather_lon\": {lon_str},\n\
         \x20\x20\"corner_roundness\": {corner_roundness:.1},\n\
         \x20\x20\"glass_tint_opacity\": {glass_tint_opacity:.1},\n\
+        \x20\x20\"glass_capture_visible\": {},\n\
         \x20\x20\"pill_scroll_mode\": \"{pill_scroll_mode}\",\n\
         \x20\x20\"pill_media_art\": {},\n\
         \x20\x20\"charging_animation\": {},\n\
@@ -554,6 +557,7 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         \x20\x20\"hud_show_fps\": {}\n\
         }}\n",
         b(cfg.fullscreen_auto_hide),
+        b(cfg.glass_capture_visible),
         b(cfg.pill_media_art),
         b(cfg.charging_animation),
         b(cfg.taskbar_autohide_max),
@@ -622,6 +626,7 @@ pub fn parse_config_json(input: &str) -> Option<AppConfig> {
                     cfg.glass_tint_opacity = v as f32;
                 }
             }
+            "glass_capture_visible" => cfg.glass_capture_visible = parser.parse_bool()?,
             "pill_scroll_mode" => {
                 if let Some(s) = parser.parse_opt_string()? {
                     cfg.pill_scroll_mode = s;
@@ -1023,6 +1028,7 @@ mod tests {
             weather_lon: Some(77.5946),
             corner_roundness: 75.0,
             glass_tint_opacity: 44.0,
+            glass_capture_visible: false,
             pill_scroll_mode: "brightness".to_string(),
             pill_media_art: false,
             charging_animation: false,
@@ -1064,6 +1070,7 @@ mod tests {
         assert!(parsed.fullscreen_auto_hide);
         assert_eq!(parsed.corner_roundness, 100.0);
         assert_eq!(parsed.glass_tint_opacity, 32.0);
+        assert!(parsed.glass_capture_visible);
         assert_eq!(parsed.pill_scroll_mode, "volume");
         assert!(parsed.pill_media_art);
         assert!(parsed.charging_animation);
@@ -1103,6 +1110,7 @@ mod tests {
         assert!(parsed.fullscreen_auto_hide);
         assert_eq!(parsed.corner_roundness, 100.0);
         assert_eq!(parsed.glass_tint_opacity, 32.0);
+        assert!(parsed.glass_capture_visible);
         assert_eq!(parsed.pill_scroll_mode, "volume");
         assert_eq!(parsed.taskbar_style, "default");
         assert_eq!(parsed.taskbar_opacity, 55.0);

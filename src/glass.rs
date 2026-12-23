@@ -2,9 +2,10 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -15,6 +16,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlassFrameTarget {
     pub active: bool,
+    /// When `true`, refracts from the cached desktop wallpaper so `WDA_NONE` stays active
+    /// and the Liquid Glass notch is 100% visible in screenshots & screen recordings.
+    /// When `false`, uses live behind-window GDI capture with `WDA_EXCLUDEFROMCAPTURE`.
+    pub wallpaper_mode: bool,
     pub fast_fps: bool,
     pub src_x: i32,
     pub src_y: i32,
@@ -27,6 +32,7 @@ impl Default for GlassFrameTarget {
     fn default() -> Self {
         Self {
             active: false,
+            wallpaper_mode: true,
             fast_fps: false,
             src_x: 0,
             src_y: 0,
@@ -296,15 +302,211 @@ impl Drop for DibSurface {
     }
 }
 
+struct WallpaperCache {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    mon_w: i32,
+    mon_h: i32,
+    cache_w: usize,
+    cache_h: usize,
+    rgba: Vec<u8>,
+    generation: u64,
+}
+
+fn resolve_wallpaper_path() -> Option<PathBuf> {
+    if let Some(p) = crate::win32::get_wallpaper_path() {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let transcoded = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Themes")
+            .join("TranscodedWallpaper");
+        if transcoded.is_file() {
+            return Some(transcoded);
+        }
+    }
+    None
+}
+
+fn build_fallback_wallpaper(cache_w: usize, cache_h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; cache_w * cache_h * 4];
+    for y in 0..cache_h {
+        let ty = (y as f32) / (cache_h.max(1) as f32);
+        for x in 0..cache_w {
+            let tx = (x as f32) / (cache_w.max(1) as f32);
+            let r = (22.0 + 34.0 * tx + 14.0 * (1.0 - ty)).clamp(0.0, 255.0) as u8;
+            let g = (38.0 + 28.0 * (1.0 - tx) + 22.0 * ty).clamp(0.0, 255.0) as u8;
+            let b = (68.0 + 48.0 * (1.0 - ty) + 24.0 * tx).clamp(0.0, 255.0) as u8;
+            let idx = (y * cache_w + x) * 4;
+            out[idx] = r;
+            out[idx + 1] = g;
+            out[idx + 2] = b;
+            out[idx + 3] = 255;
+        }
+    }
+    out
+}
+
+fn load_cover_scaled_wallpaper(path: &PathBuf, cache_w: usize, cache_h: usize) -> Vec<u8> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return build_fallback_wallpaper(cache_w, cache_h);
+    };
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return build_fallback_wallpaper(cache_w, cache_h);
+    };
+    let rgb = img.to_rgba8();
+    let (iw, ih) = (rgb.width() as usize, rgb.height() as usize);
+    if iw == 0 || ih == 0 {
+        return build_fallback_wallpaper(cache_w, cache_h);
+    }
+
+    // Aspect-fill (cover) crop centered to match primary monitor aspect ratio cleanly
+    let dst_aspect = (cache_w as f64) / (cache_h as f64);
+    let src_aspect = (iw as f64) / (ih as f64);
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = ((ih as f64) * dst_aspect).round() as usize;
+        let cx = (iw.saturating_sub(cw)) / 2;
+        (cx, 0usize, cw.max(1), ih)
+    } else {
+        let ch = ((iw as f64) / dst_aspect).round() as usize;
+        let cy = (ih.saturating_sub(ch)) / 2;
+        (0usize, cy, iw, ch.max(1))
+    };
+
+    let cropped = image::imageops::crop_imm(
+        &rgb,
+        crop_x as u32,
+        crop_y as u32,
+        crop_w as u32,
+        crop_h as u32,
+    )
+    .to_image();
+    let resized = image::imageops::resize(
+        &cropped,
+        cache_w as u32,
+        cache_h as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    resized.into_raw()
+}
+
+fn ensure_wallpaper_cache(
+    cache: &mut Option<WallpaperCache>,
+    next_gen: &mut u64,
+    mon_w: i32,
+    mon_h: i32,
+) -> bool {
+    let mw = mon_w.max(640);
+    let mh = mon_h.max(360);
+    let path = resolve_wallpaper_path().unwrap_or_default();
+    let mtime = if !path.as_os_str().is_empty() {
+        std::fs::metadata(&path).and_then(|m| m.modified()).ok()
+    } else {
+        None
+    };
+
+    if let Some(c) = cache.as_ref() {
+        if c.path == path && c.mtime == mtime && c.mon_w == mw && c.mon_h == mh {
+            return false;
+        }
+    }
+
+    let cache_w = ((mw / 4) as usize).clamp(160, 960);
+    let cache_h = ((mh / 4) as usize).clamp(90, 540);
+    let rgba = if !path.as_os_str().is_empty() {
+        load_cover_scaled_wallpaper(&path, cache_w, cache_h)
+    } else {
+        build_fallback_wallpaper(cache_w, cache_h)
+    };
+    *next_gen = next_gen.wrapping_add(1);
+    *cache = Some(WallpaperCache {
+        path,
+        mtime,
+        mon_w: mw,
+        mon_h: mh,
+        cache_w,
+        cache_h,
+        rgba,
+        generation: *next_gen,
+    });
+    true
+}
+
+fn sample_wallpaper_rect_into(
+    wp: &WallpaperCache,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    out_w: usize,
+    out_h: usize,
+    out: &mut Vec<u8>,
+) {
+    let needed = out_w * out_h * 4;
+    if out.len() != needed {
+        out.resize(needed, 255);
+    }
+    let mw = wp.mon_w.max(1) as f32;
+    let mh = wp.mon_h.max(1) as f32;
+    let cw_max = (wp.cache_w.saturating_sub(1)) as f32;
+    let ch_max = (wp.cache_h.saturating_sub(1)) as f32;
+    let stride = wp.cache_w * 4;
+
+    // Wrap coordinates cleanly onto [0, mon_w) x [0, mon_h) so secondary monitors also refract smoothly
+    let sx0 = src_x.rem_euclid(wp.mon_w.max(1)) as f32;
+    let sy0 = src_y.rem_euclid(wp.mon_h.max(1)) as f32;
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+
+    for dy in 0..out_h {
+        let v = ((sy0 + ((dy as f32 + 0.5) / out_h as f32) * sh) / mh).clamp(0.0, 1.0);
+        let fy = (v * ch_max).clamp(0.0, ch_max);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(wp.cache_h.saturating_sub(1));
+        let wy = fy - (y0 as f32);
+
+        for dx in 0..out_w {
+            let u = ((sx0 + ((dx as f32 + 0.5) / out_w as f32) * sw) / mw).clamp(0.0, 1.0);
+            let fx = (u * cw_max).clamp(0.0, cw_max);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(wp.cache_w.saturating_sub(1));
+            let wx = fx - (x0 as f32);
+
+            let i00 = y0 * stride + x0 * 4;
+            let i10 = y0 * stride + x1 * 4;
+            let i01 = y1 * stride + x0 * 4;
+            let i11 = y1 * stride + x1 * 4;
+
+            let out_idx = (dy * out_w + dx) * 4;
+            for c in 0..3 {
+                let top = wp.rgba[i00 + c] as f32 * (1.0 - wx) + wp.rgba[i10 + c] as f32 * wx;
+                let bot = wp.rgba[i01 + c] as f32 * (1.0 - wx) + wp.rgba[i11 + c] as f32 * wx;
+                let val = top * (1.0 - wy) + bot * wy;
+                out[out_idx + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+            out[out_idx + 3] = 255;
+        }
+    }
+}
+
 fn worker_loop<F>(shared: &Shared, on_frame: F)
 where
     F: Fn(GlassFrame) + Send + Sync + 'static,
 {
     let mut dib: Option<DibSurface> = None;
+    let mut wp_cache: Option<WallpaperCache> = None;
+    let mut wp_gen: u64 = 0;
     let mut buf_a: Vec<u8> = Vec::new();
     let mut buf_b: Vec<u8> = Vec::new();
     let mut last_rect: Option<(i32, i32, i32, i32)> = None;
     let mut last_hash: Option<u64> = None;
+    let mut last_mode: Option<bool> = None;
+    let mut last_wp_upload_key: Option<((i32, i32, i32, i32), usize, u64)> = None;
 
     loop {
         let (target, force_refresh) = {
@@ -314,10 +516,13 @@ where
             };
             while !guard.shutdown && (!guard.target.active || shared.paused.load(Ordering::Acquire)) {
                 if !guard.target.active {
-                    // Free cached GDI surface and scratch buffers immediately while theme != glass / hidden
+                    // Free cached GDI surface, wallpaper cache, and scratch buffers while theme != glass / hidden
                     dib = None;
+                    wp_cache = None;
                     last_rect = None;
                     last_hash = None;
+                    last_mode = None;
+                    last_wp_upload_key = None;
                     buf_a.clear();
                     buf_a.shrink_to_fit();
                     buf_b.clear();
@@ -338,20 +543,80 @@ where
             (guard.target, force)
         };
 
-        let interval = if target.fast_fps {
+        let mode_changed = last_mode != Some(target.wallpaper_mode);
+        if mode_changed {
+            last_mode = Some(target.wallpaper_mode);
+            last_rect = None;
+            last_hash = None;
+            last_wp_upload_key = None;
+            if target.wallpaper_mode {
+                dib = None;
+            } else {
+                wp_cache = None;
+            }
+        }
+        let eff_force = force_refresh || mode_changed;
+
+        let interval = if target.wallpaper_mode {
+            // Wallpaper mode only checks for external wallpaper file changes (~1.5s, 0% CPU when unchanged)
+            Duration::from_millis(1500)
+        } else if target.fast_fps {
             Duration::from_millis(66) // ~15 FPS while expanded idle watching video behind glass
         } else {
             Duration::from_millis(250) // ~4 FPS while collapsed idle
         };
 
         if !shared.paused.load(Ordering::Acquire) && target.src_w >= 8 && target.src_h >= 8 {
-            // Downsample 4x directly inside GDI StretchBlt for tiny memory & sub-ms capture
+            // Downsample 4x for tiny memory & sub-ms blur
             let ds_w = (target.src_w / 4).clamp(16, 320) as usize;
             let ds_h = (target.src_h / 4).clamp(8, 180) as usize;
             let rect_key = (target.src_x, target.src_y, target.src_w, target.src_h);
             let rect_changed = last_rect != Some(rect_key);
 
-            if force_refresh || rect_changed || !shared.frame_pending.load(Ordering::Acquire) {
+            if target.wallpaper_mode {
+                let (_, _, mon_w, mon_h) = crate::win32::primary_monitor_rect();
+                let wp_updated = ensure_wallpaper_cache(&mut wp_cache, &mut wp_gen, mon_w, mon_h);
+                if let Some(ref wp) = wp_cache {
+                    let r = target.blur_radius.clamp(1, 5);
+                    let upload_key = (rect_key, r, wp.generation);
+                    if eff_force || wp_updated || last_wp_upload_key != Some(upload_key) {
+                        sample_wallpaper_rect_into(
+                            wp,
+                            target.src_x,
+                            target.src_y,
+                            target.src_w,
+                            target.src_h,
+                            ds_w,
+                            ds_h,
+                            &mut buf_a,
+                        );
+                        box_blur_rgba(&mut buf_a, &mut buf_b, ds_w, ds_h, r);
+                        box_blur_rgba(&mut buf_a, &mut buf_b, ds_w, ds_h, r);
+                        box_blur_rgba(&mut buf_a, &mut buf_b, ds_w, ds_h, r);
+
+                        let byte_len = buf_a.len();
+                        let mut out_rgba = shared
+                            .recycled_rgba
+                            .lock()
+                            .ok()
+                            .and_then(|mut s| s.take())
+                            .unwrap_or_default();
+                        if out_rgba.len() != byte_len {
+                            out_rgba.resize(byte_len, 255);
+                        }
+                        out_rgba.copy_from_slice(&buf_a);
+
+                        last_rect = Some(rect_key);
+                        last_wp_upload_key = Some(upload_key);
+                        shared.frame_pending.store(true, Ordering::Release);
+                        on_frame(GlassFrame {
+                            width: ds_w as u32,
+                            height: ds_h as u32,
+                            rgba: out_rgba,
+                        });
+                    }
+                }
+            } else if eff_force || rect_changed || !shared.frame_pending.load(Ordering::Acquire) {
                 let screen_dc = unsafe { GetDC(null_mut()) };
                 if !screen_dc.is_null() {
                     let need_new_dib = match &dib {
@@ -374,7 +639,7 @@ where
                         ) {
                             let h = surface.fast_bgra_hash();
                             // Skip blurring and GPU texture upload completely when screen behind notch is unchanged!
-                            if force_refresh || rect_changed || last_hash != Some(h) {
+                            if eff_force || rect_changed || last_hash != Some(h) {
                                 last_hash = Some(h);
                                 last_rect = Some(rect_key);
                                 surface.copy_bgra_to_rgba(&mut buf_a);
@@ -428,6 +693,7 @@ where
     }
 
     drop(dib);
+    drop(wp_cache);
 }
 
 /// Fast O(W*H) separable box blur over tightly packed RGBA8 pixels (alpha forced to 255).

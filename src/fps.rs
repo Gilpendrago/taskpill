@@ -19,8 +19,17 @@ use windows_core::Interface;
 
 const ACQUIRE_TIMEOUT_MS: u32 = 150;
 const REACQUIRE_DELAY: Duration = Duration::from_millis(300);
+const EXCLUSIVE_FS_BACKOFF_DELAY: Duration = Duration::from_millis(2000);
+const E_ACCESSDENIED_HR: i32 = 0x8007_0005u32 as i32;
 const IDLE_RESET_AFTER: Duration = Duration::from_millis(1500);
+const SMOOTH_WINDOW: Duration = Duration::from_millis(500);
+const MAX_PLAUSIBLE_FPS: u32 = 500;
 const SELF_RECT_MARGIN_PX: i32 = 8;
+
+#[inline]
+fn is_access_or_exclusive_fs_hr(hr: i32) -> bool {
+    hr == DXGI_ERROR_ACCESS_LOST.0 || hr == E_ACCESSDENIED_HR
+}
 
 static GLOBAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -154,9 +163,9 @@ fn now_ms() -> u64 {
 /// enumerates `IDXGIFactory1` -> `EnumAdapters1` -> `EnumOutputs` to find the
 /// exact adapter & `IDXGIOutput1` owning the primary desktop containing `(0, 0)`,
 /// creates a minimal `ID3D11Device` on that adapter, and calls `DuplicateOutput`.
-fn acquire_primary_duplication() -> Option<(ID3D11Device, IDXGIOutputDuplication)> {
+fn acquire_primary_duplication() -> Result<(ID3D11Device, IDXGIOutputDuplication), i32> {
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| e.code().0)?;
         let mut fallback: Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapter1, IDXGIOutput1)> =
             None;
         let mut chosen: Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapter1, IDXGIOutput1)> =
@@ -191,8 +200,12 @@ fn acquire_primary_duplication() -> Option<(ID3D11Device, IDXGIOutputDuplication
             }
         }
 
-        let (adapter, output1) = chosen.or(fallback)?;
-        let adapter_base = adapter.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>().ok()?;
+        let Some((adapter, output1)) = chosen.or(fallback) else {
+            return Err(0);
+        };
+        let adapter_base = adapter
+            .cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>()
+            .map_err(|e| e.code().0)?;
 
         let mut device: Option<ID3D11Device> = None;
         D3D11CreateDevice(
@@ -206,10 +219,12 @@ fn acquire_primary_duplication() -> Option<(ID3D11Device, IDXGIOutputDuplication
             None,
             None,
         )
-        .ok()?;
-        let device = device?;
-        let duplication = output1.DuplicateOutput(&device).ok()?;
-        Some((device, duplication))
+        .map_err(|e| e.code().0)?;
+        let Some(device) = device else {
+            return Err(0);
+        };
+        let duplication = output1.DuplicateOutput(&device).map_err(|e| e.code().0)?;
+        Ok((device, duplication))
     }
 }
 
@@ -229,7 +244,7 @@ fn push_frames_and_compute(
     prev_present: Option<Instant>,
     now: Instant,
     accumulated: u32,
-) -> (u32, u32) {
+) -> Option<(u32, u32)> {
     let count = accumulated.clamp(1, 32) as usize;
     if count == 1 {
         ring.push_back(now);
@@ -244,9 +259,8 @@ fn push_frames_and_compute(
         ring.push_back(now);
     }
 
-    let window = Duration::from_secs(1);
     while let Some(&front) = ring.front() {
-        if now.saturating_duration_since(front) > window {
+        if now.saturating_duration_since(front) > SMOOTH_WINDOW {
             ring.pop_front();
         } else {
             break;
@@ -254,22 +268,25 @@ fn push_frames_and_compute(
     }
 
     let len = ring.len();
-    if len == 0 {
-        return (0, 0);
+    if len < 2 {
+        return None;
     }
-    let fps = len as u32;
-    let ft_us = if len >= 2 {
-        let span = ring
-            .back()
-            .copied()
-            .unwrap_or(now)
-            .saturating_duration_since(ring.front().copied().unwrap_or(now));
-        let avg_us = (span.as_secs_f64() / ((len - 1) as f64)) * 1_000_000.0;
-        avg_us.clamp(0.0, 1_000_000.0).round() as u32
-    } else {
-        (1_000_000.0 / (fps.max(1) as f64)).round() as u32
-    };
-    (fps, ft_us)
+    let span = ring
+        .back()
+        .copied()
+        .unwrap_or(now)
+        .saturating_duration_since(ring.front().copied().unwrap_or(now));
+    let span_s = span.as_secs_f64();
+    if span_s < 0.05 {
+        return None;
+    }
+    let raw_fps = (((len - 1) as f64) / span_s).round() as u32;
+    if raw_fps == 0 || raw_fps > MAX_PLAUSIBLE_FPS {
+        return None;
+    }
+    let avg_us = (span_s / ((len - 1) as f64)) * 1_000_000.0;
+    let ft_us = avg_us.clamp(0.0, 1_000_000.0).round() as u32;
+    Some((raw_fps, ft_us))
 }
 
 fn run_duplication_worker(shared: Arc<SharedFpsState>) {
@@ -279,22 +296,47 @@ fn run_duplication_worker(shared: Arc<SharedFpsState>) {
     let mut dirty_buf: Vec<RECT> = Vec::with_capacity(64);
     let mut ring: VecDeque<Instant> = VecDeque::with_capacity(512);
     let mut last_counted_at: Option<Instant> = None;
+    let mut last_valid_at: Option<Instant> = None;
+    let mut smoothed_fps: f32 = 0.0;
+    let mut smoothed_ft_us: f32 = 0.0;
+
+    let maybe_reset_after_hold = |shared: &SharedFpsState,
+                                  last_valid_at: &mut Option<Instant>,
+                                  smoothed_fps: &mut f32,
+                                  smoothed_ft_us: &mut f32| {
+        if last_valid_at.is_none_or(|t| t.elapsed() >= IDLE_RESET_AFTER) {
+            *last_valid_at = None;
+            *smoothed_fps = 0.0;
+            *smoothed_ft_us = 0.0;
+            shared.reset_metrics();
+        }
+    };
 
     shared.active.store(true, Ordering::Release);
 
     while !shared.stop.load(Ordering::Acquire) && !GLOBAL_STOP.load(Ordering::Acquire) {
-        let Some((device, duplication)) = acquire_primary_duplication() else {
-            shared.reset_metrics();
-            ring.clear();
-            last_counted_at = None;
-            if sleep_interruptible(&shared.stop, REACQUIRE_DELAY) {
-                break;
+        let (device, duplication) = match acquire_primary_duplication() {
+            Ok(pair) => pair,
+            Err(hr) => {
+                ring.clear();
+                last_counted_at = None;
+                // Hold last valid FPS up to 1.5s across swapchain handoffs / NVIDIA toast
+                maybe_reset_after_hold(&shared, &mut last_valid_at, &mut smoothed_fps, &mut smoothed_ft_us);
+                let delay = if is_access_or_exclusive_fs_hr(hr) {
+                    EXCLUSIVE_FS_BACKOFF_DELAY
+                } else {
+                    REACQUIRE_DELAY
+                };
+                if sleep_interruptible(&shared.stop, delay) {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
 
         // Keep device alive for the lifetime of duplication
         let _keep_device = device;
+        let mut backoff_delay = REACQUIRE_DELAY;
 
         while !shared.stop.load(Ordering::Acquire) && !GLOBAL_STOP.load(Ordering::Acquire) {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -340,47 +382,57 @@ fn run_duplication_worker(shared: Arc<SharedFpsState>) {
 
                     if presented && !is_self_only {
                         let now = Instant::now();
-                        let (fps, ft_us) = push_frames_and_compute(
+                        let sample = push_frames_and_compute(
                             &mut ring,
                             last_counted_at,
                             now,
                             frame_info.AccumulatedFrames,
                         );
                         last_counted_at = Some(now);
-                        shared.fps.store(fps, Ordering::Release);
-                        shared.frametime_us.store(ft_us, Ordering::Release);
-                        shared.last_frame_epoch_ms.store(now_ms(), Ordering::Release);
-                    } else if let Some(last) = last_counted_at {
-                        if last.elapsed() > IDLE_RESET_AFTER {
-                            ring.clear();
-                            last_counted_at = None;
-                            shared.reset_metrics();
+                        if let Some((raw_fps, raw_ft_us)) = sample {
+                            if smoothed_fps <= 0.0 {
+                                smoothed_fps = raw_fps as f32;
+                                smoothed_ft_us = raw_ft_us as f32;
+                            } else {
+                                smoothed_fps = smoothed_fps * 0.65 + (raw_fps as f32) * 0.35;
+                                smoothed_ft_us =
+                                    smoothed_ft_us * 0.65 + (raw_ft_us as f32) * 0.35;
+                            }
+                            let pub_fps = smoothed_fps.round().clamp(1.0, MAX_PLAUSIBLE_FPS as f32) as u32;
+                            let pub_ft_us = smoothed_ft_us.round().max(0.0) as u32;
+                            last_valid_at = Some(now);
+                            shared.fps.store(pub_fps, Ordering::Release);
+                            shared.frametime_us.store(pub_ft_us, Ordering::Release);
+                            shared.last_frame_epoch_ms.store(now_ms(), Ordering::Release);
                         }
-                    }
-
-                    if rel_hr == Err(DXGI_ERROR_ACCESS_LOST.into()) {
-                        shared.reset_metrics();
+                    } else if last_counted_at.is_some_and(|last| last.elapsed() > IDLE_RESET_AFTER) {
                         ring.clear();
                         last_counted_at = None;
+                        maybe_reset_after_hold(&shared, &mut last_valid_at, &mut smoothed_fps, &mut smoothed_ft_us);
+                    }
+
+                    if let Err(err) = rel_hr {
+                        ring.clear();
+                        last_counted_at = None;
+                        maybe_reset_after_hold(&shared, &mut last_valid_at, &mut smoothed_fps, &mut smoothed_ft_us);
+                        if is_access_or_exclusive_fs_hr(err.code().0) {
+                            backoff_delay = EXCLUSIVE_FS_BACKOFF_DELAY;
+                        }
                         break;
                     }
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if let Some(last) = last_counted_at {
-                        if last.elapsed() > IDLE_RESET_AFTER {
-                            ring.clear();
-                            last_counted_at = None;
-                            shared.reset_metrics();
-                        }
-                    } else {
-                        shared.reset_metrics();
-                    }
+                    maybe_reset_after_hold(&shared, &mut last_valid_at, &mut smoothed_fps, &mut smoothed_ft_us);
                 }
-                Err(_) => {
-                    // DXGI_ERROR_ACCESS_LOST, lock/unlock, mode switch, UAC secure desktop, etc.
-                    shared.reset_metrics();
+                Err(err) => {
+                    // DXGI_ERROR_ACCESS_LOST / E_ACCESSDENIED during swapchain handoff or NVIDIA toast:
+                    // back off 2s and hold last valid FPS up to 1.5s before dropping to 0.
+                    if is_access_or_exclusive_fs_hr(err.code().0) {
+                        backoff_delay = EXCLUSIVE_FS_BACKOFF_DELAY;
+                    }
                     ring.clear();
                     last_counted_at = None;
+                    maybe_reset_after_hold(&shared, &mut last_valid_at, &mut smoothed_fps, &mut smoothed_ft_us);
                     break;
                 }
             }
@@ -388,7 +440,7 @@ fn run_duplication_worker(shared: Arc<SharedFpsState>) {
 
         drop(duplication);
         if !shared.stop.load(Ordering::Acquire) && !GLOBAL_STOP.load(Ordering::Acquire) {
-            if sleep_interruptible(&shared.stop, REACQUIRE_DELAY) {
+            if sleep_interruptible(&shared.stop, backoff_delay) {
                 break;
             }
         }
@@ -459,7 +511,7 @@ impl FpsController {
         let fps = self.shared.fps.load(Ordering::Acquire);
         let ft_us = self.shared.frametime_us.load(Ordering::Acquire);
         let last_ms = self.shared.last_frame_epoch_ms.load(Ordering::Acquire);
-        let fresh = fps > 0 && now_ms().saturating_sub(last_ms) <= 1800;
+        let fresh = fps > 0 && now_ms().saturating_sub(last_ms) <= 1500;
         if fresh {
             (
                 FpsReading {

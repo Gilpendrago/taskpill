@@ -9,6 +9,7 @@ pub struct SettingsCallbacks {
     pub on_select_theme: Rc<dyn Fn(i32)>,
     pub on_corner_roundness: Rc<dyn Fn(f32)>,
     pub on_glass_tint: Rc<dyn Fn(f32)>,
+    pub on_glass_capture_visible: Rc<dyn Fn(bool)>,
     pub on_fullscreen_auto_hide: Rc<dyn Fn(bool)>,
     pub on_pill_scroll_mode: Rc<dyn Fn(i32)>,
     pub on_pill_media_art: Rc<dyn Fn(bool)>,
@@ -97,6 +98,10 @@ impl SettingsWindowController {
         {
             let cb = cbs.on_glass_tint.clone();
             win.on_glass_tint_changed(move |v| cb(v));
+        }
+        {
+            let cb = cbs.on_glass_capture_visible.clone();
+            win.on_glass_capture_visible_toggled(move |v| cb(v));
         }
         {
             let cb = cbs.on_fullscreen_auto_hide.clone();
@@ -421,6 +426,7 @@ impl SettingsWindowController {
         win.set_theme_id(cfg.theme_id());
         win.set_corner_roundness(cfg.corner_roundness);
         win.set_glass_tint_opacity(cfg.glass_tint_opacity);
+        win.set_glass_capture_visible(cfg.glass_capture_visible);
         win.set_fullscreen_auto_hide(cfg.fullscreen_auto_hide);
         win.set_pill_scroll_mode(config::pill_scroll_mode_to_id(&cfg.pill_scroll_mode));
         win.set_pill_media_art(cfg.pill_media_art);

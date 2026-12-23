@@ -704,6 +704,11 @@ impl TaskbarController {
 
     /// Called on settings change, resume/unlock, display change, or every ~250ms strictly while active.
     pub fn tick(&mut self, settings: &TaskbarSettings, force_reapply: bool) {
+        // Never send ABM_SETSTATE or reactivate/re-apply taskbar chrome while a fullscreen game is foreground.
+        if !force_reapply && crate::win32::is_foreground_fullscreen_cached() {
+            return;
+        }
+
         // 1) Auto-hide taskbar when maximized
         if !settings.autohide_maximized {
             if AUTOHIDE_CAPTURED.load(Ordering::Acquire) {

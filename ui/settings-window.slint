@@ -319,6 +319,7 @@ export component SettingsWindow inherits Window {
     in-out property <int> theme-id: 0;
     in-out property <float> corner-roundness: 100.0;
     in-out property <float> glass-tint-opacity: 32.0;
+    in-out property <bool> glass-capture-visible: true;
     in-out property <bool> fullscreen-auto-hide: true;
 
     // Island & Pill
@@ -370,6 +371,7 @@ export component SettingsWindow inherits Window {
     callback select-theme(int);
     callback corner-roundness-changed(float);
     callback glass-tint-changed(float);
+    callback glass-capture-visible-toggled(bool);
     callback fullscreen-auto-hide-toggled(bool);
 
     callback pill-scroll-mode-changed(int);
@@ -571,8 +573,11 @@ export component SettingsWindow inherits Window {
 
             // PAGE 0: Appearance
             if root.active-page == 0 : VerticalLayout {
-                padding: 24px;
-                spacing: 14px;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 18px;
+                padding-bottom: 16px;
+                spacing: 10px;
 
                 Text {
                     text: "Appearance";
@@ -582,7 +587,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 158px;
+                    height: 150px;
 
                     VerticalLayout {
                         padding: 14px;
@@ -656,7 +661,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: root.theme-id == 2 ? 122px : 72px;
+                    height: root.theme-id == 2 ? 174px : 72px;
 
                     VerticalLayout {
                         padding: 14px;
@@ -678,24 +683,57 @@ export component SettingsWindow inherits Window {
                         }
 
                         if root.theme-id == 2 : VerticalLayout {
-                            spacing: 4px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Liquid Glass Tint"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                                    Text { text: Math.round(root.glass-tint-opacity) + "%"; font-family: "Consolas"; font-size: 12px; color: #7DD3FC; }
+                                }
+                                SSlider {
+                                    value: root.glass-tint-opacity;
+                                    min-val: 15.0;
+                                    max-val: 65.0;
+                                    changed-val(v) => { root.glass-tint-opacity = v; root.glass-tint-changed(v); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #FFFFFF10;
+                            }
+
                             HorizontalLayout {
                                 alignment: space-between;
-                                Text { text: "Liquid Glass Tint"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
-                                Text { text: Math.round(root.glass-tint-opacity) + "%"; font-family: "Consolas"; font-size: 12px; color: #7DD3FC; }
-                            }
-                            SSlider {
-                                value: root.glass-tint-opacity;
-                                min-val: 15.0;
-                                max-val: 65.0;
-                                changed-val(v) => { root.glass-tint-opacity = v; root.glass-tint-changed(v); }
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: "Visible in Screenshots & Recordings"; font-size: 12px; font-weight: 600; color: #E2E8F0; }
+                                    Text {
+                                        text: "Uses wallpaper refraction so Liquid Glass shows up in screenshots and recordings; turn off for live behind-window glass.";
+                                        font-size: 10px;
+                                        color: #64748B;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.glass-capture-visible;
+                                    toggled(v) => { root.glass-capture-visible = v; root.glass-capture-visible-toggled(v); }
+                                }
                             }
                         }
                     }
                 }
 
                 SettingCard {
-                    height: 56px;
+                    height: 52px;
 
                     HorizontalLayout {
                         padding-left: 14px;

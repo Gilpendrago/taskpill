@@ -139,11 +139,15 @@ thread_local! {
     static CONFIG_UI_CTX: RefCell<Option<Rc<RefCell<config::AppConfig>>>> = const { RefCell::new(None) };
     static KEEP_AWAKE_CTX: RefCell<Option<Rc<awake::KeepAwakeController>>> = const { RefCell::new(None) };
     static GAMING_OVERLAY_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+    static PREV_FOREGROUND_BEFORE_EXPAND: Cell<Option<isize>> = const { Cell::new(None) };
     static RESUME_FS_HOOK: RefCell<Option<Rc<dyn Fn(&AppWindow)>>> = const { RefCell::new(None) };
 }
 
 fn clear_gaming_overlay_and_maybe_resume_fs(app: &AppWindow) {
     if GAMING_OVERLAY_OVERRIDE.replace(false) {
+        if win32::is_foreground_fullscreen_cached() {
+            set_glass_paused(true);
+        }
         RESUME_FS_HOOK.with(|cell| {
             if let Some(hook) = cell.borrow().as_ref() {
                 hook(app);
@@ -206,9 +210,24 @@ fn apply_notifications_snapshot(app: &AppWindow, snap: NotificationsSnapshot) {
     });
 }
 
+fn config_glass_capture_visible() -> bool {
+    CONFIG_UI_CTX.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|c| c.borrow().glass_capture_visible)
+            .unwrap_or(true)
+    })
+}
+
+fn should_exclude_from_capture(app: &AppWindow) -> bool {
+    app.get_is_glass_theme() && !config_glass_capture_visible()
+}
+
 fn compute_glass_target(app: &AppWindow, is_dragging: bool) -> glass::GlassFrameTarget {
     let is_glass = app.get_is_glass_theme();
-    let active = is_glass && app.get_is_notch_visible() && !app.get_fullscreen_hidden();
+    let wallpaper_mode = config_glass_capture_visible();
+    let fs_paused = win32::is_foreground_fullscreen_cached() && !GAMING_OVERLAY_OVERRIDE.get();
+    let active = is_glass && app.get_is_notch_visible() && !app.get_fullscreen_hidden() && !fs_paused;
     if !active {
         return glass::GlassFrameTarget::default();
     }
@@ -226,6 +245,7 @@ fn compute_glass_target(app: &AppWindow, is_dragging: bool) -> glass::GlassFrame
     };
     glass::GlassFrameTarget {
         active: true,
+        wallpaper_mode,
         fast_fps,
         src_x,
         src_y,
@@ -277,17 +297,19 @@ fn set_glass_paused(paused: bool) {
 
 fn sync_glass_engine(app: &AppWindow, is_dragging: bool, wake_immediately: bool) {
     let is_glass = app.get_is_glass_theme();
-    win32::set_exclude_from_capture(app.window(), is_glass);
+    let exclude = should_exclude_from_capture(app);
+    win32::set_exclude_from_capture(app.window(), exclude);
     if !is_glass && app.get_has_glass_backdrop() {
         app.set_has_glass_backdrop(false);
         app.set_glass_backdrop(slint::Image::default());
     }
     let target = compute_glass_target(app, is_dragging);
+    let fs_paused = win32::is_foreground_fullscreen_cached() && !GAMING_OVERLAY_OVERRIDE.get();
     GLASS_UI_CTX.with(|cell| {
         if let Some(ctx) = cell.borrow().as_ref() {
-            ctx.engine.set_paused(is_dragging);
+            ctx.engine.set_paused(is_dragging || fs_paused);
             ctx.engine.update_target(target);
-            if wake_immediately && !is_dragging && target.active {
+            if wake_immediately && !is_dragging && !fs_paused && target.active {
                 ctx.engine.wake_now();
             }
         }
@@ -317,7 +339,7 @@ fn sync_glass_after_theme_change(
     morph_active_until: &Cell<Option<Instant>>,
 ) {
     let is_glass = app.get_is_glass_theme();
-    win32::force_exclude_from_capture(app.window(), is_glass);
+    win32::force_exclude_from_capture(app.window(), should_exclude_from_capture(app));
     if !is_glass {
         stop_glass_settle_timer();
         sync_glass_engine(app, false, false);
@@ -1980,6 +2002,8 @@ fn collapse_notch_now(
     app.set_is_expanded(false);
     stop_outside_click_watcher();
     clear_wifi_password_focus(app);
+    let prev_fg = PREV_FOREGROUND_BEFORE_EXPAND.take();
+    win32::deactivate_notch_on_collapse(app.window(), prev_fg);
     sync_wave_timer(app, wave_timer, wave_phase);
     stats_ctrl.sync(app);
     clipboard_ctrl.sync_timer(app);
@@ -2116,12 +2140,15 @@ fn open_notch_now(
     wide_shrink_deadline.set(None);
     collapse_trim_timer.stop();
     if !was_expanded {
+        let prev_fg = win32::capture_external_foreground_hwnd();
+        PREV_FOREGROUND_BEFORE_EXPAND.set(prev_fg);
         disable_glass_for_morph(app);
         if region_is_collapsed.get() || region_mode.get() != win32::HitRegionMode::Full {
             win32::clear_hit_region(app.window());
             region_mode.set(win32::HitRegionMode::Full);
             region_is_collapsed.set(false);
         }
+        win32::activate_notch_on_expand(app.window());
         morph_active_until.set(Some(Instant::now() + Duration::from_millis(260)));
         schedule_glass_open_settle(app);
     }
@@ -2454,6 +2481,8 @@ fn end_active_drag(
             power_ctrl.on_closed(app);
             stop_outside_click_watcher();
             clear_wifi_password_focus(app);
+            PREV_FOREGROUND_BEFORE_EXPAND.set(None);
+            win32::deactivate_notch_on_collapse(app.window(), None);
 
             win32::apply_hit_region_force(app.window(), win32::HitRegionMode::CompactPill, false);
             region_is_collapsed.set(true);
@@ -2519,13 +2548,19 @@ fn end_active_drag(
             power_ctrl.on_closed(app);
             stop_outside_click_watcher();
             clear_wifi_password_focus(app);
+            PREV_FOREGROUND_BEFORE_EXPAND.set(None);
+            win32::deactivate_notch_on_collapse(app.window(), None);
 
             let target_mode = if app.get_pill_live_wide() {
                 win32::HitRegionMode::WidePill
             } else {
                 win32::HitRegionMode::CompactPill
             };
-            win32::recover_window_after_wake(app.window(), target_mode, app.get_is_glass_theme());
+            win32::recover_window_after_wake(
+                app.window(),
+                target_mode,
+                should_exclude_from_capture(app),
+            );
             region_is_collapsed.set(true);
             region_mode.set(target_mode);
             sync_glass_engine(app, false, true);
@@ -2609,7 +2644,10 @@ fn end_active_drag(
                     configured.set(true);
                     region_is_collapsed.set(true);
                     region_mode.set(win32::HitRegionMode::CompactPill);
-                    win32::force_exclude_from_capture(app.window(), app.get_is_glass_theme());
+                    win32::force_exclude_from_capture(
+                        app.window(),
+                        should_exclude_from_capture(&app),
+                    );
                     sync_glass_engine(&app, false, true);
                     sync_taskbar_state(true);
                 } else {
@@ -2671,7 +2709,17 @@ fn end_active_drag(
                     if app.get_fullscreen_hidden() || (fullscreen_auto_hide.get() && in_fs) {
                         GAMING_OVERLAY_OVERRIDE.set(true);
                         fullscreen_hide_rgn_timer.stop();
+                        let restore_mode = if app.get_pill_live_wide() {
+                            win32::HitRegionMode::WidePill
+                        } else {
+                            win32::HitRegionMode::CompactPill
+                        };
+                        win32::set_hit_region_mode(app.window(), restore_mode);
+                        region_mode.set(restore_mode);
+                        win32::set_window_visible(app.window(), true);
                         app.set_fullscreen_hidden(false);
+                    } else if in_fs {
+                        GAMING_OVERLAY_OVERRIDE.set(true);
                     }
                     open_notch_now(
                         &app,
@@ -2781,20 +2829,37 @@ fn end_active_drag(
             if win32::take_session_locked_dirty() {
                 settle_before_lock(&app);
             }
+            if win32::take_display_change_dirty() {
+                let in_fs = win32::is_fullscreen_app_active(app.window());
+                win32::set_foreground_fullscreen_cached(in_fs);
+                if in_fs {
+                    // Do NOT poke HWND_TOPMOST, SetWindowRgn, glass capture, or taskbar chrome
+                    // when a DX11 Exclusive Fullscreen game switches resolution/display mode!
+                    set_glass_paused(true);
+                } else {
+                    run_wake_recovery(&app);
+                }
+            }
             if win32::take_wake_recovery_dirty() {
-                // Atomic recovery once immediately on unlock/resume, plus one soft pass at +350ms
-                run_wake_recovery(&app);
-                let weak_pass = app.as_weak();
-                let recover_pass = run_wake_recovery.clone();
-                wake_followup_timer.start(
-                    TimerMode::SingleShot,
-                    Duration::from_millis(350),
-                    move || {
-                        if let Some(app) = weak_pass.upgrade() {
-                            recover_pass(&app);
-                        }
-                    },
-                );
+                let in_fs = win32::is_fullscreen_app_active(app.window());
+                win32::set_foreground_fullscreen_cached(in_fs);
+                if !in_fs {
+                    // Atomic recovery once immediately on unlock/resume, plus one soft pass at +350ms
+                    run_wake_recovery(&app);
+                    let weak_pass = app.as_weak();
+                    let recover_pass = run_wake_recovery.clone();
+                    wake_followup_timer.start(
+                        TimerMode::SingleShot,
+                        Duration::from_millis(350),
+                        move || {
+                            if let Some(app) = weak_pass.upgrade()
+                                && !win32::is_foreground_fullscreen_cached()
+                            {
+                                recover_pass(&app);
+                            }
+                        },
+                    );
+                }
             }
             clipboard_ctrl.poll_dirty_update();
             shelf_ctrl.poll_dirty_update(&app);
@@ -2980,6 +3045,8 @@ fn end_active_drag(
                     && region_shrink_deadline.get().is_some()
                     && expanded_rect.contains(cx, cy);
 
+                let fs_idle = win32::is_foreground_fullscreen_cached()
+                    && !GAMING_OVERLAY_OVERRIDE.get();
                 if external_drag_over || mid_collapse_reenter {
                     if external_drag_over {
                         app.set_active_tab(4);
@@ -3002,7 +3069,7 @@ fn end_active_drag(
                         &stats_ctrl,
                         &clipboard_ctrl,
                     );
-                } else {
+                } else if !fs_idle {
                     app.set_is_shelf_drop_hover(false);
                     if !region_is_collapsed.get() {
                         if let Some(deadline) = region_shrink_deadline.get() {
@@ -3054,10 +3121,9 @@ fn end_active_drag(
         });
     }
 
-    // Zero-flicker Fullscreen & Game Auto-Hide helpers (NO SW_HIDE / SW_SHOW)
+    // Fullscreen & Game Auto-Hide helpers: hide ONCE with SW_HIDE and skip all further z-order/region calls
     let enter_fullscreen_hide = {
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
-        let is_dragging = is_dragging.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
         let leave_deadline = leave_deadline.clone();
@@ -3076,18 +3142,25 @@ fn end_active_drag(
             if app.get_fullscreen_hidden() {
                 return;
             }
+            fullscreen_hide_rgn_timer.stop();
             let was_expanded = app.get_is_expanded();
             leave_deadline.set(None);
             region_shrink_deadline.set(None);
             allow_mid_collapse_reenter.set(false);
             wide_shrink_deadline.set(None);
-            morph_active_until.set(Some(Instant::now() + Duration::from_millis(260)));
+            morph_active_until.set(None);
             disable_glass_for_morph(app);
             external_drag.set(false);
             app.set_is_shelf_drop_hover(false);
             app.set_is_expanded(false);
             app.set_fullscreen_hidden(true);
             stop_outside_click_watcher();
+            clear_wifi_password_focus(app);
+            let prev_fg = PREV_FOREGROUND_BEFORE_EXPAND.take();
+            win32::deactivate_notch_on_collapse(app.window(), prev_fg);
+            win32::set_window_visible(app.window(), false);
+            region_mode.set(win32::HitRegionMode::Hidden);
+            region_is_collapsed.set(true);
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
@@ -3095,25 +3168,6 @@ fn end_active_drag(
             if was_expanded {
                 schedule_collapse_trim(&collapse_trim_timer);
             }
-
-            let weak_rgn = app.as_weak();
-            let is_dragging_rgn = is_dragging.clone();
-            let region_is_collapsed_rgn = region_is_collapsed.clone();
-            let region_mode_rgn = region_mode.clone();
-            fullscreen_hide_rgn_timer.start(
-                TimerMode::SingleShot,
-                Duration::from_millis(230),
-                move || {
-                    let Some(app) = weak_rgn.upgrade() else {
-                        return;
-                    };
-                    if app.get_fullscreen_hidden() && !is_dragging_rgn.get() {
-                        win32::set_hit_region_mode(app.window(), win32::HitRegionMode::Hidden);
-                        region_mode_rgn.set(win32::HitRegionMode::Hidden);
-                        region_is_collapsed_rgn.set(true);
-                    }
-                },
-            );
         })
     };
 
@@ -3150,6 +3204,7 @@ fn end_active_drag(
             allow_mid_collapse_reenter.set(false);
             wide_shrink_deadline.set(None);
             app.set_fullscreen_hidden(false);
+            win32::set_window_visible(app.window(), true);
             sync_glass_engine(app, false, true);
             sync_wave_timer(app, &wave_timer, &wave_phase);
             stats_ctrl.sync(app);
@@ -3201,6 +3256,8 @@ fn end_active_drag(
                 return;
             }
             let in_fs = win32::is_fullscreen_app_active(app.window());
+            let prev_fs = win32::is_foreground_fullscreen_cached();
+            win32::set_foreground_fullscreen_cached(in_fs);
             let fs_pid = if in_fs {
                 win32::foreground_fullscreen_pid(app.window())
             } else {
@@ -3210,6 +3267,16 @@ fn end_active_drag(
                 last_active_fullscreen_pid.set(Some(pid));
             }
             game_hud_ctrl.set_in_fullscreen(in_fs);
+
+            // Pause Liquid Glass live/wallpaper engine during fullscreen games EVEN when
+            // Fullscreen Auto-Hide is OFF (resumes automatically on exit or Alt+N summon).
+            if in_fs != prev_fs {
+                if in_fs && !GAMING_OVERLAY_OVERRIDE.get() {
+                    set_glass_paused(true);
+                } else if !in_fs {
+                    sync_glass_engine(&app, is_dragging.get(), true);
+                }
+            }
 
             // Auto-show / auto-hide Performance HUD for fullscreen apps with per-game PID dismissal memory
             if in_fs {
@@ -4410,6 +4477,25 @@ fn end_active_drag(
                     }
                     if let Some(app) = weak.upgrade() {
                         app.set_glass_tint_opacity(clamped);
+                    }
+                })
+            },
+            on_glass_capture_visible: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                let is_dragging = is_dragging.clone();
+                Rc::new(move |visible| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.glass_capture_visible = visible;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        win32::force_exclude_from_capture(
+                            app.window(),
+                            should_exclude_from_capture(&app),
+                        );
+                        sync_glass_engine(&app, is_dragging.get(), true);
                     }
                 })
             },

@@ -33,8 +33,9 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess,
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -51,12 +52,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
     GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
     PostMessageW,
-    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_NONOTIFY,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETDESKWALLPAPER, SW_HIDE, SW_RESTORE,
+    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLIPBOARDUPDATE, WM_DROPFILES,
     WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WNDCLASSW, WNDPROC, WS_BORDER,
     WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
@@ -285,6 +286,50 @@ static POWER_DIRTY: AtomicBool = AtomicBool::new(false);
 static POWER_SAVING_NOTIFY_STATE: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = OFF, 2 = ON
 static SESSION_LOCKED_DIRTY: AtomicBool = AtomicBool::new(false);
 static WAKE_RECOVERY_DIRTY: AtomicBool = AtomicBool::new(false);
+static DISPLAY_CHANGE_DIRTY: AtomicBool = AtomicBool::new(false);
+static FOREGROUND_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_foreground_fullscreen_cached(active: bool) {
+    FOREGROUND_FULLSCREEN.store(active, Ordering::Release);
+}
+
+pub fn is_foreground_fullscreen_cached() -> bool {
+    FOREGROUND_FULLSCREEN.load(Ordering::Acquire)
+}
+
+pub fn primary_monitor_rect() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN).max(1),
+            GetSystemMetrics(SM_CYSCREEN).max(1),
+        )
+    }
+}
+
+/// Reads the current desktop wallpaper file path via `SystemParametersInfoW(SPI_GETDESKWALLPAPER)`.
+pub fn get_wallpaper_path() -> Option<String> {
+    let mut buf = vec![0u16; 520];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if nul == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..nul]);
+    let trimmed = path.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 static DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[repr(C)]
@@ -500,6 +545,11 @@ const SWP_HIDEWINDOW_FLAG: u32 = 0x0080;
 const GWLP_HWNDPARENT_IDX: i32 = -8;
 const HTTRANSPARENT_VAL: LRESULT = -1;
 static HUD_PIN_TOPMOST: AtomicBool = AtomicBool::new(false);
+static EXPANDED_FOCUS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Cached `(hwnd, x, y, w, h, ellipse)` so unchanged HUD geometry never triggers DWM/MPO blink.
+static HUD_LAST_GEOM: Mutex<Option<(isize, i32, i32, i32, i32, i32)>> = Mutex::new(None);
+/// Cached `(hwnd, alpha_u8)` so unchanged HUD opacity never re-calls `SetLayeredWindowAttributes`.
+static HUD_LAST_ALPHA: Mutex<Option<(isize, u8)>> = Mutex::new(None);
 
 unsafe extern "system" {
     fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
@@ -687,7 +737,14 @@ pub fn configure_clickthrough_hud_window(window: &slint::Window, hud_opacity_01:
 
                 let border_color: u32 = DWMWA_COLOR_NONE;
                 let corner_pref: u32 = DWMWCP_ROUND_VAL;
+                let nc_policy: u32 = DWMNCRP_DISABLED as u32;
                 let disable_transitions: i32 = 1;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY as u32,
+                    (&raw const nc_policy).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
                 DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_BORDER_COLOR as u32,
@@ -707,7 +764,7 @@ pub fn configure_clickthrough_hud_window(window: &slint::Window, hud_opacity_01:
                     size_of::<i32>() as u32,
                 );
 
-                // Commit WS_EX_LAYERED | WS_EX_TRANSPARENT immediately
+                // Commit WS_EX_LAYERED | WS_EX_TRANSPARENT immediately (once at creation)
                 SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -717,6 +774,12 @@ pub fn configure_clickthrough_hud_window(window: &slint::Window, hud_opacity_01:
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
+                if let Ok(mut g) = HUD_LAST_ALPHA.lock() {
+                    *g = Some((hwnd as isize, alpha_u8));
+                }
+                if let Ok(mut g) = HUD_LAST_GEOM.lock() {
+                    *g = None;
+                }
             }
             ok = true;
         }
@@ -724,21 +787,29 @@ pub fn configure_clickthrough_hud_window(window: &slint::Window, hud_opacity_01:
     ok
 }
 
-/// Updates `SetLayeredWindowAttributes(LWA_ALPHA)` live (and restores `WS_EX_LAYERED | WS_EX_TRANSPARENT`
-/// if `winit` ever cleared them during resize/re-layout).
+/// Updates `SetLayeredWindowAttributes(LWA_ALPHA)` only when `alpha_u8` actually changed
+/// (and restores `WS_EX_LAYERED | WS_EX_TRANSPARENT` only if `winit` cleared them).
 pub fn sync_hud_layered_style(window: &slint::Window, hud_opacity_01: f32) {
     let alpha_u8 = hud_alpha_u8(hud_opacity_01);
     window.with_winit_window(|winit_win| {
         if let Some(hwnd) = extract_hwnd(winit_win) {
             unsafe {
+                let raw = hwnd as isize;
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let style_missing = (ex_style & HUD_CLICKTHROUGH_MASK) != HUD_CLICKTHROUGH_MASK
                     || (ex_style & WS_EX_TOPMOST_STYLE) == 0;
+                let alpha_changed = HUD_LAST_ALPHA
+                    .lock()
+                    .map(|g| *g != Some((raw, alpha_u8)))
+                    .unwrap_or(true);
                 if style_missing {
                     let new_ex_style = (ex_style | HUD_EX_STYLE_TARGET)
                         & !((WS_EX_APPWINDOW as isize) | WS_EX_ACCEPTFILES_STYLE);
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
                     let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+                    if let Ok(mut g) = HUD_LAST_ALPHA.lock() {
+                        *g = Some((raw, alpha_u8));
+                    }
                     SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
@@ -748,8 +819,11 @@ pub fn sync_hud_layered_style(window: &slint::Window, hud_opacity_01: f32) {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
-                } else {
+                } else if alpha_changed {
                     let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+                    if let Ok(mut g) = HUD_LAST_ALPHA.lock() {
+                        *g = Some((raw, alpha_u8));
+                    }
                 }
             }
         }
@@ -758,6 +832,12 @@ pub fn sync_hud_layered_style(window: &slint::Window, hud_opacity_01: f32) {
 
 pub fn uninstall_hud_wndproc(window: &slint::Window) {
     HUD_PIN_TOPMOST.store(false, Ordering::Release);
+    if let Ok(mut g) = HUD_LAST_GEOM.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = HUD_LAST_ALPHA.lock() {
+        *g = None;
+    }
     let prev = HUD_PREV_WNDPROC.swap(0, Ordering::AcqRel);
     if prev != 0 {
         window.with_winit_window(|winit_win| {
@@ -857,31 +937,39 @@ pub fn position_hud_window(
             _ => (bounds.left + inset, bounds.top + inset),
         };
 
+        let mut changed = false;
         unsafe {
             let ellipse = (corner_r * 2.0 * scale).round() as i32;
-            let rgn = CreateRoundRectRgn(0, 0, px_w, px_h, ellipse, ellipse);
-            if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
-                DeleteObject(rgn);
+            let raw = hwnd as isize;
+            let geom_key = (raw, px_x, px_y, px_w, px_h, ellipse);
+            let same = HUD_LAST_GEOM
+                .lock()
+                .map(|g| *g == Some(geom_key))
+                .unwrap_or(false);
+            if !same {
+                let rgn = CreateRoundRectRgn(0, 0, px_w, px_h, ellipse, ellipse);
+                if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                    DeleteObject(rgn);
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    px_x,
+                    px_y,
+                    px_w,
+                    px_h,
+                    SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+                if let Ok(mut g) = HUD_LAST_GEOM.lock() {
+                    *g = Some(geom_key);
+                }
+                changed = true;
             }
-            let corner_pref: u32 = DWMWCP_ROUND_VAL;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&raw const corner_pref).cast::<c_void>(),
-                size_of::<u32>() as u32,
-            );
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                px_x,
-                px_y,
-                px_w,
-                px_h,
-                SWP_NOACTIVATE | SWP_NOREDRAW,
-            );
+        }
+        if changed {
+            window.request_redraw();
         }
     });
-    window.request_redraw();
 }
 
 /// Silently re-asserts `HWND_TOPMOST` without moving, resizing, activating, or erasing.
@@ -905,7 +993,12 @@ pub fn assert_window_topmost(window: &slint::Window) {
 
 /// Ensures `GameHudWindow` stays visible, click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`),
 /// and topmost even after `Win + D` / Show Desktop or winit style resets on resize.
+/// Never pokes `SetWindowPos` / `HWND_TOPMOST` / `ShowWindow` while a fullscreen game is active
+/// or when the HUD is already visible, un-minimized, and properly styled.
 pub fn ensure_hud_visible_topmost(window: &slint::Window, hud_opacity_01: f32) {
+    if FOREGROUND_FULLSCREEN.load(Ordering::Acquire) {
+        return;
+    }
     let alpha_u8 = hud_alpha_u8(hud_opacity_01);
     window.with_winit_window(|winit_win| {
         if let Some(hwnd) = extract_hwnd(winit_win) {
@@ -913,19 +1006,26 @@ pub fn ensure_hud_visible_topmost(window: &slint::Window, hud_opacity_01: f32) {
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let style_missing = (ex_style & HUD_CLICKTHROUGH_MASK) != HUD_CLICKTHROUGH_MASK
                     || (ex_style & WS_EX_TOPMOST_STYLE) == 0;
+                let needs_show = IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0;
+                if !style_missing && !needs_show {
+                    return;
+                }
                 if style_missing {
                     let new_ex_style = (ex_style | HUD_EX_STYLE_TARGET)
                         & !((WS_EX_APPWINDOW as isize) | WS_EX_ACCEPTFILES_STYLE);
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
                     let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+                    if let Ok(mut g) = HUD_LAST_ALPHA.lock() {
+                        *g = Some((hwnd as isize, alpha_u8));
+                    }
                 }
-                if IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
+                if needs_show {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
                 let flags = SWP_NOMOVE
                     | SWP_NOSIZE
                     | SWP_NOACTIVATE
-                    | SWP_SHOWWINDOW_FLAG
+                    | if needs_show { SWP_SHOWWINDOW_FLAG } else { SWP_NOREDRAW }
                     | if style_missing { SWP_FRAMECHANGED } else { 0 };
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
@@ -1149,6 +1249,10 @@ pub fn take_wake_recovery_dirty() -> bool {
     WAKE_RECOVERY_DIRTY.swap(false, Ordering::AcqRel)
 }
 
+pub fn take_display_change_dirty() -> bool {
+    DISPLAY_CHANGE_DIRTY.swap(false, Ordering::AcqRel)
+}
+
 pub fn set_drag_active(active: bool) {
     DRAG_RELEASED_SIGNAL.store(false, Ordering::Release);
     DRAG_ACTIVE.store(active, Ordering::Release);
@@ -1221,7 +1325,9 @@ unsafe extern "system" fn notch_wndproc(
         WM_NCACTIVATE => 1,
         WM_NCPAINT => 0,
         WM_MOUSEACTIVATE => {
-            if FOCUS_HANDOFF_ACTIVE.load(Ordering::Acquire) {
+            if EXPANDED_FOCUS_ACTIVE.load(Ordering::Acquire)
+                || FOCUS_HANDOFF_ACTIVE.load(Ordering::Acquire)
+            {
                 MA_ACTIVATE as LRESULT
             } else {
                 MA_NOACTIVATE as LRESULT
@@ -1311,7 +1417,7 @@ unsafe extern "system" fn notch_wndproc(
             }
         }
         WM_DISPLAYCHANGE_MSG => {
-            WAKE_RECOVERY_DIRTY.store(true, Ordering::Release);
+            DISPLAY_CHANGE_DIRTY.store(true, Ordering::Release);
             let prev = PREV_WNDPROC.load(Ordering::Relaxed);
             if prev != 0 {
                 let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
@@ -1367,6 +1473,82 @@ unsafe extern "system" fn notch_wndproc(
     }
 }
 
+/// Captures the current foreground HWND if it is non-null and does not belong to Taskpill.
+pub fn capture_external_foreground_hwnd() -> Option<isize> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        Some(fg as isize)
+    }
+}
+
+/// Strips `WS_EX_NOACTIVATE` while the notch is expanded and cleanly promotes the notch HWND
+/// to foreground focus (using a brief `AttachThreadInput` fallback if `SetForegroundWindow`
+/// returns 0 from a borderless/fullscreen game), so clicks never bleed through via Raw Input.
+pub fn activate_notch_on_expand(window: &slint::Window) {
+    EXPANDED_FOCUS_ACTIVE.store(true, Ordering::Release);
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (ex_style & (WS_EX_NOACTIVATE as isize)) != 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_NOACTIVATE as isize));
+                }
+                if SetForegroundWindow(hwnd) == 0 {
+                    let fg = GetForegroundWindow();
+                    if !fg.is_null() && fg != hwnd {
+                        let fg_tid = GetWindowThreadProcessId(fg, null_mut());
+                        let cur_tid = GetCurrentThreadId();
+                        if fg_tid != 0 && fg_tid != cur_tid {
+                            let attached = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                            let _ = SetForegroundWindow(hwnd);
+                            if attached {
+                                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Re-applies `WS_EX_NOACTIVATE` on collapse so the passive pill never steals focus.
+/// If Taskpill's notch HWND is still foreground and `prev_hwnd` is valid & visible,
+/// hands focus seamlessly back to the game/app that was active before expanding.
+pub fn deactivate_notch_on_collapse(window: &slint::Window, prev_hwnd: Option<isize>) {
+    EXPANDED_FOCUS_ACTIVE.store(false, Ordering::Release);
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                if !FOCUS_HANDOFF_ACTIVE.load(Ordering::Acquire) {
+                    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    if (ex_style & (WS_EX_NOACTIVATE as isize)) == 0 {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_NOACTIVATE as isize));
+                    }
+                }
+                if let Some(prev_raw) = prev_hwnd {
+                    let prev = prev_raw as HWND;
+                    if !prev.is_null()
+                        && GetForegroundWindow() == hwnd
+                        && IsWindow(prev) != 0
+                        && IsWindowVisible(prev) != 0
+                    {
+                        let _ = SetForegroundWindow(prev);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Temporarily strips or restores `WS_EX_NOACTIVATE` strictly while typing a Wi-Fi password.
 /// Never passes `SWP_FRAMECHANGED`, keeping zero-flash stability intact.
 pub fn set_focus_handoff(window: &slint::Window, active: bool) {
@@ -1387,12 +1569,14 @@ pub fn set_focus_handoff(window: &slint::Window, active: bool) {
         if let Some(hwnd) = extract_hwnd(winit_win) {
             unsafe {
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let new_ex_style = if active {
+                let new_ex_style = if active || EXPANDED_FOCUS_ACTIVE.load(Ordering::Acquire) {
                     ex_style & !(WS_EX_NOACTIVATE as isize)
                 } else {
                     ex_style | (WS_EX_NOACTIVATE as isize)
                 };
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+                if new_ex_style != ex_style {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+                }
                 if active {
                     let _ = SetForegroundWindow(hwnd);
                 }
@@ -1735,14 +1919,18 @@ pub fn force_redraw_now(window: &slint::Window) {
 /// Atomically recovers the window after unlock / sleep / display change with zero square flash:
 /// - Never clears the region with `SetWindowRgn(hwnd, null, 1)`.
 /// - Never passes `SWP_FRAMECHANGED` or `RDW_ERASE`.
+/// - Never pokes `HWND_TOPMOST` / `SetWindowRgn` while a fullscreen game is active.
 /// - Applies the exact rounded `CompactPill` or `WidePill` region in ONE call (`bRedraw = 0`),
 ///   re-asserts topmost silently (`SWP_NOREDRAW`), re-extends DWM margins, syncs
-///   `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` iff `glass_enabled`), and requests repaint.
+///   `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` iff `exclude_from_capture`), and requests repaint.
 pub fn recover_window_after_wake(
     window: &slint::Window,
     mode: HitRegionMode,
-    glass_enabled: bool,
+    exclude_from_capture: bool,
 ) {
+    if FOREGROUND_FULLSCREEN.load(Ordering::Acquire) {
+        return;
+    }
     HIT_REGION_STATE.store(0, Ordering::Relaxed);
     set_hit_region_mode_ex(window, mode, false);
 
@@ -1767,7 +1955,7 @@ pub fn recover_window_after_wake(
                 );
             }
             EXCLUDE_CAPTURE_CACHE.store(0, Ordering::Relaxed);
-            set_hwnd_exclude_from_capture(hwnd, glass_enabled);
+            set_hwnd_exclude_from_capture(hwnd, exclude_from_capture);
         }
     });
     window.request_redraw();

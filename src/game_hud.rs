@@ -82,13 +82,16 @@ impl GameHudController {
 
         *self.handle.borrow_mut() = Some(win);
 
-        // Silent periodic HWND_TOPMOST + Show-Desktop + WS_EX_LAYERED|TRANSPARENT guard (~450ms)
+        // Silent periodic Show-Desktop + WS_EX_LAYERED|TRANSPARENT guard (~450ms); never pokes fullscreen games
         let ctrl_weak = Rc::downgrade(self);
         self.topmost_timer
             .start(TimerMode::Repeated, Duration::from_millis(450), move || {
                 let Some(ctrl) = ctrl_weak.upgrade() else {
                     return;
                 };
+                if win32::is_foreground_fullscreen_cached() {
+                    return;
+                }
                 let borrow = ctrl.handle.borrow();
                 let Some(w) = borrow.as_ref() else {
                     ctrl.topmost_timer.stop();
@@ -131,6 +134,9 @@ impl GameHudController {
     }
 
     pub fn recover_after_wake(&self) {
+        if win32::is_foreground_fullscreen_cached() {
+            return;
+        }
         if let Some(w) = self.handle.borrow().as_ref() {
             let op = (self.config_state.borrow().hud_opacity.clamp(50.0, 100.0)) / 100.0;
             let (lw, lh, lr) = self.last_dims.get();
@@ -192,44 +198,70 @@ impl GameHudController {
         };
 
         if let Some(cpu_v) = snap.cpu_val {
-            win.set_cpu_val(cpu_v as i32);
-            win.set_cpu_text(SharedString::from(format!("{cpu_v}%")));
+            let v = cpu_v as i32;
+            if win.get_cpu_val() != v {
+                win.set_cpu_val(v);
+                win.set_cpu_text(SharedString::from(format!("{cpu_v}%")));
+            }
         }
         if let Some(cpu_r) = snap.cpu_ratio {
-            win.set_cpu_ratio(cpu_r);
+            if (win.get_cpu_ratio() - cpu_r).abs() > 0.002 {
+                win.set_cpu_ratio(cpu_r);
+            }
         }
 
         match snap.gpu_val {
             Some(gpu_v) => {
-                win.set_has_gpu(true);
-                win.set_gpu_val(gpu_v as i32);
-                win.set_gpu_ratio(snap.gpu_ratio);
-                win.set_gpu_text(SharedString::from(format!("{gpu_v}%")));
+                let v = gpu_v as i32;
+                if !win.get_has_gpu() {
+                    win.set_has_gpu(true);
+                }
+                if win.get_gpu_val() != v {
+                    win.set_gpu_val(v);
+                    win.set_gpu_text(SharedString::from(format!("{gpu_v}%")));
+                }
+                if (win.get_gpu_ratio() - snap.gpu_ratio).abs() > 0.002 {
+                    win.set_gpu_ratio(snap.gpu_ratio);
+                }
             }
             None => {
-                win.set_has_gpu(false);
-                win.set_gpu_val(0);
-                win.set_gpu_ratio(snap.gpu_ratio);
-                win.set_gpu_text(SharedString::from("--%"));
+                if win.get_has_gpu() {
+                    win.set_has_gpu(false);
+                    win.set_gpu_val(0);
+                    win.set_gpu_ratio(snap.gpu_ratio);
+                    win.set_gpu_text(SharedString::from("--%"));
+                }
             }
         }
 
         let has_temp = snap.gpu_temp_c.is_some();
         match snap.gpu_temp_c {
             Some(tc) => {
-                win.set_has_temp(true);
-                win.set_temp_c(tc as i32);
-                win.set_temp_text(SharedString::from(format!("{tc}°C")));
+                let v = tc as i32;
+                if !win.get_has_temp() {
+                    win.set_has_temp(true);
+                }
+                if win.get_temp_c() != v {
+                    win.set_temp_c(v);
+                    win.set_temp_text(SharedString::from(format!("{tc}°C")));
+                }
             }
             None => {
-                win.set_has_temp(false);
-                win.set_temp_c(0);
-                win.set_temp_text(SharedString::from(""));
+                if win.get_has_temp() {
+                    win.set_has_temp(false);
+                    win.set_temp_c(0);
+                    win.set_temp_text(SharedString::from(""));
+                }
             }
         }
 
-        win.set_ram_ratio(snap.mem_ratio);
-        win.set_ram_text(SharedString::from(format!("{:.1}G", snap.ram_used_gb)));
+        if (win.get_ram_ratio() - snap.mem_ratio).abs() > 0.002 {
+            win.set_ram_ratio(snap.mem_ratio);
+        }
+        let ram_str = format!("{:.1}G", snap.ram_used_gb);
+        if win.get_ram_text().as_str() != ram_str.as_str() {
+            win.set_ram_text(SharedString::from(ram_str));
+        }
 
         if self.last_has_temp.replace(has_temp) != has_temp {
             let (w, h, r) = self.compute_dimensions(has_temp);
@@ -251,15 +283,23 @@ impl GameHudController {
         };
         let show_setting = self.config_state.borrow().hud_show_fps;
         if reading.active && reading.fps > 0 {
-            win.set_fps_val(reading.fps as i32);
-            win.set_fps_text(SharedString::from(reading.fps.to_string()));
-            win.set_frametime_text(SharedString::from(format!("{:.1}ms", reading.frametime_ms)));
-        } else {
+            let fv = reading.fps as i32;
+            let ft_str = format!("{:.1}ms", reading.frametime_ms);
+            if win.get_fps_val() != fv {
+                win.set_fps_val(fv);
+                win.set_fps_text(SharedString::from(reading.fps.to_string()));
+            }
+            if win.get_frametime_text().as_str() != ft_str.as_str() {
+                win.set_frametime_text(SharedString::from(ft_str));
+            }
+        } else if win.get_fps_val() != 0 {
             win.set_fps_val(0);
             win.set_fps_text(SharedString::from("--"));
             win.set_frametime_text(SharedString::from(""));
         }
-        win.set_hud_show_fps(show_setting);
+        if win.get_hud_show_fps() != show_setting {
+            win.set_hud_show_fps(show_setting);
+        }
 
         if self.last_show_fps.replace(show_setting) != show_setting {
             let (w, h, r) = self.compute_dimensions(self.last_has_temp.get());
