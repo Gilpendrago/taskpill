@@ -683,7 +683,7 @@ fn read_memory_status() -> Option<MemorySample> {
 /// Reads the notch process's Active Private Working Set (`PrivateWorkingSetSize`)
 /// via `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX2`) so "Notch RAM" matches
 /// Windows Task Manager's Memory column (falling back to `WorkingSetSize` if needed).
-fn read_process_private_mb() -> Option<u64> {
+pub fn read_process_private_mb() -> Option<u64> {
     let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
         ..Default::default()

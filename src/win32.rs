@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::mem::{size_of, transmute};
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -51,9 +51,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
     GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING, MSGFLT_ALLOW,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
     PostMessageW,
-    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TPM_NONOTIFY,
@@ -267,6 +267,16 @@ static MENU_HELPER_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONTEXT_MENU_DIRTY: AtomicBool = AtomicBool::new(false);
 static CONTEXT_MENU_X: AtomicI32 = AtomicI32::new(0);
 static CONTEXT_MENU_Y: AtomicI32 = AtomicI32::new(0);
+static COLLAPSED_SCROLL_INTERCEPT: AtomicBool = AtomicBool::new(false);
+static PILL_RECT_LEFT: AtomicI32 = AtomicI32::new(0);
+static PILL_RECT_TOP: AtomicI32 = AtomicI32::new(0);
+static PILL_RECT_RIGHT: AtomicI32 = AtomicI32::new(0);
+static PILL_RECT_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static PILL_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+static PILL_WHEEL_STEPS: AtomicI32 = AtomicI32::new(0);
+static LAST_PILL_SCROLL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WIN32_SCROLL_MS: AtomicU64 = AtomicU64::new(0);
+static EXPANDED_CORNER_RADIUS_TENTHS: AtomicI32 = AtomicI32::new(280); // 28.0px * 10
 static SHELF_DIRTY: AtomicBool = AtomicBool::new(false);
 static POWER_DIRTY: AtomicBool = AtomicBool::new(false);
 static POWER_SAVING_NOTIFY_STATE: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = OFF, 2 = ON
@@ -525,21 +535,30 @@ pub fn take_context_menu_request() -> Option<(i32, i32)> {
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    None,
+    Quit,
+    Settings,
+}
+
 /// Shows a native dark-mode Win32 context menu at `(x, y)` owned by a hidden 0x0 helper HWND
 /// so the visible `WS_EX_NOACTIVATE` notch window never activates or flashes.
-/// Returns `true` if the user clicked `"Quit notchrs"`.
-pub fn show_quit_context_menu(x: i32, y: i32) -> bool {
+pub fn show_notch_context_menu(x: i32, y: i32) -> ContextMenuAction {
     let helper = ensure_menu_helper_hwnd();
     if helper.is_null() {
-        return false;
+        return ContextMenuAction::None;
     }
     unsafe {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
-            return false;
+            return ContextMenuAction::None;
         }
-        let label = to_wide_null("Quit notchrs");
-        let _ = AppendMenuW(hmenu, MF_STRING, 1, label.as_ptr());
+        let settings_label = to_wide_null("Settings...");
+        let quit_label = to_wide_null("Quit notchrs");
+        let _ = AppendMenuW(hmenu, MF_STRING, 2, settings_label.as_ptr());
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        let _ = AppendMenuW(hmenu, MF_STRING, 1, quit_label.as_ptr());
         let _ = SetForegroundWindow(helper);
         let cmd = TrackPopupMenuEx(
             hmenu,
@@ -551,8 +570,119 @@ pub fn show_quit_context_menu(x: i32, y: i32) -> bool {
         );
         let _ = PostMessageW(helper, WM_NULL, 0, 0);
         let _ = DestroyMenu(hmenu);
-        cmd == 1
+        match cmd {
+            2 => ContextMenuAction::Settings,
+            1 => ContextMenuAction::Quit,
+            _ => ContextMenuAction::None,
+        }
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn set_pill_scroll_intercept(enabled: bool) {
+    COLLAPSED_SCROLL_INTERCEPT.store(enabled, Ordering::Release);
+    if !enabled {
+        PILL_WHEEL_ACCUM.store(0, Ordering::Release);
+        PILL_WHEEL_STEPS.store(0, Ordering::Release);
+    }
+}
+
+pub fn set_pill_scroll_state(enabled: bool, rect: Option<ScreenRect>) {
+    if let Some(r) = rect {
+        PILL_RECT_LEFT.store(r.left, Ordering::Release);
+        PILL_RECT_TOP.store(r.top, Ordering::Release);
+        PILL_RECT_RIGHT.store(r.right, Ordering::Release);
+        PILL_RECT_BOTTOM.store(r.bottom, Ordering::Release);
+    }
+    set_pill_scroll_intercept(enabled);
+}
+
+fn is_cursor_in_cached_pill_rect() -> bool {
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return false;
+    }
+    let l = PILL_RECT_LEFT.load(Ordering::Acquire);
+    let t = PILL_RECT_TOP.load(Ordering::Acquire);
+    let r = PILL_RECT_RIGHT.load(Ordering::Acquire);
+    let b = PILL_RECT_BOTTOM.load(Ordering::Acquire);
+    if r <= l || b <= t {
+        return false;
+    }
+    pt.x >= l && pt.x <= r && pt.y >= t && pt.y <= b
+}
+
+pub fn take_pill_wheel_notches() -> i32 {
+    PILL_WHEEL_STEPS.swap(0, Ordering::AcqRel)
+}
+
+/// 30ms dedupe guard so Slint `scroll-event` and Win32 `WM_MOUSEWHEEL` never double-step one wheel tick.
+pub fn allow_slint_pill_scroll() -> bool {
+    let now = now_epoch_ms();
+    let last_w = LAST_WIN32_SCROLL_MS.load(Ordering::Acquire);
+    if now.saturating_sub(last_w) < 30 {
+        return false;
+    }
+    let last = LAST_PILL_SCROLL_MS.load(Ordering::Acquire);
+    if now.saturating_sub(last) < 20 {
+        return false;
+    }
+    LAST_PILL_SCROLL_MS.store(now, Ordering::Release);
+    true
+}
+
+pub fn set_expanded_corner_radius(window: &slint::Window, radius_px: f64) {
+    let clamped = radius_px.clamp(14.0, 28.0);
+    EXPANDED_CORNER_RADIUS_TENTHS.store((clamped * 10.0).round() as i32, Ordering::Release);
+    if HIT_REGION_STATE.load(Ordering::Relaxed) == (HitRegionMode::Expanded as u8) {
+        apply_hit_region_force(window, HitRegionMode::Expanded, false);
+    }
+}
+
+pub fn get_window_hwnd_raw(window: &slint::Window) -> Option<isize> {
+    window
+        .with_winit_window(|winit_win| extract_hwnd(winit_win).map(|h| h as isize))
+        .flatten()
+}
+
+pub fn set_window_dark_titlebar(window: &slint::Window) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                let dark: i32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark).cast::<c_void>(),
+                    size_of::<i32>() as u32,
+                );
+            }
+        }
+    });
+}
+
+pub fn bring_window_to_foreground(window: &slint::Window) {
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    });
+}
+
+pub fn open_url(url: &str) {
+    open_ms_settings(url);
 }
 
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
@@ -563,6 +693,7 @@ const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
+const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
 const WTS_SESSION_LOCK_FLAG: usize = 0x7;
@@ -671,6 +802,35 @@ unsafe extern "system" fn notch_wndproc(
                 MA_ACTIVATE as LRESULT
             } else {
                 MA_NOACTIVATE as LRESULT
+            }
+        }
+        WM_MOUSEWHEEL_MSG => {
+            if COLLAPSED_SCROLL_INTERCEPT.load(Ordering::Acquire) && is_cursor_in_cached_pill_rect() {
+                let delta = ((wparam >> 16) as u16) as i16 as i32;
+                if delta != 0 {
+                    let now = now_epoch_ms();
+                    LAST_WIN32_SCROLL_MS.store(now, Ordering::Release);
+                    LAST_PILL_SCROLL_MS.store(now, Ordering::Release);
+                    let prev_accum = PILL_WHEEL_ACCUM.fetch_add(delta, Ordering::AcqRel);
+                    let total = prev_accum + delta;
+                    if total.abs() >= 120 {
+                        let steps = total / 120;
+                        PILL_WHEEL_ACCUM.store(total - steps * 120, Ordering::Release);
+                        PILL_WHEEL_STEPS.fetch_add(steps, Ordering::AcqRel);
+                    } else if delta.abs() < 120 && total.abs() >= 30 {
+                        PILL_WHEEL_ACCUM.store(0, Ordering::Release);
+                        PILL_WHEEL_STEPS.fetch_add(total.signum(), Ordering::AcqRel);
+                    }
+                    return 0;
+                }
+            }
+            let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_RBUTTONUP_MSG => {
@@ -1102,11 +1262,13 @@ fn set_hit_region_mode_ex(window: &slint::Window, mode: HitRegionMode, redraw: b
                     }
                 }
                 HitRegionMode::Expanded => {
+                    let radius = (EXPANDED_CORNER_RADIUS_TENTHS.load(Ordering::Acquire) as f64)
+                        / 10.0;
                     let rgn = create_card_round_rgn(
                         scale,
                         EXPANDED_CARD_W,
                         EXPANDED_CARD_H,
-                        EXPANDED_CORNER_RADIUS,
+                        radius.clamp(14.0, EXPANDED_CORNER_RADIUS),
                     );
                     if !rgn.is_null() {
                         if SetWindowRgn(hwnd, rgn, b_redraw) == 0 {

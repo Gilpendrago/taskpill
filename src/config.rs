@@ -9,6 +9,16 @@ pub struct AppConfig {
     pub weather_city: Option<String>,
     pub weather_lat: Option<f64>,
     pub weather_lon: Option<f64>,
+    // Step 3 settings (backwards-compatible defaults)
+    pub corner_roundness: f32,
+    pub glass_tint_opacity: f32,
+    pub pill_scroll_mode: String,
+    pub pill_media_art: bool,
+    pub charging_animation: bool,
+    pub taskbar_autohide_max: bool,
+    pub weather_unit: String,
+    pub weather_custom_city: Option<String>,
+    pub show_notifications: bool,
 }
 
 impl Default for AppConfig {
@@ -21,6 +31,15 @@ impl Default for AppConfig {
             weather_city: None,
             weather_lat: None,
             weather_lon: None,
+            corner_roundness: 100.0,
+            glass_tint_opacity: 32.0,
+            pill_scroll_mode: "volume".to_string(),
+            pill_media_art: true,
+            charging_animation: true,
+            taskbar_autohide_max: false,
+            weather_unit: "c".to_string(),
+            weather_custom_city: None,
+            show_notifications: true,
         }
     }
 }
@@ -68,6 +87,49 @@ pub fn theme_id_to_name(id: i32) -> &'static str {
     }
 }
 
+pub fn normalize_pill_scroll_mode(mode: &str) -> &'static str {
+    if mode.eq_ignore_ascii_case("off") {
+        "off"
+    } else if mode.eq_ignore_ascii_case("brightness") {
+        "brightness"
+    } else {
+        "volume"
+    }
+}
+
+pub fn pill_scroll_mode_to_id(mode: &str) -> i32 {
+    match normalize_pill_scroll_mode(mode) {
+        "off" => 0,
+        "brightness" => 2,
+        _ => 1,
+    }
+}
+
+pub fn pill_scroll_id_to_mode(id: i32) -> &'static str {
+    match id {
+        0 => "off",
+        2 => "brightness",
+        _ => "volume",
+    }
+}
+
+pub fn normalize_weather_unit(unit: &str) -> &'static str {
+    if unit.eq_ignore_ascii_case("f") || unit.eq_ignore_ascii_case("fahrenheit") {
+        "f"
+    } else {
+        "c"
+    }
+}
+
+pub fn expanded_corner_radius_from_pct(pct: f32) -> f64 {
+    let clamped = if pct.is_finite() {
+        pct.clamp(50.0, 100.0)
+    } else {
+        100.0
+    };
+    28.0 * (clamped as f64 / 100.0)
+}
+
 pub const THEME_COUNT: i32 = 7;
 pub const THEME_ID_GLASS: i32 = 2;
 
@@ -84,8 +146,32 @@ impl AppConfig {
         self.theme.eq_ignore_ascii_case("glass")
     }
 
+    pub fn is_fahrenheit(&self) -> bool {
+        normalize_weather_unit(&self.weather_unit) == "f"
+    }
+
     pub fn normalize(&mut self) {
         self.theme = normalize_theme(&self.theme).to_string();
+        self.corner_roundness = if self.corner_roundness.is_finite() {
+            self.corner_roundness.clamp(50.0, 100.0)
+        } else {
+            100.0
+        };
+        self.glass_tint_opacity = if self.glass_tint_opacity.is_finite() {
+            self.glass_tint_opacity.clamp(15.0, 65.0)
+        } else {
+            32.0
+        };
+        self.pill_scroll_mode = normalize_pill_scroll_mode(&self.pill_scroll_mode).to_string();
+        self.weather_unit = normalize_weather_unit(&self.weather_unit).to_string();
+        if let Some(ref c) = self.weather_custom_city {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                self.weather_custom_city = None;
+            } else if trimmed.len() != c.len() {
+                self.weather_custom_city = Some(trimmed.to_string());
+            }
+        }
     }
 }
 
@@ -136,6 +222,18 @@ fn save_config_to_path(path: &Path, cfg: &AppConfig) {
 
 pub fn serialize_config_json(cfg: &AppConfig) -> String {
     let theme = normalize_theme(&cfg.theme);
+    let pill_scroll_mode = normalize_pill_scroll_mode(&cfg.pill_scroll_mode);
+    let weather_unit = normalize_weather_unit(&cfg.weather_unit);
+    let corner_roundness = if cfg.corner_roundness.is_finite() {
+        cfg.corner_roundness.clamp(50.0, 100.0)
+    } else {
+        100.0
+    };
+    let glass_tint_opacity = if cfg.glass_tint_opacity.is_finite() {
+        cfg.glass_tint_opacity.clamp(15.0, 65.0)
+    } else {
+        32.0
+    };
     let x_str = match cfg.x {
         Some(v) => v.to_string(),
         None => "null".to_string(),
@@ -148,6 +246,10 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         Some(s) if !s.trim().is_empty() => format!("\"{}\"", escape_json_str(s.trim())),
         _ => "null".to_string(),
     };
+    let custom_city_str = match &cfg.weather_custom_city {
+        Some(s) if !s.trim().is_empty() => format!("\"{}\"", escape_json_str(s.trim())),
+        _ => "null".to_string(),
+    };
     let lat_str = match cfg.weather_lat {
         Some(v) if v.is_finite() => format!("{v:.4}"),
         _ => "null".to_string(),
@@ -156,13 +258,31 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         Some(v) if v.is_finite() => format!("{v:.4}"),
         _ => "null".to_string(),
     };
+    let b = |v: bool| if v { "true" } else { "false" };
     format!(
-        "{{\n  \"x\": {x_str},\n  \"y\": {y_str},\n  \"theme\": \"{theme}\",\n  \"fullscreen_auto_hide\": {},\n  \"weather_city\": {city_str},\n  \"weather_lat\": {lat_str},\n  \"weather_lon\": {lon_str}\n}}\n",
-        if cfg.fullscreen_auto_hide {
-            "true"
-        } else {
-            "false"
-        }
+        "{{\n\
+        \x20\x20\"x\": {x_str},\n\
+        \x20\x20\"y\": {y_str},\n\
+        \x20\x20\"theme\": \"{theme}\",\n\
+        \x20\x20\"fullscreen_auto_hide\": {},\n\
+        \x20\x20\"weather_city\": {city_str},\n\
+        \x20\x20\"weather_lat\": {lat_str},\n\
+        \x20\x20\"weather_lon\": {lon_str},\n\
+        \x20\x20\"corner_roundness\": {corner_roundness:.1},\n\
+        \x20\x20\"glass_tint_opacity\": {glass_tint_opacity:.1},\n\
+        \x20\x20\"pill_scroll_mode\": \"{pill_scroll_mode}\",\n\
+        \x20\x20\"pill_media_art\": {},\n\
+        \x20\x20\"charging_animation\": {},\n\
+        \x20\x20\"taskbar_autohide_max\": {},\n\
+        \x20\x20\"weather_unit\": \"{weather_unit}\",\n\
+        \x20\x20\"weather_custom_city\": {custom_city_str},\n\
+        \x20\x20\"show_notifications\": {}\n\
+        }}\n",
+        b(cfg.fullscreen_auto_hide),
+        b(cfg.pill_media_art),
+        b(cfg.charging_animation),
+        b(cfg.taskbar_autohide_max),
+        b(cfg.show_notifications),
     )
 }
 
@@ -205,14 +325,36 @@ pub fn parse_config_json(input: &str) -> Option<AppConfig> {
         match key.as_str() {
             "x" => cfg.x = parser.parse_opt_i32()?,
             "y" => cfg.y = parser.parse_opt_i32()?,
-            "theme" => {
-                let s = parser.parse_string()?;
-                cfg.theme = s;
-            }
+            "theme" => cfg.theme = parser.parse_string()?,
             "fullscreen_auto_hide" => cfg.fullscreen_auto_hide = parser.parse_bool()?,
             "weather_city" => cfg.weather_city = parser.parse_opt_string()?,
             "weather_lat" => cfg.weather_lat = parser.parse_opt_f64()?,
             "weather_lon" => cfg.weather_lon = parser.parse_opt_f64()?,
+            "corner_roundness" => {
+                if let Some(v) = parser.parse_opt_f64()? {
+                    cfg.corner_roundness = v as f32;
+                }
+            }
+            "glass_tint_opacity" => {
+                if let Some(v) = parser.parse_opt_f64()? {
+                    cfg.glass_tint_opacity = v as f32;
+                }
+            }
+            "pill_scroll_mode" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.pill_scroll_mode = s;
+                }
+            }
+            "pill_media_art" => cfg.pill_media_art = parser.parse_bool()?,
+            "charging_animation" => cfg.charging_animation = parser.parse_bool()?,
+            "taskbar_autohide_max" => cfg.taskbar_autohide_max = parser.parse_bool()?,
+            "weather_unit" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.weather_unit = s;
+                }
+            }
+            "weather_custom_city" => cfg.weather_custom_city = parser.parse_opt_string()?,
+            "show_notifications" => cfg.show_notifications = parser.parse_bool()?,
             _ => parser.skip_value()?,
         }
 
@@ -424,7 +566,6 @@ impl<'a> JsonParser<'a> {
                 }
                 0x00..=0x1F => return None,
                 _ => {
-                    // Preserve full UTF-8 sequence starting at (self.pos - 1)
                     let ch_start = self.pos - 1;
                     if b < 0x80 {
                         out.push(b as char);
@@ -550,6 +691,15 @@ mod tests {
             weather_city: Some("Bengaluru".to_string()),
             weather_lat: Some(12.9716),
             weather_lon: Some(77.5946),
+            corner_roundness: 75.0,
+            glass_tint_opacity: 44.0,
+            pill_scroll_mode: "brightness".to_string(),
+            pill_media_art: false,
+            charging_animation: false,
+            taskbar_autohide_max: true,
+            weather_unit: "f".to_string(),
+            weather_custom_city: Some("Tokyo".to_string()),
+            show_notifications: false,
         };
         let json = serialize_config_json(&cfg);
         let parsed = parse_config_json(&json).expect("valid json");
@@ -566,6 +716,34 @@ mod tests {
         assert_eq!(parsed.y, None);
         assert_eq!(parsed.theme, "obsidian");
         assert!(parsed.fullscreen_auto_hide);
+        assert_eq!(parsed.corner_roundness, 100.0);
+        assert_eq!(parsed.glass_tint_opacity, 32.0);
+        assert_eq!(parsed.pill_scroll_mode, "volume");
+        assert!(parsed.pill_media_art);
+        assert!(parsed.charging_animation);
+        assert!(!parsed.taskbar_autohide_max);
+        assert_eq!(parsed.weather_unit, "c");
+        assert!(parsed.show_notifications);
+    }
+
+    #[test]
+    fn backwards_compatible_with_legacy_config() {
+        let raw = r#"{
+            "x": 500,
+            "y": 12,
+            "theme": "GLASS",
+            "fullscreen_auto_hide": true
+        }"#;
+        let parsed = parse_config_json(raw).expect("valid json");
+        assert_eq!(parsed.x, Some(500));
+        assert_eq!(parsed.y, Some(12));
+        assert_eq!(parsed.theme, "glass");
+        assert!(parsed.fullscreen_auto_hide);
+        assert_eq!(parsed.corner_roundness, 100.0);
+        assert_eq!(parsed.glass_tint_opacity, 32.0);
+        assert_eq!(parsed.pill_scroll_mode, "volume");
+        assert_eq!(parsed.weather_unit, "c");
+        assert!(parsed.show_notifications);
     }
 
     #[test]

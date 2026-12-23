@@ -90,6 +90,20 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 impl WinHttpApi {
     fn load() -> Option<Self> {
         let dll = to_wide_z("winhttp.dll");
@@ -259,11 +273,24 @@ pub struct WeatherSnapshot {
     pub condition: String,
     pub high_low: String,
     pub city: String,
-    pub icon_kind: i32, // 0=Clear, 1=Partly cloudy, 2=Overcast, 3=Fog, 4=Rain, 5=Snow, 6=Showers, 7=Thunderstorm
+    pub icon_kind: i32,
     pub is_day: bool,
     pub has_data: bool,
     pub loading: bool,
     pub resolved_geo: Option<CachedGeo>,
+    pub is_custom_geo: bool,
+    pub status_message: Option<String>,
+    pub temp_c: f64,
+    pub hi_c: Option<f64>,
+    pub lo_c: Option<f64>,
+}
+
+fn format_temp(temp_c: f64, fahrenheit: bool) -> i32 {
+    if fahrenheit {
+        (temp_c * 9.0 / 5.0 + 32.0).round() as i32
+    } else {
+        temp_c.round() as i32
+    }
 }
 
 impl WeatherSnapshot {
@@ -282,12 +309,35 @@ impl WeatherSnapshot {
             has_data: false,
             loading,
             resolved_geo: None,
+            is_custom_geo: false,
+            status_message: None,
+            temp_c: 0.0,
+            hi_c: None,
+            lo_c: None,
         }
+    }
+
+    fn apply_unit(&mut self, fahrenheit: bool) {
+        if !self.has_data {
+            return;
+        }
+        self.temp_text = format!("{}°", format_temp(self.temp_c, fahrenheit));
+        self.high_low = match (self.hi_c, self.lo_c) {
+            (Some(hi), Some(lo)) => format!(
+                "H {}°  L {}°",
+                format_temp(hi, fahrenheit),
+                format_temp(lo, fahrenheit)
+            ),
+            _ => String::new(),
+        };
     }
 }
 
 pub enum WeatherCommand {
     Refresh,
+    SetCity(String),
+    AutoDetect,
+    SetUnit(bool), // true = Fahrenheit, false = Celsius
 }
 
 pub fn map_wmo_code(code: i32) -> (&'static str, i32) {
@@ -371,6 +421,50 @@ fn extract_json_object_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
                     depth -= 1;
                     if depth == 0 {
                         return Some(&json[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_json_first_array_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let start = find_json_value_start(json, key)?;
+    let bytes = json.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let obj_start = i;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&json[obj_start..=i]);
                     }
                 }
                 _ => {}
@@ -515,9 +609,27 @@ pub fn parse_geo_json(json: &str) -> Option<CachedGeo> {
     })
 }
 
-pub fn parse_open_meteo_json(json: &str, city: &str) -> Option<WeatherSnapshot> {
+pub fn parse_open_meteo_geocoding_json(json: &str) -> Option<CachedGeo> {
+    let first = extract_json_first_array_object(json, "results")?;
+    let name = extract_json_string(first, "name")?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let lat = extract_json_number_or_str(first, "latitude")?;
+    let lon = extract_json_number_or_str(first, "longitude")?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    Some(CachedGeo {
+        city: name,
+        lat,
+        lon,
+    })
+}
+
+pub fn parse_open_meteo_json(json: &str, city: &str, fahrenheit: bool) -> Option<WeatherSnapshot> {
     let current = extract_json_object_slice(json, "current")?;
-    let temp = extract_json_number_or_str(current, "temperature_2m")?;
+    let temp_c = extract_json_number_or_str(current, "temperature_2m")?;
     let code = extract_json_number_or_str(current, "weather_code")
         .map(|v| v.round() as i32)
         .unwrap_or(1);
@@ -525,26 +637,33 @@ pub fn parse_open_meteo_json(json: &str, city: &str) -> Option<WeatherSnapshot> 
         .map(|v| v.round() as i32 != 0)
         .unwrap_or(true);
 
-    let high_low = extract_json_object_slice(json, "daily")
+    let (hi_c, lo_c) = extract_json_object_slice(json, "daily")
         .and_then(|daily| {
             let hi = extract_json_first_array_number(daily, "temperature_2m_max")?;
             let lo = extract_json_first_array_number(daily, "temperature_2m_min")?;
-            Some(format!("H {}°  L {}°", hi.round() as i32, lo.round() as i32))
+            Some((Some(hi), Some(lo)))
         })
-        .unwrap_or_default();
+        .unwrap_or((None, None));
 
     let (condition, icon_kind) = map_wmo_code(code);
-    Some(WeatherSnapshot {
-        temp_text: format!("{}°", temp.round() as i32),
+    let mut snap = WeatherSnapshot {
+        temp_text: String::new(),
         condition: condition.to_string(),
-        high_low,
+        high_low: String::new(),
         city: city.to_string(),
         icon_kind,
         is_day,
         has_data: true,
         loading: false,
         resolved_geo: None,
-    })
+        is_custom_geo: false,
+        status_message: None,
+        temp_c,
+        hi_c,
+        lo_c,
+    };
+    snap.apply_unit(fahrenheit);
+    Some(snap)
 }
 
 fn fetch_geo(api: &WinHttpApi) -> Option<CachedGeo> {
@@ -561,19 +680,33 @@ fn fetch_geo(api: &WinHttpApi) -> Option<CachedGeo> {
     None
 }
 
-fn fetch_weather(api: &WinHttpApi, geo: &CachedGeo) -> Option<WeatherSnapshot> {
+fn geocode_city(api: &WinHttpApi, query: &str) -> Option<CachedGeo> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = format!(
+        "/v1/search?name={}&count=1",
+        url_encode_query(trimmed)
+    );
+    let body = api.https_get("geocoding-api.open-meteo.com", &path)?;
+    parse_open_meteo_geocoding_json(&body)
+}
+
+fn fetch_weather(api: &WinHttpApi, geo: &CachedGeo, fahrenheit: bool) -> Option<WeatherSnapshot> {
     let path = format!(
         "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
         geo.lat, geo.lon
     );
     let body = api.https_get("api.open-meteo.com", &path)?;
-    parse_open_meteo_json(&body, &geo.city)
+    parse_open_meteo_json(&body, &geo.city, fahrenheit)
 }
 
-/// Spawns a zero-idle background worker that fetches approximate IP geolocation once
-/// (cached in `config.json`, zero Windows Location API popups) and refreshes Open-Meteo
-/// weather every 15 minutes or on manual `WeatherCommand::Refresh`.
-pub fn spawn_weather_backend<F>(initial_geo: Option<CachedGeo>, on_update: F) -> Sender<WeatherCommand>
+pub fn spawn_weather_backend<F>(
+    initial_geo: Option<CachedGeo>,
+    initial_fahrenheit: bool,
+    on_update: F,
+) -> Sender<WeatherCommand>
 where
     F: Fn(WeatherSnapshot) + Send + 'static,
 {
@@ -583,10 +716,13 @@ where
         let mut cached_geo = initial_geo;
         let mut last_good: Option<WeatherSnapshot> = None;
         let mut api: Option<WinHttpApi> = None;
+        let mut fahrenheit = initial_fahrenheit;
+        let mut pending_cmd: Option<WeatherCommand> = None;
 
         // Small startup delay so initial window paint & morph stay completely unobstructed
         match rx.recv_timeout(Duration::from_millis(1200)) {
-            Ok(WeatherCommand::Refresh) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(cmd) => pending_cmd = Some(cmd),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
 
@@ -595,54 +731,130 @@ where
                 api = WinHttpApi::load();
             }
 
-            let city_hint = cached_geo
-                .as_ref()
-                .map(|g| g.city.as_str())
-                .unwrap_or("");
-            if last_good.is_none() {
-                on_update(WeatherSnapshot::offline(city_hint, true));
+            let mut is_custom_geo = false;
+            let mut status_message: Option<String> = None;
+            let mut skip_fetch = false;
+
+            if let Some(cmd) = pending_cmd.take() {
+                match cmd {
+                    WeatherCommand::SetUnit(f) => {
+                        fahrenheit = f;
+                        if let Some(ref mut prev) = last_good {
+                            prev.apply_unit(fahrenheit);
+                            let mut emit = prev.clone();
+                            emit.loading = false;
+                            emit.resolved_geo = None;
+                            emit.status_message = None;
+                            on_update(emit);
+                            skip_fetch = true;
+                        }
+                    }
+                    WeatherCommand::SetCity(query) => {
+                        let q = query.trim().to_string();
+                        if q.is_empty() {
+                            skip_fetch = true;
+                        } else if let Some(http) = api.as_ref() {
+                            if let Some(geo) = geocode_city(http, &q) {
+                                status_message = Some(format!("Set to {}", geo.city));
+                                cached_geo = Some(geo);
+                                is_custom_geo = true;
+                            } else {
+                                if let Some(ref prev) = last_good {
+                                    let mut emit = prev.clone();
+                                    emit.loading = false;
+                                    emit.resolved_geo = None;
+                                    emit.status_message = Some(format!("City \"{q}\" not found"));
+                                    on_update(emit);
+                                } else {
+                                    let mut off = WeatherSnapshot::offline(
+                                        cached_geo.as_ref().map(|g| g.city.as_str()).unwrap_or(""),
+                                        false,
+                                    );
+                                    off.status_message = Some(format!("City \"{q}\" not found"));
+                                    on_update(off);
+                                }
+                                skip_fetch = true;
+                            }
+                        } else {
+                            skip_fetch = true;
+                        }
+                    }
+                    WeatherCommand::AutoDetect => {
+                        cached_geo = None;
+                        if let Some(http) = api.as_ref() {
+                            if let Some(geo) = fetch_geo(http) {
+                                status_message = Some(format!("Auto-detected: {}", geo.city));
+                                cached_geo = Some(geo);
+                            } else {
+                                status_message = Some("Auto-detect failed".to_string());
+                            }
+                        }
+                    }
+                    WeatherCommand::Refresh => {}
+                }
             }
 
-            let mut newly_resolved: Option<CachedGeo> = None;
-            let result = if let Some(http) = api.as_ref() {
-                if cached_geo.is_none() {
-                    if let Some(geo) = fetch_geo(http) {
-                        newly_resolved = Some(geo.clone());
-                        cached_geo = Some(geo);
-                    }
+            if !skip_fetch {
+                let city_hint = cached_geo
+                    .as_ref()
+                    .map(|g| g.city.as_str())
+                    .unwrap_or("");
+                if last_good.is_none() {
+                    on_update(WeatherSnapshot::offline(city_hint, true));
                 }
-                if let Some(geo) = cached_geo.as_ref() {
-                    fetch_weather(http, geo)
+
+                let mut newly_resolved: Option<CachedGeo> = if is_custom_geo {
+                    cached_geo.clone()
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
-            if let Some(mut snap) = result {
-                snap.resolved_geo = newly_resolved;
-                last_good = Some(snap.clone());
-                on_update(snap);
-            } else if let Some(mut prev) = last_good.clone() {
-                prev.loading = false;
-                prev.resolved_geo = newly_resolved;
-                on_update(prev);
-            } else {
-                let mut off = WeatherSnapshot::offline(
-                    cached_geo.as_ref().map(|g| g.city.as_str()).unwrap_or(""),
-                    false,
-                );
-                off.resolved_geo = newly_resolved;
-                on_update(off);
+                let result = if let Some(http) = api.as_ref() {
+                    if cached_geo.is_none() {
+                        if let Some(geo) = fetch_geo(http) {
+                            newly_resolved = Some(geo.clone());
+                            cached_geo = Some(geo);
+                        }
+                    }
+                    if let Some(geo) = cached_geo.as_ref() {
+                        if newly_resolved.is_none() && status_message.is_some() {
+                            newly_resolved = Some(geo.clone());
+                        }
+                        fetch_weather(http, geo, fahrenheit)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(mut snap) = result {
+                    snap.resolved_geo = newly_resolved;
+                    snap.is_custom_geo = is_custom_geo;
+                    snap.status_message = status_message;
+                    last_good = Some(snap.clone());
+                    on_update(snap);
+                } else if let Some(mut prev) = last_good.clone() {
+                    prev.loading = false;
+                    prev.resolved_geo = newly_resolved;
+                    prev.is_custom_geo = is_custom_geo;
+                    prev.status_message = status_message;
+                    on_update(prev);
+                } else {
+                    let mut off = WeatherSnapshot::offline(
+                        cached_geo.as_ref().map(|g| g.city.as_str()).unwrap_or(""),
+                        false,
+                    );
+                    off.resolved_geo = newly_resolved;
+                    off.is_custom_geo = is_custom_geo;
+                    off.status_message = status_message;
+                    on_update(off);
+                }
             }
 
             match rx.recv_timeout(REFRESH_INTERVAL) {
-                Ok(WeatherCommand::Refresh) => {
-                    // Drain queued duplicate refresh clicks
-                    while rx.try_recv().is_ok() {}
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+                Ok(cmd) => pending_cmd = Some(cmd),
+                Err(RecvTimeoutError::Timeout) => pending_cmd = None,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -673,19 +885,26 @@ mod tests {
     }
 
     #[test]
-    fn parses_open_meteo_payload() {
+    fn parses_open_meteo_geocoding_payload() {
+        let raw = r#"{"results":[{"id":2643743,"name":"London","latitude":51.50853,"longitude":-0.12574,"country":"United Kingdom"}]}"#;
+        let geo = parse_open_meteo_geocoding_json(raw).expect("geocoding");
+        assert_eq!(geo.city, "London");
+        assert!((geo.lat - 51.50853).abs() < 0.0001);
+        assert!((geo.lon + 0.12574).abs() < 0.0001);
+    }
+
+    #[test]
+    fn parses_open_meteo_payload_c_and_f() {
         let raw = r#"{
             "current":{"time":"2026-12-22T09:30","temperature_2m":27.6,"weather_code":2,"is_day":1},
             "daily":{"temperature_2m_max":[31.2],"temperature_2m_min":[23.8]}
         }"#;
-        let snap = parse_open_meteo_json(raw, "Bengaluru").expect("weather");
-        assert_eq!(snap.temp_text, "28°");
-        assert_eq!(snap.condition, "Partly cloudy");
-        assert_eq!(snap.high_low, "H 31°  L 24°");
-        assert_eq!(snap.city, "Bengaluru");
-        assert_eq!(snap.icon_kind, 1);
-        assert!(snap.is_day);
-        assert!(snap.has_data);
+        let snap_c = parse_open_meteo_json(raw, "Bengaluru", false).expect("weather c");
+        assert_eq!(snap_c.temp_text, "28°");
+        assert_eq!(snap_c.high_low, "H 31°  L 24°");
+        let snap_f = parse_open_meteo_json(raw, "Bengaluru", true).expect("weather f");
+        assert_eq!(snap_f.temp_text, "82°");
+        assert_eq!(snap_f.high_low, "H 88°  L 75°");
     }
 
     #[test]

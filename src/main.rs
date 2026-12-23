@@ -10,10 +10,12 @@ mod media;
 mod nightlight;
 mod notifications;
 mod power;
+mod settings_window;
 mod share;
 mod shelf;
 mod stats;
 mod status;
+mod taskbar;
 mod tray;
 mod volume;
 mod weather;
@@ -79,6 +81,7 @@ struct MediaUiContext {
 struct VolumeUiContext {
     weak: slint::Weak<AppWindow>,
     hide_timer: Timer,
+    bri_hide_timer: Timer,
     bounce_timer: Timer,
     wide_shrink_deadline: Rc<Cell<Option<Instant>>>,
     is_dragging: Rc<Cell<bool>>,
@@ -124,6 +127,7 @@ struct NotificationsUiContext {
 thread_local! {
     static MEDIA_UI_CTX: RefCell<Option<MediaUiContext>> = const { RefCell::new(None) };
     static VOLUME_UI_CTX: RefCell<Option<VolumeUiContext>> = const { RefCell::new(None) };
+    static SETTINGS_UI_CTX: RefCell<Option<Rc<settings_window::SettingsWindowController>>> = const { RefCell::new(None) };
     static CONNECT_UI_CTX: RefCell<Option<ConnectUiContext>> = const { RefCell::new(None) };
     static NOTIF_UI_CTX: RefCell<Option<NotificationsUiContext>> = const { RefCell::new(None) };
     static OUTSIDE_CLICK_CTX: RefCell<Option<Rc<OutsideClickState>>> = const { RefCell::new(None) };
@@ -594,6 +598,7 @@ fn apply_volume_update(state: volume::VolumeState) {
         if !state.show_hud {
             return;
         }
+        app.set_brightness_hud_active(false);
         app.set_volume_hud_active(true);
         app.set_volume_bounce(true);
 
@@ -619,6 +624,38 @@ fn apply_volume_update(state: volume::VolumeState) {
             .start(TimerMode::SingleShot, Duration::from_millis(1800), move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_volume_hud_active(false);
+                }
+            });
+    });
+}
+
+fn show_brightness_hud(percent: u8) {
+    VOLUME_UI_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        let Some(app) = ctx.weak.upgrade() else {
+            return;
+        };
+
+        app.set_brightness_percent(percent.min(100) as i32);
+        app.set_volume_hud_active(false);
+        app.set_brightness_hud_active(true);
+
+        expand_region_for_live_activity(
+            &app,
+            &ctx.is_dragging,
+            &ctx.region_is_collapsed,
+            &ctx.region_mode,
+            &ctx.wide_shrink_deadline,
+        );
+
+        let weak = app.as_weak();
+        ctx.bri_hide_timer
+            .start(TimerMode::SingleShot, Duration::from_millis(1800), move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_brightness_hud_active(false);
                 }
             });
     });
@@ -1165,13 +1202,21 @@ fn apply_weather_snapshot(app: &AppWindow, snap: WeatherSnapshot) {
         CONFIG_UI_CTX.with(|cell| {
             if let Some(config_state) = cell.borrow().as_ref() {
                 let mut cfg = config_state.borrow_mut();
-                cfg.weather_city = Some(geo.city);
+                cfg.weather_city = Some(geo.city.clone());
                 cfg.weather_lat = Some(geo.lat);
                 cfg.weather_lon = Some(geo.lon);
+                if snap.is_custom_geo {
+                    cfg.weather_custom_city = Some(geo.city);
+                }
                 config::save_config(&cfg);
             }
         });
     }
+    SETTINGS_UI_CTX.with(|cell| {
+        if let Some(ctrl) = cell.borrow().as_ref() {
+            ctrl.sync_weather_if_open(&snap.city, snap.status_message.as_deref());
+        }
+    });
     app.set_weather_temp(SharedString::from(snap.temp_text));
     app.set_weather_condition(SharedString::from(snap.condition));
     app.set_weather_high_low(SharedString::from(snap.high_low));
@@ -1416,14 +1461,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = AppWindow::new()?;
 
+    // Panic-safe taskbar restore hook so a crash never leaves a stuck taskbar
+    taskbar::install_panic_restore_hook();
+
     // Load persistent config (%LOCALAPPDATA%\notchrs\config.json) and apply saved theme before first paint
     let config_state = Rc::new(RefCell::new(config::load_config()));
     CONFIG_UI_CTX.with(|cell| {
         *cell.borrow_mut() = Some(config_state.clone());
     });
-    app.set_theme_id(config_state.borrow().theme_id());
-    app.set_is_glass_theme(config_state.borrow().is_glass());
+    {
+        let cfg = config_state.borrow();
+        app.set_theme_id(cfg.theme_id());
+        app.set_is_glass_theme(cfg.is_glass());
+        app.set_corner_roundness(cfg.corner_roundness);
+        app.set_glass_tint_opacity(cfg.glass_tint_opacity);
+        app.set_pill_scroll_mode(SharedString::from(cfg.pill_scroll_mode.as_str()));
+        app.set_pill_media_art(cfg.pill_media_art);
+        app.set_charging_animation_enabled(cfg.charging_animation);
+        app.set_show_notifications(cfg.show_notifications);
+        app.set_auto_hide(cfg.fullscreen_auto_hide);
+        win32::set_expanded_corner_radius(
+            app.window(),
+            config::expanded_corner_radius_from_pct(cfg.corner_roundness),
+        );
+    }
     let fullscreen_auto_hide = Rc::new(Cell::new(config_state.borrow().fullscreen_auto_hide));
+
+    // Zero-injection Windows Taskbar auto-hide-when-maximized controller (0% CPU when OFF)
+    let taskbar_ctrl = Rc::new(RefCell::new(taskbar::TaskbarController::new()));
+    let taskbar_timer = Rc::new(Timer::default());
+    let read_taskbar_settings = {
+        let config_state = config_state.clone();
+        Rc::new(move || {
+            let cfg = config_state.borrow();
+            taskbar::TaskbarSettings {
+                autohide_maximized: cfg.taskbar_autohide_max,
+            }
+        })
+    };
+    let sync_taskbar_state = {
+        let taskbar_ctrl = taskbar_ctrl.clone();
+        let taskbar_timer = taskbar_timer.clone();
+        let read_tb = read_taskbar_settings.clone();
+        Rc::new(move |force_reapply: bool| {
+            let s = read_tb();
+            taskbar_ctrl.borrow_mut().tick(&s, force_reapply);
+            if taskbar::TaskbarController::is_active(&s) {
+                let tb_ctrl = taskbar_ctrl.clone();
+                let read_tb = read_tb.clone();
+                taskbar_timer.start(
+                    TimerMode::Repeated,
+                    Duration::from_millis(250),
+                    move || {
+                        let s = read_tb();
+                        if taskbar::TaskbarController::is_active(&s) {
+                            tb_ctrl.borrow_mut().tick(&s, false);
+                        }
+                    },
+                );
+            } else {
+                taskbar_timer.stop();
+            }
+        })
+    };
+
+    // On-demand external Settings Window controller (0 MB idle RAM when closed)
+    let settings_ctrl =
+        settings_window::SettingsWindowController::new(app.as_weak(), config_state.clone());
+    let settings_cbs_slot: Rc<RefCell<Option<Rc<settings_window::SettingsCallbacks>>>> =
+        Rc::new(RefCell::new(None));
+    SETTINGS_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(settings_ctrl.clone());
+    });
 
     // Live Drag-and-Drop Shelf File Tray controller (zero file-content reads, persisted in shelf.txt)
     let shelf_ctrl = ShelfController::new(&app);
@@ -1548,6 +1657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         *cell.borrow_mut() = Some(VolumeUiContext {
             weak: app.as_weak(),
             hide_timer: Timer::default(),
+            bri_hide_timer: Timer::default(),
             bounce_timer: Timer::default(),
             wide_shrink_deadline: wide_shrink_deadline.clone(),
             is_dragging: is_dragging.clone(),
@@ -1660,7 +1770,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let weather_tx = {
         let weak = app.as_weak();
-        weather::spawn_weather_backend(initial_weather_geo, move |snap| {
+        let init_fahrenheit = config_state.borrow().is_fahrenheit();
+        weather::spawn_weather_backend(initial_weather_geo, init_fahrenheit, move |snap| {
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
@@ -2263,6 +2374,7 @@ fn end_active_drag(
         let status_ctrl = status_ctrl.clone();
         let clipboard_ctrl = clipboard_ctrl.clone();
         let power_ctrl = power_ctrl.clone();
+        let sync_taskbar_state = sync_taskbar_state.clone();
 
         Rc::new(move |app: &AppWindow| {
             fullscreen_hide_rgn_timer.stop();
@@ -2309,6 +2421,7 @@ fn end_active_drag(
             stats_ctrl.sync(app);
             clipboard_ctrl.sync_timer(app);
             sync_connect_tab(app);
+            sync_taskbar_state(true);
         })
     };
 
@@ -2342,6 +2455,9 @@ fn end_active_drag(
         let wake_followup_timer = wake_followup_timer.clone();
         let settle_before_lock = settle_before_lock_or_sleep.clone();
         let run_wake_recovery = run_wake_recovery.clone();
+        let settings_ctrl = settings_ctrl.clone();
+        let settings_cbs_slot = settings_cbs_slot.clone();
+        let sync_taskbar_state = sync_taskbar_state.clone();
 
         cursor_poll_timer.start(TimerMode::Repeated, Duration::from_millis(24), move || {
             let Some(app) = weak.upgrade() else {
@@ -2358,12 +2474,17 @@ fn end_active_drag(
                 if let Some(init_anchor) =
                     win32::try_configure_floating_window(app.window(), saved_top_left)
                 {
+                    if let Some(hwnd_raw) = win32::get_window_hwnd_raw(app.window()) {
+                        taskbar::set_notch_hwnd(hwnd_raw);
+                    }
                     anchor.set(init_anchor);
                     configured.set(true);
                     region_is_collapsed.set(true);
                     region_mode.set(win32::HitRegionMode::CompactPill);
                     win32::force_exclude_from_capture(app.window(), app.get_is_glass_theme());
                     sync_glass_engine(&app, false, true);
+                    taskbar::reset_taskbar_accent_to_default();
+                    sync_taskbar_state(true);
                 } else {
                     return;
                 }
@@ -2371,13 +2492,69 @@ fn end_active_drag(
             if let Some((mx, my)) = win32::take_context_menu_request() {
                 leave_deadline.set(None);
                 set_context_menu_open(true);
-                let quit = win32::show_quit_context_menu(mx, my);
+                let action = win32::show_notch_context_menu(mx, my);
                 set_context_menu_open(false);
                 leave_deadline.set(None);
-                if quit {
-                    release_keep_awake();
-                    let _ = slint::quit_event_loop();
-                    return;
+                match action {
+                    win32::ContextMenuAction::Quit => {
+                        taskbar::emergency_restore();
+                        release_keep_awake();
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    win32::ContextMenuAction::Settings => {
+                        if let Some(cbs) = settings_cbs_slot.borrow().as_ref() {
+                            settings_ctrl.open_or_focus(cbs);
+                        }
+                    }
+                    win32::ContextMenuAction::None => {}
+                }
+            }
+            // Safe Windhawk-style scroll on collapsed pill (passes straight through when expanded)
+            {
+                let scroll_mode_str = config_state.borrow().pill_scroll_mode.clone();
+                let intercept = app.get_is_notch_visible()
+                    && !app.get_fullscreen_hidden()
+                    && !app.get_is_expanded()
+                    && !is_dragging.get()
+                    && scroll_mode_str != "off";
+                let pill_rect = if intercept {
+                    let (ax, ay) = anchor.get();
+                    win32::notch_hitboxes(app.window(), ax, ay, app.get_pill_live_wide())
+                        .map(|(cr, _)| cr)
+                } else {
+                    None
+                };
+                win32::set_pill_scroll_state(intercept, pill_rect);
+                if intercept {
+                    let notches = win32::take_pill_wheel_notches();
+                    if notches != 0 {
+                        if scroll_mode_str == "volume" {
+                            let next =
+                                (app.get_volume_percent() + notches * 4).clamp(0, 100) as u8;
+                            HARDWARE_UI_CTX.with(|cell| {
+                                if let Some(hw) = cell.borrow().as_ref() {
+                                    hw.volume.set_master_volume(next);
+                                }
+                            });
+                            apply_volume_update(volume::VolumeState {
+                                percent: next,
+                                muted: app.get_volume_muted(),
+                                show_hud: true,
+                            });
+                            app.window().request_redraw();
+                        } else if scroll_mode_str == "brightness" {
+                            let next =
+                                (app.get_brightness_percent() + notches * 5).clamp(0, 100) as u8;
+                            HARDWARE_UI_CTX.with(|cell| {
+                                if let Some(hw) = cell.borrow().as_ref() {
+                                    hw.brightness.set_brightness(next);
+                                }
+                            });
+                            show_brightness_hud(next);
+                            app.window().request_redraw();
+                        }
+                    }
                 }
             }
             if win32::take_session_locked_dirty() {
@@ -3346,6 +3523,7 @@ fn end_active_drag(
         let region_mode = region_mode.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let morph_active_until = morph_active_until.clone();
+        let settings_ctrl = settings_ctrl.clone();
         app.on_toggle_theme(move || {
             if let Some(app) = weak.upgrade() {
                 let next_id = (app.get_theme_id() + 1) % config::THEME_COUNT;
@@ -3354,6 +3532,7 @@ fn end_active_drag(
                 let mut cfg = config_state.borrow_mut();
                 cfg.set_theme_id(next_id);
                 config::save_config(&cfg);
+                settings_ctrl.sync_theme_if_open(next_id);
                 sync_glass_after_theme_change(
                     &app,
                     &is_dragging,
@@ -3371,6 +3550,7 @@ fn end_active_drag(
         let region_mode = region_mode.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let morph_active_until = morph_active_until.clone();
+        let settings_ctrl = settings_ctrl.clone();
         app.on_select_theme(move |theme_id| {
             let clamped = theme_id.clamp(0, config::THEME_COUNT - 1);
             if let Some(app) = weak.upgrade() {
@@ -3379,6 +3559,7 @@ fn end_active_drag(
                 let mut cfg = config_state.borrow_mut();
                 cfg.set_theme_id(clamped);
                 config::save_config(&cfg);
+                settings_ctrl.sync_theme_if_open(clamped);
                 sync_glass_after_theme_change(
                     &app,
                     &is_dragging,
@@ -3390,10 +3571,51 @@ fn end_active_drag(
         });
     }
     {
+        let settings_ctrl = settings_ctrl.clone();
+        let settings_cbs_slot = settings_cbs_slot.clone();
+        app.on_open_settings(move || {
+            if let Some(cbs) = settings_cbs_slot.borrow().as_ref() {
+                settings_ctrl.open_or_focus(cbs);
+            }
+        });
+    }
+    {
         let weak = app.as_weak();
-        app.on_toggle_auto_hide(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_auto_hide(!app.get_auto_hide());
+        let config_state = config_state.clone();
+        let is_dragging = is_dragging.clone();
+        app.on_pill_scrolled(move |dir| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if app.get_is_expanded() || app.get_fullscreen_hidden() || is_dragging.get() {
+                return;
+            }
+            if !win32::allow_slint_pill_scroll() {
+                return;
+            }
+            let mode = config_state.borrow().pill_scroll_mode.clone();
+            if mode == "volume" {
+                let next = (app.get_volume_percent() + dir.signum() * 4).clamp(0, 100) as u8;
+                HARDWARE_UI_CTX.with(|cell| {
+                    if let Some(hw) = cell.borrow().as_ref() {
+                        hw.volume.set_master_volume(next);
+                    }
+                });
+                apply_volume_update(volume::VolumeState {
+                    percent: next,
+                    muted: app.get_volume_muted(),
+                    show_hud: true,
+                });
+                app.window().request_redraw();
+            } else if mode == "brightness" {
+                let next = (app.get_brightness_percent() + dir.signum() * 5).clamp(0, 100) as u8;
+                HARDWARE_UI_CTX.with(|cell| {
+                    if let Some(hw) = cell.borrow().as_ref() {
+                        hw.brightness.set_brightness(next);
+                    }
+                });
+                show_brightness_hud(next);
+                app.window().request_redraw();
             }
         });
     }
@@ -3724,12 +3946,276 @@ fn end_active_drag(
 
     // In-notch Quit button (uses the exact same clean shutdown path as Tray -> Quit)
     app.on_request_quit(|| {
+        taskbar::emergency_restore();
         release_keep_awake();
         let _ = slint::quit_event_loop();
     });
 
     // System tray setup & MenuEvent polling timer
     let tray_state = tray::create_tray(fullscreen_auto_hide.get())?;
+
+    // Sync Stats footer Auto-hide toggle with fullscreen_auto_hide, tray, and Settings
+    {
+        let weak = app.as_weak();
+        let config_state = config_state.clone();
+        let fullscreen_auto_hide = fullscreen_auto_hide.clone();
+        let tray_fs_item = tray_state.fullscreen_auto_hide.clone();
+        let settings_ctrl = settings_ctrl.clone();
+        let is_dragging = is_dragging.clone();
+        let enter_fs = enter_fullscreen_hide.clone();
+        let exit_fs = exit_fullscreen_hide.clone();
+        app.on_toggle_auto_hide(move || {
+            let next = !fullscreen_auto_hide.get();
+            fullscreen_auto_hide.set(next);
+            tray_fs_item.set_checked(next);
+            settings_ctrl.sync_fullscreen_auto_hide_if_open(next);
+            {
+                let mut cfg = config_state.borrow_mut();
+                cfg.fullscreen_auto_hide = next;
+                config::save_config(&cfg);
+            }
+            if let Some(app) = weak.upgrade() {
+                app.set_auto_hide(next);
+                if !next {
+                    exit_fs(&app);
+                } else if app.get_is_notch_visible()
+                    && !is_dragging.get()
+                    && win32::is_fullscreen_app_active(app.window())
+                {
+                    enter_fs(&app);
+                }
+            }
+        });
+    }
+
+    // Build shared callbacks for the lazy on-demand SettingsWindow
+    {
+        let cbs = Rc::new(settings_window::SettingsCallbacks {
+            on_select_theme: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                let is_dragging = is_dragging.clone();
+                let region_mode = region_mode.clone();
+                let region_is_collapsed = region_is_collapsed.clone();
+                let morph_active_until = morph_active_until.clone();
+                Rc::new(move |theme_id| {
+                    let clamped = theme_id.clamp(0, config::THEME_COUNT - 1);
+                    if let Some(app) = weak.upgrade() {
+                        app.set_theme_id(clamped);
+                        app.set_is_glass_theme(clamped == config::THEME_ID_GLASS);
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.set_theme_id(clamped);
+                        config::save_config(&cfg);
+                        sync_glass_after_theme_change(
+                            &app,
+                            &is_dragging,
+                            &region_mode,
+                            &region_is_collapsed,
+                            &morph_active_until,
+                        );
+                    }
+                })
+            },
+            on_corner_roundness: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                Rc::new(move |pct| {
+                    let clamped = pct.clamp(50.0, 100.0);
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.corner_roundness = clamped;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_corner_roundness(clamped);
+                        win32::set_expanded_corner_radius(
+                            app.window(),
+                            config::expanded_corner_radius_from_pct(clamped),
+                        );
+                    }
+                })
+            },
+            on_glass_tint: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                Rc::new(move |pct| {
+                    let clamped = pct.clamp(15.0, 65.0);
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.glass_tint_opacity = clamped;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_glass_tint_opacity(clamped);
+                    }
+                })
+            },
+            on_fullscreen_auto_hide: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                let fullscreen_auto_hide = fullscreen_auto_hide.clone();
+                let tray_fs_item = tray_state.fullscreen_auto_hide.clone();
+                let is_dragging = is_dragging.clone();
+                let enter_fs = enter_fullscreen_hide.clone();
+                let exit_fs = exit_fullscreen_hide.clone();
+                Rc::new(move |next| {
+                    fullscreen_auto_hide.set(next);
+                    tray_fs_item.set_checked(next);
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.fullscreen_auto_hide = next;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_auto_hide(next);
+                        if !next {
+                            exit_fs(&app);
+                        } else if app.get_is_notch_visible()
+                            && !is_dragging.get()
+                            && win32::is_fullscreen_app_active(app.window())
+                        {
+                            enter_fs(&app);
+                        }
+                    }
+                })
+            },
+            on_pill_scroll_mode: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                Rc::new(move |mode_id| {
+                    let mode = config::pill_scroll_id_to_mode(mode_id);
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.pill_scroll_mode = mode.to_string();
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_pill_scroll_mode(SharedString::from(mode));
+                    }
+                    if mode == "off" {
+                        win32::set_pill_scroll_intercept(false);
+                    }
+                })
+            },
+            on_pill_media_art: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                Rc::new(move |show| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.pill_media_art = show;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_pill_media_art(show);
+                    }
+                })
+            },
+            on_charging_animation: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                Rc::new(move |enabled| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.charging_animation = enabled;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_charging_animation_enabled(enabled);
+                    }
+                })
+            },
+            on_reset_pill_position: {
+                let weak = app.as_weak();
+                let anchor = anchor.clone();
+                let config_state = config_state.clone();
+                let is_dragging = is_dragging.clone();
+                let drag_timer = drag_timer.clone();
+                Rc::new(move || {
+                    if let Some(app) = weak.upgrade() {
+                        let def = win32::default_anchor(app.window());
+                        anchor.set(def);
+                        is_dragging.set(false);
+                        win32::set_drag_active(false);
+                        drag_timer.stop();
+                        app.set_is_dragging(false);
+                        win32::position_window(app.window(), def.0, def.1);
+                        sync_glass_engine(&app, false, true);
+                        let (tx, ty) =
+                            win32::anchor_to_window_top_left(app.window(), def.0, def.1);
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.x = Some(tx);
+                        cfg.y = Some(ty);
+                        config::save_config(&cfg);
+                    }
+                })
+            },
+            on_taskbar_changed: {
+                let sync_tb = sync_taskbar_state.clone();
+                Rc::new(move || {
+                    sync_tb(true);
+                })
+            },
+            on_start_with_windows: {
+                let tray_sw = tray_state.start_with_windows.clone();
+                Rc::new(move |enable| {
+                    let _ = win32::set_autostart_enabled(enable);
+                    tray_sw.set_checked(win32::is_autostart_enabled());
+                })
+            },
+            on_weather_set_city: {
+                let tx = weather_tx.clone();
+                Rc::new(move |city| {
+                    let _ = tx.send(WeatherCommand::SetCity(city));
+                })
+            },
+            on_weather_auto_detect: {
+                let config_state = config_state.clone();
+                let tx = weather_tx.clone();
+                Rc::new(move || {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.weather_custom_city = None;
+                        config::save_config(&cfg);
+                    }
+                    let _ = tx.send(WeatherCommand::AutoDetect);
+                })
+            },
+            on_weather_unit_changed: {
+                let config_state = config_state.clone();
+                let tx = weather_tx.clone();
+                Rc::new(move |fahrenheit| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.weather_unit = if fahrenheit { "f" } else { "c" }.to_string();
+                        config::save_config(&cfg);
+                    }
+                    let _ = tx.send(WeatherCommand::SetUnit(fahrenheit));
+                })
+            },
+            on_show_notifications: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                Rc::new(move |show| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.show_notifications = show;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_show_notifications(show);
+                    }
+                })
+            },
+            on_request_quit: Rc::new(|| {
+                taskbar::emergency_restore();
+                release_keep_awake();
+                let _ = slint::quit_event_loop();
+            }),
+        });
+        *settings_cbs_slot.borrow_mut() = Some(cbs);
+    }
+
     let tray_timer = Timer::default();
     {
         let weak = app.as_weak();
@@ -3741,7 +4227,10 @@ fn end_active_drag(
         let reset_pos_id = tray_state.reset_position_id.clone();
         let start_with_windows = tray_state.start_with_windows.clone();
         let start_with_windows_id = tray_state.start_with_windows_id.clone();
+        let settings_id = tray_state.settings_id.clone();
         let quit_id = tray_state.quit_id.clone();
+        let settings_ctrl = settings_ctrl.clone();
+        let settings_cbs_slot = settings_cbs_slot.clone();
         let anchor = anchor.clone();
         let config_state = config_state.clone();
         let fullscreen_auto_hide = fullscreen_auto_hide.clone();
@@ -3770,9 +4259,14 @@ fn end_active_drag(
             }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == quit_id {
+                    taskbar::emergency_restore();
                     release_keep_awake();
                     let _ = slint::quit_event_loop();
                     return;
+                } else if event.id == settings_id {
+                    if let Some(cbs) = settings_cbs_slot.borrow().as_ref() {
+                        settings_ctrl.open_or_focus(cbs);
+                    }
                 } else if event.id == switch_theme_id {
                     if let Some(app) = weak.upgrade() {
                         let next_id = (app.get_theme_id() + 1) % config::THEME_COUNT;
@@ -3781,6 +4275,7 @@ fn end_active_drag(
                         let mut cfg = config_state.borrow_mut();
                         cfg.set_theme_id(next_id);
                         config::save_config(&cfg);
+                        settings_ctrl.sync_theme_if_open(next_id);
                         sync_glass_after_theme_change(
                             &app,
                             &is_dragging,
@@ -3795,12 +4290,14 @@ fn end_active_drag(
                     let next = !fullscreen_auto_hide.get();
                     fullscreen_auto_hide.set(next);
                     fullscreen_auto_hide_item.set_checked(next);
+                    settings_ctrl.sync_fullscreen_auto_hide_if_open(next);
                     {
                         let mut cfg = config_state.borrow_mut();
                         cfg.fullscreen_auto_hide = next;
                         config::save_config(&cfg);
                     }
                     if let Some(app) = weak.upgrade() {
+                        app.set_auto_hide(next);
                         if !next {
                             exit_fs(&app);
                         } else if app.get_is_notch_visible()
@@ -3813,7 +4310,9 @@ fn end_active_drag(
                 } else if event.id == start_with_windows_id {
                     let next = !win32::is_autostart_enabled();
                     let _ = win32::set_autostart_enabled(next);
-                    start_with_windows.set_checked(win32::is_autostart_enabled());
+                    let actual = win32::is_autostart_enabled();
+                    start_with_windows.set_checked(actual);
+                    settings_ctrl.sync_start_with_windows_if_open(actual);
                 } else if event.id == reset_pos_id {
                     if let Some(app) = weak.upgrade() {
                         let def = win32::default_anchor(app.window());
@@ -3880,11 +4379,15 @@ fn end_active_drag(
     }
 
     app.run()?;
+    taskbar_ctrl.borrow_mut().restore_all();
     share_ctrl.stop_session(None);
     win32::unregister_power_setting_notification();
     win32::unregister_session_notification();
     win32::unregister_clipboard_listener();
     win32::destroy_menu_helper();
+    SETTINGS_UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     HARDWARE_UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });

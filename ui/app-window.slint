@@ -886,16 +886,32 @@ export component AppWindow inherits Window {
     in-out property <bool> is-expanded: false;
     in-out property <int> theme-id: 0; // 0: Obsidian, 1: Pure Black, 2: Liquid Glass, 3: Smoked Frost, 4: Midnight Violet, 5: Emerald Carbon, 6: Titanium Amber
     in-out property <bool> is-glass-theme: false;
+    in-out property <float> corner-roundness: 100.0;
+    in-out property <float> glass-tint-opacity: 32.0;
+    in-out property <string> pill-scroll-mode: "volume";
+    in-out property <bool> pill-media-art: true;
+    in-out property <bool> charging-animation-enabled: true;
+    in-out property <bool> show-notifications: true;
+    in-out property <bool> brightness-hud-active: false;
     in-out property <image> glass-backdrop;
     in-out property <bool> has-glass-backdrop: false;
     in-out property <bool> is-notch-visible: true;
     in-out property <bool> fullscreen-hidden: false;
     in-out property <bool> is-dragging: false;
     in-out property <int> active-tab: 0; // 0: Home (Media + Widgets), 1: Control Center, 2: Tools, 3: Stats, 4: Shelf, 5: Clipboard
-    property <length> home-viewport-y: 0px;
-    property <float> home-media-wash-alpha: root.has-media-session ? clamp(1.0 + (root.home-viewport-y / 280px), 0.12, 1.0) : 0.0;
+    in-out property <int> home-page: 1; // 0: Media, 1: Widgets (locked to 1 when no media)
+    property <bool> home-scroll-locked: false;
+    property <float> home-media-wash-alpha: (root.has-media-session && root.home-page == 0) ? 1.0 : 0.0;
     changed has-media-session => {
-        self.home-viewport-y = 0px;
+        self.home-page = self.has-media-session ? 0 : 1;
+        self.home-scroll-locked = false;
+    }
+    Timer {
+        interval: 240ms;
+        running: root.home-scroll-locked;
+        triggered => {
+            root.home-scroll-locked = false;
+        }
     }
     in-out property <int> control-center-subtab: 0; // 0: Controls, 1: Wi-Fi, 2: Bluetooth
     in-out property <int> brightness-percent: 70;
@@ -1048,14 +1064,15 @@ export component AppWindow inherits Window {
     }
 
     // Dynamic Island collapsed live-activity priority & wide morph flag
-    // Priority: Volume HUD (1.8s) > Charging/Low-Battery Banner (3.9s) > Active Focus Timer > Normal Pill
-    out property <bool> pill-live-wide: root.volume-hud-active || root.charging-banner-active || root.low-battery-banner-active || root.timer-badge-visible;
+    // Priority: Volume HUD (1.8s) > Brightness HUD (1.8s) > Charging/Low-Battery Banner (3.9s) > Active Focus Timer > Normal Pill
+    out property <bool> pill-live-wide: root.volume-hud-active || root.brightness-hud-active || root.charging-banner-active || root.low-battery-banner-active || root.timer-badge-visible;
     property <bool> show-vol-hud: root.volume-hud-active;
-    property <bool> show-charging-banner: !root.show-vol-hud && root.charging-banner-active;
-    property <bool> show-low-bat-banner: !root.show-vol-hud && !root.charging-banner-active && root.low-battery-banner-active && !root.battery-charging && root.battery-percent <= 20;
+    property <bool> show-bri-hud: !root.show-vol-hud && root.brightness-hud-active;
+    property <bool> show-charging-banner: !root.show-vol-hud && !root.show-bri-hud && root.charging-banner-active;
+    property <bool> show-low-bat-banner: !root.show-vol-hud && !root.show-bri-hud && !root.charging-banner-active && root.low-battery-banner-active && !root.battery-charging && root.battery-percent <= 20;
     property <bool> show-power-banner: root.show-charging-banner || root.show-low-bat-banner;
-    property <bool> show-focus-pill: !root.show-vol-hud && !root.show-power-banner && root.timer-badge-visible;
-    property <bool> show-normal-pill: !root.show-vol-hud && !root.show-power-banner && !root.timer-badge-visible;
+    property <bool> show-focus-pill: !root.show-vol-hud && !root.show-bri-hud && !root.show-power-banner && root.timer-badge-visible;
+    property <bool> show-normal-pill: !root.show-vol-hud && !root.show-bri-hud && !root.show-power-banner && !root.timer-badge-visible;
 
     // Floating hover tooltip state (rendered topmost inside expanded-layer)
     property <string> tooltip-text: "";
@@ -1231,6 +1248,8 @@ export component AppWindow inherits Window {
     callback end-drag();
     callback collapse-notch();
     callback request-quit();
+    callback open-settings();
+    callback pill-scrolled(int);
     callback tab-changed(int);
     callback toggle-play();
     callback prev-track();
@@ -1429,7 +1448,7 @@ export component AppWindow inherits Window {
             x: (root.width - self.width) / 2;
             y: 4px;
             border-radius: 18px;
-            background: root.is-glass-theme ? rgba(14, 18, 28, 0.32) : card-bg;
+            background: root.is-glass-theme ? rgba(14, 18, 28, clamp(root.glass-tint-opacity / 100.0, 0.15, 0.65)) : card-bg;
             border-width: root.timer-done-pulse ? 1.5px : ((!root.is-expanded && root.show-power-banner) ? 1.25px : 1px);
             border-color: (root.is-shelf-drop-hover && root.is-expanded) ? #38BDF8C0
                 : (root.timer-done-pulse ? #34D399CC
@@ -1451,7 +1470,7 @@ export component AppWindow inherits Window {
                 expanded when root.is-expanded : {
                     notch-card.width: 820px;
                     notch-card.height: 440px;
-                    notch-card.border-radius: 28px;
+                    notch-card.border-radius: 28px * clamp(root.corner-roundness / 100.0, 0.5, 1.0);
                     expanded-layer.opacity: 1.0;
                     pill-layer.opacity: 0.0;
                     in {
@@ -1493,7 +1512,7 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
                 border-radius: parent.border-radius;
-                background: rgba(14, 18, 28, 0.30);
+                background: rgba(14, 18, 28, clamp(root.glass-tint-opacity / 100.0, 0.15, 0.65));
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.22);
             }
@@ -1643,6 +1662,13 @@ export component AppWindow inherits Window {
                             root.end-drag();
                         }
                     }
+                    scroll-event(ev) => {
+                        if (!root.is-expanded && !root.fullscreen-hidden && root.pill-scroll-mode != "off" && ev.delta-y != 0px) {
+                            root.pill-scrolled(ev.delta-y > 0px ? 1 : -1);
+                            return accept;
+                        }
+                        return reject;
+                    }
                 }
 
                 // (A) Normal compact collapsed pill content (216x36) â€” delays fade-in until banner finishes fading out
@@ -1762,7 +1788,7 @@ export component AppWindow inherits Window {
                             spacing: 6px;
                             alignment: start;
 
-                            Rectangle {
+                            if root.pill-media-art : Rectangle {
                                 width: 22px;
                                 height: parent.height;
 
@@ -1918,6 +1944,89 @@ export component AppWindow inherits Window {
                             font-size: 14.5px;
                             font-weight: 700;
                             color: root.volume-muted ? #FCA5A5 : #F8FAFC;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // (B2) Instant Brightness HUD (matching 348x46 widened pill, zero per-frame blur!)
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    opacity: root.show-bri-hud ? 1.0 : 0.0;
+                    visible: self.opacity > 0.01;
+                    animate opacity { duration: 160ms; easing: ease-out; }
+
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 14px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 22px;
+                            height: parent.height;
+
+                            Path {
+                                width: 18px;
+                                height: 18px;
+                                x: (parent.width - 18px) / 2;
+                                y: (parent.height - 18px) / 2;
+                                viewbox-x: 0;
+                                viewbox-y: 0;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z M12 1v2 M12 21v2 M4.22 4.22l1.42 1.42 M18.36 18.36l1.42 1.42 M1 12h2 M21 12h2 M4.22 19.78l1.42-1.42 M18.36 5.64l1.42-1.42";
+                                fill: transparent;
+                                stroke: #FCD34D;
+                                stroke-width: 2px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: parent.height;
+
+                            Rectangle {
+                                x: 0px;
+                                y: (parent.height - 8px) / 2;
+                                width: parent.width;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: #FFFFFF20;
+                                clip: true;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width * clamp(root.brightness-percent / 100.0, 0.0, 1.0);
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: @linear-gradient(90deg, #F59E0B 0%, #FDE68A 100%);
+                                    animate width { duration: 100ms; easing: ease-out; }
+
+                                    Rectangle {
+                                        x: 3px;
+                                        y: 1px;
+                                        width: max(0px, parent.width - 6px);
+                                        height: 1.5px;
+                                        border-radius: 0.75px;
+                                        background: #FFFFFF66;
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: 46px;
+                            text: root.brightness-percent + "%";
+                            font-family: "Consolas";
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            color: #FEF3C7;
                             horizontal-alignment: right;
                             vertical-alignment: center;
                         }
@@ -2227,7 +2336,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Header bar: centered compact monochrome 6-icon tab switcher + ONLY 3 circular icon buttons right
+                // Header bar: centered compact monochrome 6-icon tab switcher + 4 circular icon buttons right
                 Rectangle {
                     x: 24px;
                     y: 14px;
@@ -2352,16 +2461,60 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Right: ONLY 3 circular icon buttons (Battery Saver, Power Options, Collapse)
+                    // Right: 4 circular icon buttons (Settings, Battery Saver, Power Options, Collapse)
                     HorizontalLayout {
-                        x: parent.width - 118px;
+                        x: parent.width - 160px;
                         y: 2px;
-                        width: 118px;
+                        width: 160px;
                         height: 34px;
                         spacing: 8px;
                         alignment: end;
 
-                        // Right-side 3 header icon buttons styling in glass mode matches frosted sub-cards
+                        // 0. Settings gear button
+                        Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            border-radius: 17px;
+                            background: hdr-gear-ta.pressed ? root.theme-accent-soft
+                                : (hdr-gear-ta.has-hover ? #FFFFFF22 : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0A));
+                            border-width: 1px;
+                            border-color: hdr-gear-ta.has-hover ? #FFFFFF33 : #FFFFFF16;
+                            animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                            hdr-gear-ta := TouchArea {
+                                enabled: root.is-expanded;
+                                mouse-cursor: pointer;
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        root.show-tip(44, "Settings", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                    } else {
+                                        root.hide-tip(44);
+                                    }
+                                }
+                                clicked => {
+                                    root.hide-tip(44);
+                                    root.open-settings();
+                                }
+                            }
+
+                            Path {
+                                width: 16px;
+                                height: 16px;
+                                x: 9px;
+                                y: 9px;
+                                viewbox-x: 0;
+                                viewbox-y: 0;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+                                fill: transparent;
+                                stroke: hdr-gear-ta.has-hover ? #FFFFFF : #FFFFFFB8;
+                                stroke-width: 1.8px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+                        }
+
                         // 1. Battery Saver button
                         Rectangle {
                             width: 34px;
@@ -2560,31 +2713,53 @@ export component AppWindow inherits Window {
                     clip: true;
 
                     // =================================================
-                    // TAB 0: HOME (Smart Scrollable Hub: Media + 2x2 Bento Widgets)
+                    // TAB 0: HOME (2-Dot Vertical Snap Pager: Media <-> 2x2 Bento Widgets)
                     // =================================================
                     if active-tab == 0 : Rectangle {
                         x: 0px;
                         y: 0px;
                         width: 820px;
                         height: 372px;
+                        clip: true;
 
-                        home-flick := Flickable {
+                        home-scroll-ta := TouchArea {
                             x: 0px;
                             y: 0px;
                             width: 820px;
                             height: 372px;
-                            content-width: 820px;
-                            content-height: root.has-media-session ? 744px : 372px;
-                            content-y <=> root.home-viewport-y;
-                            interactive: root.has-media-session;
-                            animate content-y { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                            enabled: root.is-expanded && root.has-media-session;
+                            scroll-event(ev) => {
+                                if (!root.has-media-session) {
+                                    return reject;
+                                }
+                                if (root.home-scroll-locked) {
+                                    return accept;
+                                }
+                                if (ev.delta-y < 0px && root.home-page == 0) {
+                                    root.home-page = 1;
+                                    root.home-scroll-locked = true;
+                                    return accept;
+                                } else if (ev.delta-y > 0px && root.home-page == 1) {
+                                    root.home-page = 0;
+                                    root.home-scroll-locked = true;
+                                    return accept;
+                                }
+                                return accept;
+                            }
 
-                            // MEDIA HERO CARD (ONLY when active media session exists -> smart auto-priority!)
-                            if root.has-media-session : Rectangle {
-                                x: 32px;
-                                y: 18px;
-                                width: 756px;
-                                height: 312px;
+                            pager-track := Rectangle {
+                                x: 0px;
+                                y: root.has-media-session ? (root.home-page == 0 ? 0px : -372px) : -372px;
+                                width: 820px;
+                                height: 744px;
+                                animate y { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+                                // PAGE 0: Full Media Hero Card (ONLY when active media session exists)
+                                if root.has-media-session : Rectangle {
+                                    x: 32px;
+                                    y: 30px;
+                                    width: 756px;
+                                    height: 312px;
 
                         VerticalLayout {
                             alignment: space-between;
@@ -3049,73 +3224,12 @@ export component AppWindow inherits Window {
                         }
                             } // end if root.has-media-session Media Hero Card
 
-                            // Subtle floating glass jump chip at bottom-center of Media view
-                            if root.has-media-session : Rectangle {
-                                x: (820px - self.width) / 2;
-                                y: 339px;
-                                width: jump-down-lbl.preferred-width + 24px;
-                                height: 24px;
-                                border-radius: 12px;
-                                background: jump-down-ta.pressed ? rgba(255, 255, 255, 0.22)
-                                    : (jump-down-ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.08));
-                                border-width: 1px;
-                                border-color: jump-down-ta.has-hover ? rgba(255, 255, 255, 0.30) : rgba(255, 255, 255, 0.14);
-                                animate background, border-color { duration: 140ms; }
-
-                                jump-down-ta := TouchArea {
-                                    enabled: root.is-expanded;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.home-viewport-y = -372px; }
-                                }
-
-                                jump-down-lbl := Text {
-                                    text: "↓ Widgets";
-                                    font-family: "Segoe UI Variable";
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: jump-down-ta.has-hover ? #FFFFFF : #CBD5E1;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            // Subtle floating glass jump chip at top-center of Widgets view (when Media exists above)
-                            if root.has-media-session : Rectangle {
-                                x: (820px - self.width) / 2;
-                                y: 374px;
-                                width: jump-up-lbl.preferred-width + 24px;
-                                height: 22px;
-                                border-radius: 11px;
-                                background: jump-up-ta.pressed ? rgba(255, 255, 255, 0.22)
-                                    : (jump-up-ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.08));
-                                border-width: 1px;
-                                border-color: jump-up-ta.has-hover ? rgba(255, 255, 255, 0.30) : rgba(255, 255, 255, 0.14);
-                                animate background, border-color { duration: 140ms; }
-
-                                jump-up-ta := TouchArea {
-                                    enabled: root.is-expanded;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.home-viewport-y = 0px; }
-                                }
-
-                                jump-up-lbl := Text {
-                                    text: "↑ Now Playing";
-                                    font-family: "Segoe UI Variable";
-                                    font-size: 10.5px;
-                                    font-weight: 600;
-                                    color: jump-up-ta.has-hover ? #FFFFFF : #CBD5E1;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            // 2x2 NOTCHPIXEL GLASS BENTO WIDGETS
-                            // Directly at top (y: 10px) when no media is active; right below Media when active!
+                            // PAGE 1: 2x2 NOTCHPIXEL GLASS BENTO WIDGETS (full clean page at y: 372px)
                             bento-grid := Rectangle {
-                                property <length> card-h: root.has-media-session ? 160px : 168px;
+                                property <length> card-h: 168px;
                                 property <length> row-gap: 14px;
                                 x: 20px;
-                                y: root.has-media-session ? 401px : 10px;
+                                y: 382px;
                                 width: 780px;
                                 height: self.card-h * 2 + self.row-gap;
 
@@ -3390,8 +3504,32 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
+                                        // Privacy hidden state
+                                        if !root.show-notifications : Rectangle {
+                                            vertical-stretch: 1;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: "Notifications hidden";
+                                                    font-family: "Segoe UI Variable";
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: #64748B;
+                                                    horizontal-alignment: center;
+                                                }
+                                                Text {
+                                                    text: "Re-enable in Settings > Widgets";
+                                                    font-family: "Segoe UI Variable";
+                                                    font-size: 10px;
+                                                    color: #475569;
+                                                    horizontal-alignment: center;
+                                                }
+                                            }
+                                        }
+
                                         // Empty state
-                                        if root.notif-items.length == 0 : Rectangle {
+                                        if root.show-notifications && root.notif-items.length == 0 : Rectangle {
                                             vertical-stretch: 1;
 
                                             VerticalLayout {
@@ -3434,7 +3572,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // Compact notification rows (up to 3 visible cleanly, scrollable for more)
-                                        if root.notif-items.length > 0 : VerticalLayout {
+                                        if root.show-notifications && root.notif-items.length > 0 : VerticalLayout {
                                             vertical-stretch: 1;
                                             spacing: 4px;
                                             alignment: start;
@@ -3922,17 +4060,79 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                            }
                         }
 
-                        // Subtle right-edge scroll indicator pill when Media + Widgets are both scrollable
-                        if root.has-media-session : Rectangle {
-                            x: 811px;
-                            y: 152px + clamp(-root.home-viewport-y / 372px, 0.0, 1.0) * 34px;
-                            width: 3px;
-                            height: 34px;
-                            border-radius: 1.5px;
-                            background: rgba(255, 255, 255, 0.28);
-                            animate y { duration: 120ms; easing: ease-out; }
+                        // Crisp 2-dot vertical page indicator along right edge (visible ONLY when Media is active)
+                        if root.has-media-session : VerticalLayout {
+                            x: 820px - 8px - 9px;
+                            y: (372px - 28px) / 2;
+                            width: 14px;
+                            height: 28px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            // Dot 0: Now Playing (Media)
+                            Rectangle {
+                                width: 14px;
+                                height: root.home-page == 0 ? 16px : 6px;
+                                background: transparent;
+                                animate height { duration: 200ms; easing: ease-out; }
+
+                                dot0-ta := TouchArea {
+                                    enabled: root.is-expanded && root.has-media-session;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.show-tip(260, "Now Playing", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            root.hide-tip(260);
+                                        }
+                                    }
+                                    clicked => { root.home-page = 0; }
+                                }
+
+                                Rectangle {
+                                    x: 5px;
+                                    y: 0px;
+                                    width: 4px;
+                                    height: parent.height;
+                                    border-radius: 2px;
+                                    background: root.home-page == 0 ? rgba(255, 255, 255, 0.92) : (dot0-ta.has-hover ? rgba(255, 255, 255, 0.55) : rgba(255, 255, 255, 0.30));
+                                    animate background { duration: 200ms; easing: ease-out; }
+                                }
+                            }
+
+                            // Dot 1: Widgets Bento
+                            Rectangle {
+                                width: 14px;
+                                height: root.home-page == 1 ? 16px : 6px;
+                                background: transparent;
+                                animate height { duration: 200ms; easing: ease-out; }
+
+                                dot1-ta := TouchArea {
+                                    enabled: root.is-expanded && root.has-media-session;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.show-tip(261, "Widgets", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            root.hide-tip(261);
+                                        }
+                                    }
+                                    clicked => { root.home-page = 1; }
+                                }
+
+                                Rectangle {
+                                    x: 5px;
+                                    y: 0px;
+                                    width: 4px;
+                                    height: parent.height;
+                                    border-radius: 2px;
+                                    background: root.home-page == 1 ? rgba(255, 255, 255, 0.92) : (dot1-ta.has-hover ? rgba(255, 255, 255, 0.55) : rgba(255, 255, 255, 0.30));
+                                    animate background { duration: 200ms; easing: ease-out; }
+                                }
+                            }
                         }
                     }
 
@@ -8689,3 +8889,5 @@ export component AppWindow inherits Window {
         }
     }
 }
+
+export { SettingsWindow } from "settings-window.slint";

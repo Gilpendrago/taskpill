@@ -516,6 +516,9 @@ impl StatusController {
         if !charging && (app.get_battery_charging() || app.get_battery_percent() > 20) {
             return;
         }
+        if charging && !app.get_charging_animation_enabled() {
+            return;
+        }
 
         self.charging_anim_timer.stop();
         app.set_banner_is_charging(charging);

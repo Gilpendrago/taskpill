@@ -1,0 +1,998 @@
+component SToggle inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.checked ? #38BDF8 : #FFFFFF1A;
+    border-width: 1px;
+    border-color: root.checked ? #7DD3FC99 : #FFFFFF24;
+    animate background, border-color { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        x: root.checked ? 21px : 3px;
+        y: 2px;
+        border-radius: 8px;
+        background: root.checked ? #0B1220 : #CBD5E1;
+        animate x { duration: 150ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    }
+}
+
+component SSlider inherits Rectangle {
+    in-out property <float> value: 50.0;
+    in property <float> min-val: 0.0;
+    in property <float> max-val: 100.0;
+    in property <bool> enabled: true;
+    callback changed-val(float);
+
+    height: 22px;
+    background: transparent;
+    opacity: root.enabled ? 1.0 : 0.4;
+
+    property <float> ratio: clamp((root.value - root.min-val) / max(0.001, root.max-val - root.min-val), 0.0, 1.0);
+
+    Rectangle {
+        x: 0px;
+        y: (parent.height - 6px) / 2;
+        width: parent.width;
+        height: 6px;
+        border-radius: 3px;
+        background: #FFFFFF1A;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * root.ratio;
+            height: 6px;
+            border-radius: 3px;
+            background: @linear-gradient(90deg, #0EA5E9 0%, #7DD3FC 100%);
+        }
+    }
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        x: clamp(root.ratio * (parent.width - 16px), 0px, max(0px, parent.width - 16px));
+        y: (parent.height - 16px) / 2;
+        border-radius: 8px;
+        background: #F8FAFC;
+        border-width: 2px;
+        border-color: #38BDF8;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+
+        function update-from-x(mx: length) {
+            let r = clamp((mx - 8px) / max(1px, root.width - 16px), 0.0, 1.0);
+            let next = Math.round(root.min-val + r * (root.max-val - root.min-val));
+            root.value = next;
+            root.changed-val(next);
+        }
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                self.update-from-x(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                self.update-from-x(self.mouse-x);
+            }
+        }
+    }
+}
+
+component SidebarTab inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-commands;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 9px;
+    background: root.active ? rgba(56, 189, 248, 0.14) : (ta.has-hover ? rgba(255, 255, 255, 0.06) : transparent);
+    border-width: 1px;
+    border-color: root.active ? rgba(125, 211, 252, 0.28) : transparent;
+    animate background, border-color { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: parent.height;
+            Path {
+                width: 15px;
+                height: 15px;
+                x: 0.5px;
+                y: (parent.height - 15px) / 2;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon-commands;
+                fill: transparent;
+                stroke: root.active ? #7DD3FC : #94A3B8;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? #F8FAFC : #CBD5E1;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SettingCard inherits Rectangle {
+    border-radius: 12px;
+    background: #13151E;
+    border-width: 1px;
+    border-color: #FFFFFF12;
+}
+
+component SegBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 30px;
+    border-radius: 7px;
+    background: root.active ? #38BDF82A : (ta.has-hover ? #FFFFFF10 : transparent);
+    border-width: 1px;
+    border-color: root.active ? #7DD3FC80 : transparent;
+    animate background, border-color { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? #E0F2FE : #94A3B8;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ThemeTile inherits Rectangle {
+    in property <string> name;
+    in property <bool> active: false;
+    in property <color> bg-top;
+    in property <color> bg-bot;
+    in property <color> accent;
+    callback clicked();
+
+    height: 54px;
+    border-radius: 10px;
+    background: @linear-gradient(150deg, root.bg-top 0%, root.bg-bot 100%);
+    border-width: root.active ? 1.8px : 1px;
+    border-color: root.active ? root.accent : (ta.has-hover ? #FFFFFF55 : #FFFFFF20);
+    animate border-color { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding: 8px;
+        alignment: space-between;
+
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: root.accent;
+        }
+
+        Text {
+            text: root.name;
+            font-size: 10.5px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? #FFFFFF : #CBD5E1;
+            overflow: elide;
+        }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "notchrs Settings";
+    background: #0E1017;
+    default-font-family: "Segoe UI Variable";
+    preferred-width: 780px;
+    preferred-height: 500px;
+    min-width: 780px;
+    min-height: 500px;
+    max-width: 780px;
+    max-height: 500px;
+
+    in-out property <int> active-page: 0; // 0: Appearance, 1: Island & Pill, 2: Taskbar & Tweaks, 3: Widgets, 4: About
+
+    // Appearance
+    in-out property <int> theme-id: 0;
+    in-out property <float> corner-roundness: 100.0;
+    in-out property <float> glass-tint-opacity: 32.0;
+    in-out property <bool> fullscreen-auto-hide: true;
+
+    // Island & Pill
+    in-out property <int> pill-scroll-mode: 1; // 0: Off, 1: Volume, 2: Brightness
+    in-out property <bool> pill-media-art: true;
+    in-out property <bool> charging-animation: true;
+
+    // Taskbar & Tweaks
+    in-out property <bool> taskbar-autohide-max: false;
+    in-out property <bool> classic-context-menu: false;
+    in-out property <bool> start-with-windows: false;
+
+    // Widgets
+    in-out property <string> weather-current-city: "";
+    in-out property <string> weather-city-input: "";
+    in-out property <string> weather-status-msg: "";
+    in-out property <bool> weather-is-fahrenheit: false;
+    in-out property <bool> show-notifications: true;
+
+    // About
+    in-out property <string> notch-ram-text: "-- MB";
+
+    // Callbacks
+    callback select-theme(int);
+    callback corner-roundness-changed(float);
+    callback glass-tint-changed(float);
+    callback fullscreen-auto-hide-toggled(bool);
+
+    callback pill-scroll-mode-changed(int);
+    callback pill-media-art-toggled(bool);
+    callback charging-animation-toggled(bool);
+    callback reset-pill-position();
+
+    callback taskbar-autohide-max-toggled(bool);
+    callback classic-menu-toggled(bool);
+    callback restart-explorer();
+    callback start-with-windows-toggled(bool);
+
+    callback weather-set-city(string);
+    callback weather-auto-detect();
+    callback weather-unit-changed(bool);
+    callback show-notifications-toggled(bool);
+
+    callback open-github();
+    callback request-quit();
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        // Left Obsidian Sidebar (~195px)
+        Rectangle {
+            width: 196px;
+            background: #0A0B10;
+
+            // Subtle right divider
+            Rectangle {
+                x: parent.width - 1px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: #FFFFFF14;
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 6px;
+
+                // Brand Header
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-bottom: 14px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 22px;
+                        height: 14px;
+                        y: 4px;
+                        border-radius: 7px;
+                        background: #141824;
+                        border-width: 1px;
+                        border-color: #7DD3FC80;
+
+                        Rectangle {
+                            width: 5px;
+                            height: 5px;
+                            x: 4px;
+                            y: 4px;
+                            border-radius: 2.5px;
+                            background: #38BDF8;
+                        }
+                    }
+
+                    Text {
+                        text: "notchrs";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: #F8FAFC;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 42px;
+                        height: 18px;
+                        y: 2px;
+                        border-radius: 5px;
+                        background: #FFFFFF10;
+                        border-width: 1px;
+                        border-color: #FFFFFF1A;
+
+                        Text {
+                            text: "v0.1.0";
+                            font-size: 9.5px;
+                            font-weight: 600;
+                            color: #94A3B8;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                SidebarTab {
+                    label: "Appearance";
+                    icon-commands: "M12 2a10 10 0 1 0 10 10c0-1.1-.9-2-2-2h-2a2 2 0 0 1-2-2V6a4 4 0 0 0-4-4z";
+                    active: root.active-page == 0;
+                    clicked => { root.active-page = 0; }
+                }
+
+                SidebarTab {
+                    label: "Island & Pill";
+                    icon-commands: "M4 9h16a3 3 0 0 1 0 6H4a3 3 0 0 1 0-6z";
+                    active: root.active-page == 1;
+                    clicked => { root.active-page = 1; }
+                }
+
+                SidebarTab {
+                    label: "Taskbar & Tweaks";
+                    icon-commands: "M3 17h18v4H3z M3 5h18v8H3z";
+                    active: root.active-page == 2;
+                    clicked => { root.active-page = 2; }
+                }
+
+                SidebarTab {
+                    label: "Widgets";
+                    icon-commands: "M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z";
+                    active: root.active-page == 3;
+                    clicked => { root.active-page = 3; }
+                }
+
+                SidebarTab {
+                    label: "About";
+                    icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
+                    active: root.active-page == 4;
+                    clicked => { root.active-page = 4; }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                Text {
+                    text: "0 MB idle when closed";
+                    font-size: 10px;
+                    color: #64748B;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        // Right Content Area
+        Rectangle {
+            horizontal-stretch: 1;
+            background: #0E1017;
+
+            // PAGE 0: Appearance
+            if root.active-page == 0 : VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: "Appearance";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #F8FAFC;
+                }
+
+                SettingCard {
+                    height: 158px;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Theme";
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            color: #E2E8F0;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Obsidian";
+                                active: root.theme-id == 0;
+                                bg-top: #161822; bg-bot: #06070B; accent: #7DD3FC;
+                                clicked => { root.theme-id = 0; root.select-theme(0); }
+                            }
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Pure Black";
+                                active: root.theme-id == 1;
+                                bg-top: #09090B; bg-bot: #000000; accent: #E2E8F0;
+                                clicked => { root.theme-id = 1; root.select-theme(1); }
+                            }
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Liquid Glass";
+                                active: root.theme-id == 2;
+                                bg-top: #1D3048; bg-bot: #0F1726; accent: #38BDF8;
+                                clicked => { root.theme-id = 2; root.select-theme(2); }
+                            }
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Smoked Frost";
+                                active: root.theme-id == 3;
+                                bg-top: #262B36; bg-bot: #14171F; accent: #94A3B8;
+                                clicked => { root.theme-id = 3; root.select-theme(3); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Midnight Violet";
+                                active: root.theme-id == 4;
+                                bg-top: #23193E; bg-bot: #0E0A1B; accent: #A78BFA;
+                                clicked => { root.theme-id = 4; root.select-theme(4); }
+                            }
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Emerald Carbon";
+                                active: root.theme-id == 5;
+                                bg-top: #102B24; bg-bot: #07120F; accent: #34D399;
+                                clicked => { root.theme-id = 5; root.select-theme(5); }
+                            }
+                            ThemeTile {
+                                horizontal-stretch: 1;
+                                name: "Titanium Amber";
+                                active: root.theme-id == 6;
+                                bg-top: #2D2316; bg-bot: #110E0A; accent: #FBBF24;
+                                clicked => { root.theme-id = 6; root.select-theme(6); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 122px;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Corner Roundness"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                                Text { text: Math.round(root.corner-roundness) + "%"; font-family: "Consolas"; font-size: 12px; color: #7DD3FC; }
+                            }
+                            SSlider {
+                                value: root.corner-roundness;
+                                min-val: 50.0;
+                                max-val: 100.0;
+                                changed-val(v) => { root.corner-roundness = v; root.corner-roundness-changed(v); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Liquid Glass Tint"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                                Text { text: Math.round(root.glass-tint-opacity) + "%"; font-family: "Consolas"; font-size: 12px; color: #7DD3FC; }
+                            }
+                            SSlider {
+                                value: root.glass-tint-opacity;
+                                min-val: 15.0;
+                                max-val: 65.0;
+                                changed-val(v) => { root.glass-tint-opacity = v; root.glass-tint-changed(v); }
+                            }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 56px;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Fullscreen Auto-Hide"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Hide the pill during fullscreen games and videos (synced with Stats)"; font-size: 10.5px; color: #64748B; }
+                        }
+
+                        SToggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.fullscreen-auto-hide;
+                            toggled(v) => { root.fullscreen-auto-hide = v; root.fullscreen-auto-hide-toggled(v); }
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            // PAGE 1: Island & Pill
+            if root.active-page == 1 : VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: "Island & Pill";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #F8FAFC;
+                }
+
+                SettingCard {
+                    height: 92px;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "Mouse Wheel on Closed Pill"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Hover the small closed pill and scroll up/down to adjust Volume or Brightness without opening it"; font-size: 10.5px; color: #64748B; wrap: word-wrap; }
+                        }
+
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 9px;
+                            background: #0A0B10;
+                            border-width: 1px;
+                            border-color: #FFFFFF14;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 3px;
+                                SegBtn { label: "Off"; active: root.pill-scroll-mode == 0; clicked => { root.pill-scroll-mode = 0; root.pill-scroll-mode-changed(0); } }
+                                SegBtn { label: "Volume"; active: root.pill-scroll-mode == 1; clicked => { root.pill-scroll-mode = 1; root.pill-scroll-mode-changed(1); } }
+                                SegBtn { label: "Brightness"; active: root.pill-scroll-mode == 2; clicked => { root.pill-scroll-mode = 2; root.pill-scroll-mode-changed(2); } }
+                            }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 58px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Show Media Art on Collapsed Pill"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Display mini album artwork while music plays"; font-size: 10.5px; color: #64748B; }
+                        }
+                        SToggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.pill-media-art;
+                            toggled(v) => { root.pill-media-art = v; root.pill-media-art-toggled(v); }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 58px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Charging Ramp Animation"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Animate battery sweep banner when plugging in power"; font-size: 10.5px; color: #64748B; }
+                        }
+                        SToggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.charging-animation;
+                            toggled(v) => { root.charging-animation = v; root.charging-animation-toggled(v); }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 60px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Reset Pill Position"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Re-center the notch at top-center of your primary monitor"; font-size: 10.5px; color: #64748B; }
+                        }
+                        Rectangle {
+                            width: 112px;
+                            height: 32px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: rpos-ta.has-hover ? #FFFFFF1F : #FFFFFF12;
+                            border-width: 1px;
+                            border-color: #FFFFFF22;
+                            rpos-ta := TouchArea { mouse-cursor: pointer; clicked => { root.reset-pill-position(); } }
+                            Text { text: "Reset Position"; font-size: 11.5px; font-weight: 600; color: #F1F5F9; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            // PAGE 2: Taskbar & Tweaks
+            if root.active-page == 2 : VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: "Taskbar & Tweaks";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #F8FAFC;
+                }
+
+                SettingCard {
+                    height: 62px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Auto-Hide Taskbar When Maximized"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Toggle native Windows auto-hide only while a window is maximized (restores on quit)"; font-size: 10.5px; color: #64748B; }
+                        }
+                        SToggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.taskbar-autohide-max;
+                            toggled(v) => { root.taskbar-autohide-max = v; root.taskbar-autohide-max-toggled(v); }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 112px;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: "Classic Windows 11 Right-Click Menu"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                                Text { text: "Restore full context menu via HKCU CLSID key (click Restart Explorer to apply)"; font-size: 10.5px; color: #64748B; }
+                            }
+                            Rectangle {
+                                width: 108px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 7px;
+                                background: rexp-ta.has-hover ? #FFFFFF1F : #FFFFFF12;
+                                border-width: 1px;
+                                border-color: #FFFFFF22;
+                                rexp-ta := TouchArea { mouse-cursor: pointer; clicked => { root.restart-explorer(); } }
+                                Text { text: "Restart Explorer"; font-size: 10.5px; font-weight: 600; color: #F1F5F9; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            SToggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.classic-context-menu;
+                                toggled(v) => { root.classic-context-menu = v; root.classic-menu-toggled(v); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #FFFFFF0D; }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: "Start with Windows"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                                Text { text: "Launch notchrs automatically when signing in (synced with tray)"; font-size: 10.5px; color: #64748B; }
+                            }
+                            SToggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.start-with-windows;
+                                toggled(v) => { root.start-with-windows = v; root.start-with-windows-toggled(v); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            // PAGE 3: Widgets
+            if root.active-page == 3 : VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: "Widgets";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #F8FAFC;
+                }
+
+                SettingCard {
+                    height: 140px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Weather Location"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text {
+                                text: root.weather-current-city != "" ? "Current: " + root.weather-current-city : "Auto-detecting...";
+                                font-size: 11px;
+                                color: #7DD3FC;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 8px;
+                                background: #0A0B10;
+                                border-width: 1px;
+                                border-color: city-input.has-focus ? #38BDF8AA : #FFFFFF20;
+
+                                city-input := TextInput {
+                                    x: 10px;
+                                    y: 0px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text <=> root.weather-city-input;
+                                    font-size: 12.5px;
+                                    color: #F8FAFC;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    accepted => { root.weather-set-city(root.weather-city-input); }
+                                }
+
+                                if root.weather-city-input == "" : Text {
+                                    x: 10px;
+                                    y: 0px;
+                                    height: parent.height;
+                                    text: "Enter city name (e.g. London, Tokyo)...";
+                                    font-size: 12px;
+                                    color: #475569;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 82px;
+                                height: 34px;
+                                border-radius: 8px;
+                                background: setc-ta.has-hover ? #38BDF844 : #38BDF82C;
+                                border-width: 1px;
+                                border-color: #7DD3FC80;
+                                setc-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.weather-set-city(root.weather-city-input); }
+                                }
+                                Text { text: "Set City"; font-size: 11.5px; font-weight: 600; color: #E0F2FE; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+
+                            Rectangle {
+                                width: 96px;
+                                height: 34px;
+                                border-radius: 8px;
+                                background: autodet-ta.has-hover ? #FFFFFF1F : #FFFFFF12;
+                                border-width: 1px;
+                                border-color: #FFFFFF22;
+                                autodet-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.weather-auto-detect(); }
+                                }
+                                Text { text: "Auto-Detect"; font-size: 11.5px; font-weight: 600; color: #E2E8F0; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+
+                        Text {
+                            text: root.weather-status-msg != "" ? root.weather-status-msg : "Uses Open-Meteo Geocoding via WinHTTP. Auto-Detect falls back to IP-Geo.";
+                            font-size: 10.5px;
+                            color: root.weather-status-msg != "" ? #34D399 : #64748B;
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 82px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        Text { text: "Temperature Unit"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 8px;
+                            background: #0A0B10;
+                            border-width: 1px;
+                            border-color: #FFFFFF14;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 3px;
+                                SegBtn { label: "°C (Celsius)"; active: !root.weather-is-fahrenheit; clicked => { root.weather-is-fahrenheit = false; root.weather-unit-changed(false); } }
+                                SegBtn { label: "°F (Fahrenheit)"; active: root.weather-is-fahrenheit; clicked => { root.weather-is-fahrenheit = true; root.weather-unit-changed(true); } }
+                            }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 60px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Show Notifications Widget"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "Privacy toggle to hide notification previews on Home"; font-size: 10.5px; color: #64748B; }
+                        }
+                        SToggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.show-notifications;
+                            toggled(v) => { root.show-notifications = v; root.show-notifications-toggled(v); }
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            // PAGE 4: About
+            if root.active-page == 4 : VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: "About";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #F8FAFC;
+                }
+
+                SettingCard {
+                    height: 112px;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 8px;
+                        Text { text: "notchrs Dynamic Island"; font-size: 15px; font-weight: 700; color: #F8FAFC; }
+                        Text {
+                            text: "Built in Rust + Slint + native Win32 APIs. Zero DLL injection, zero global keyboard/mouse hooks, zero idle overhead when this Settings window is closed.";
+                            font-size: 11.5px;
+                            color: #94A3B8;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 58px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: space-between;
+                        Text { text: "Notch RAM (Private WS)"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; vertical-alignment: center; }
+                        Text { text: root.notch-ram-text; font-family: "Consolas"; font-size: 13px; font-weight: 700; color: #34D399; vertical-alignment: center; }
+                    }
+                }
+
+                SettingCard {
+                    height: 58px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: "GitHub Repository"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text { text: "github.com/Gilpendrago/Notchrs"; font-size: 11px; color: #7DD3FC; }
+                        }
+                        Rectangle {
+                            width: 108px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: gh-ta.has-hover ? #38BDF840 : #38BDF824;
+                            border-width: 1px;
+                            border-color: #7DD3FC66;
+                            gh-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-github(); } }
+                            Text { text: "Open GitHub"; font-size: 11.5px; font-weight: 600; color: #E0F2FE; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    alignment: end;
+                    Rectangle {
+                        width: 126px;
+                        height: 34px;
+                        border-radius: 8px;
+                        background: quit-ta.has-hover ? #EF444444 : #EF444428;
+                        border-width: 1px;
+                        border-color: #F8717188;
+                        quit-ta := TouchArea { mouse-cursor: pointer; clicked => { root.request-quit(); } }
+                        Text { text: "Quit notchrs"; font-size: 12px; font-weight: 600; color: #FECACA; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+}

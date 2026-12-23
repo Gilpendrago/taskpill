@@ -15,6 +15,7 @@ pub struct TrayState {
     pub reset_position_id: MenuId,
     pub start_with_windows: CheckMenuItem,
     pub start_with_windows_id: MenuId,
+    pub settings_id: MenuId,
     pub quit_id: MenuId,
 }
 
@@ -36,7 +37,9 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
         win32::is_autostart_enabled(),
         None,
     );
-    let separator = PredefinedMenuItem::separator();
+    let sep1 = PredefinedMenuItem::separator();
+    let settings = MenuItem::new("Settings...", true, None);
+    let sep2 = PredefinedMenuItem::separator();
     let quit = MenuItem::new("Quit", true, None);
 
     let toggle_visibility_id = toggle_visibility.id().clone();
@@ -45,6 +48,7 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
     let fullscreen_auto_hide_id = fullscreen_auto_hide.id().clone();
     let reset_position_id = reset_position.id().clone();
     let start_with_windows_id = start_with_windows.id().clone();
+    let settings_id = settings.id().clone();
     let quit_id = quit.id().clone();
 
     menu.append(&toggle_visibility)?;
@@ -53,7 +57,9 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
     menu.append(&fullscreen_auto_hide)?;
     menu.append(&reset_position)?;
     menu.append(&start_with_windows)?;
-    menu.append(&separator)?;
+    menu.append(&sep1)?;
+    menu.append(&settings)?;
+    menu.append(&sep2)?;
     menu.append(&quit)?;
 
     let icon = generate_notch_icon(32, 32)?;
@@ -73,6 +79,7 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
         reset_position_id,
         start_with_windows,
         start_with_windows_id,
+        settings_id,
         quit_id,
     })
 }
