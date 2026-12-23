@@ -1487,7 +1487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fullscreen_auto_hide = Rc::new(Cell::new(config_state.borrow().fullscreen_auto_hide));
 
-    // Zero-injection Windows Taskbar auto-hide-when-maximized controller (0% CPU when OFF)
+    // Windows Taskbar controller: TranslucentTB XAML Diagnostics TAP + auto-hide-when-maximized (0% CPU when Default & OFF)
     let taskbar_ctrl = Rc::new(RefCell::new(taskbar::TaskbarController::new()));
     let taskbar_timer = Rc::new(Timer::default());
     let read_taskbar_settings = {
@@ -1496,6 +1496,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cfg = config_state.borrow();
             taskbar::TaskbarSettings {
                 autohide_maximized: cfg.taskbar_autohide_max,
+                style: taskbar::TaskbarStyle::from_slug(&cfg.taskbar_style),
+                opacity_pct: cfg.taskbar_opacity,
+                dynamic_maximized: cfg.taskbar_dynamic_maximized,
             }
         })
     };
@@ -2483,7 +2486,6 @@ fn end_active_drag(
                     region_mode.set(win32::HitRegionMode::CompactPill);
                     win32::force_exclude_from_capture(app.window(), app.get_is_glass_theme());
                     sync_glass_engine(&app, false, true);
-                    taskbar::reset_taskbar_accent_to_default();
                     sync_taskbar_state(true);
                 } else {
                     return;

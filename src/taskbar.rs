@@ -1,33 +1,98 @@
 use core::ffi::c_void;
 use core::mem::{size_of, transmute, zeroed};
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    OpenFileMappingW, PAGE_READWRITE,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
     RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent,
 };
 use windows_sys::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetDesktopWindow,
-    GetShellWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW,
+    GetShellWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    IsZoomed, WS_EX_TOOLWINDOW,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const INVALID_HANDLE: HANDLE = (-1isize) as HANDLE;
+const EVENT_MODIFY_STATE_ACCESS: u32 = 0x0002;
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+const ACCENT_FLAG_ENABLE_FULL_GLASS: u32 = 2;
+const CLEAR_GRADIENT_COLOR: u32 = 0x0100_0000;
+
+// Shared state constants (must match crates/tb-tap/src/lib.rs byte-for-byte)
+const STATE_MAGIC: u32 = 0x4E54_4231; // "NTB1"
+const STATE_VERSION: u32 = 1;
+const MODE_DEFAULT: u32 = 0;
+const MODE_CLEAR: u32 = 1;
+const MODE_BLUR: u32 = 2;
+const MODE_ACRYLIC: u32 = 3;
+const STATE_MAP_NAME: &str = "Local\\notchrs_tb_tap_state";
+const STATE_EVENT_NAME: &str = "Local\\notchrs_tb_tap_event";
+const TAP_DLL_FILENAME: &str = "notchrs_tb_tap.dll";
+
+#[repr(C)]
+struct SharedTbState {
+    magic: AtomicU32,
+    version: AtomicU32,
+    mode: AtomicU32,
+    generation: AtomicU32,
+    host_pid: AtomicU32,
+    explorer_pid: AtomicU32,
+    tap_alive: AtomicU32,
+    matched_count: AtomicU32,
+    applied_mode: AtomicU32,
+    last_hr: AtomicI32,
+    reserved: [u32; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// {7A4C9E21-5B38-4F62-9D14-2E8C6B0F3A71}
+const CLSID_NOTCHRS_TB_TAP: Guid = Guid {
+    data1: 0x7A4C_9E21,
+    data2: 0x5B38,
+    data3: 0x4F62,
+    data4: [0x9D, 0x14, 0x2E, 0x8C, 0x6B, 0x0F, 0x3A, 0x71],
+};
+
+// On x64 Windows MSVC ABI, 16-byte CLSID passed by value is passed via hidden pointer.
+type InitializeXamlDiagnosticsExFn =
+    unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, *const Guid, *const u16) -> i32;
 
 #[repr(C)]
 struct AccentPolicy {
@@ -60,16 +125,280 @@ fn set_wca_fn() -> Option<SetWindowCompositionAttributeFn> {
     })
 }
 
+fn init_xaml_diag_fn() -> Option<InitializeXamlDiagnosticsExFn> {
+    static FN_CELL: OnceLock<Option<InitializeXamlDiagnosticsExFn>> = OnceLock::new();
+    *FN_CELL.get_or_init(|| unsafe {
+        let dll = to_wide_null("Windows.UI.Xaml.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"InitializeXamlDiagnosticsEx".as_ptr().cast())?;
+        Some(transmute::<_, InitializeXamlDiagnosticsExFn>(proc))
+    })
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
 /// Lock-free global restore state so `std::panic::set_hook` and shutdown can ALWAYS
-/// safely restore the taskbar's original auto-hide state even if a mutex elsewhere is poisoned.
+/// safely restore the taskbar's original auto-hide state and XAML opacity even if a mutex elsewhere is poisoned.
 static AUTOHIDE_CAPTURED: AtomicBool = AtomicBool::new(false);
 static ORIG_AUTOHIDE_BITS: AtomicU8 = AtomicU8::new(0);
 static LAST_APPLIED_AUTOHIDE: AtomicU8 = AtomicU8::new(0); // 0=unknown, 1=off, 2=on
 static NOTCH_HWND_CACHE: AtomicIsize = AtomicIsize::new(0);
+
+static IPC_MAP_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static IPC_STATE_VIEW: AtomicPtr<SharedTbState> = AtomicPtr::new(null_mut());
+static IPC_EVENT_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+static INJECT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static INJECTED_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
+static INJECT_FAILED_PID: AtomicU32 = AtomicU32::new(0);
+static INJECT_ATTEMPTS_FOR_PID: AtomicU32 = AtomicU32::new(0);
+static LAST_STATUS_NOTE: Mutex<String> = Mutex::new(String::new());
+
+fn set_status_note(msg: impl Into<String>) {
+    let mut guard = LAST_STATUS_NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = msg.into();
+}
+
+pub fn last_status_note() -> String {
+    let guard = LAST_STATUS_NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
+        return guard.clone();
+    }
+    let (alive, _, matched, applied, last_hr) = read_tap_telemetry();
+    if alive {
+        if last_hr < 0 {
+            format!("TAP active ({matched} elements, last HR 0x{:08X})", last_hr as u32)
+        } else if applied == MODE_DEFAULT {
+            format!("TAP ready ({matched} taskbar elements tracked)")
+        } else {
+            format!("TAP active — {matched} taskbar elements transparent")
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn ensure_ipc_open() -> Option<*mut SharedTbState> {
+    let existing = IPC_STATE_VIEW.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return Some(existing);
+    }
+    unsafe {
+        let map_name = to_wide_null(STATE_MAP_NAME);
+        let mut hmap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, map_name.as_ptr());
+        if hmap.is_null() {
+            hmap = CreateFileMappingW(
+                INVALID_HANDLE,
+                null(),
+                PAGE_READWRITE,
+                0,
+                size_of::<SharedTbState>() as u32,
+                map_name.as_ptr(),
+            );
+        }
+        if hmap.is_null() {
+            return None;
+        }
+        let view_addr: MEMORY_MAPPED_VIEW_ADDRESS =
+            MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<SharedTbState>());
+        let view = view_addr.Value.cast::<SharedTbState>();
+        if view.is_null() {
+            CloseHandle(hmap);
+            return None;
+        }
+        if IPC_STATE_VIEW
+            .compare_exchange(null_mut(), view, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            IPC_MAP_HANDLE.store(hmap, Ordering::Release);
+            if (*view).magic.load(Ordering::Acquire) != STATE_MAGIC {
+                (*view).magic.store(STATE_MAGIC, Ordering::Release);
+                (*view).version.store(STATE_VERSION, Ordering::Release);
+                (*view).mode.store(MODE_DEFAULT, Ordering::Release);
+                (*view).applied_mode.store(MODE_DEFAULT, Ordering::Release);
+            }
+            (*view).host_pid.store(GetCurrentProcessId(), Ordering::Release);
+        } else {
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(view_addr);
+            CloseHandle(hmap);
+        }
+
+        if IPC_EVENT_HANDLE.load(Ordering::Acquire).is_null() {
+            let ev_name = to_wide_null(STATE_EVENT_NAME);
+            let mut hev = OpenEventW(
+                EVENT_MODIFY_STATE_ACCESS | SYNCHRONIZE_ACCESS,
+                0,
+                ev_name.as_ptr(),
+            );
+            if hev.is_null() {
+                hev = CreateEventW(null(), 0, 0, ev_name.as_ptr());
+            }
+            if !hev.is_null() {
+                if IPC_EVENT_HANDLE
+                    .compare_exchange(null_mut(), hev, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    CloseHandle(hev);
+                }
+            }
+        }
+    }
+    let ptr = IPC_STATE_VIEW.load(Ordering::Acquire);
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+fn write_tap_mode(mode: u32) {
+    let Some(view) = ensure_ipc_open() else {
+        return;
+    };
+    unsafe {
+        (*view).magic.store(STATE_MAGIC, Ordering::Release);
+        (*view).version.store(STATE_VERSION, Ordering::Release);
+        (*view).host_pid.store(GetCurrentProcessId(), Ordering::Release);
+        (*view).mode.store(mode, Ordering::Release);
+        (*view).generation.fetch_add(1, Ordering::AcqRel);
+        let ev = IPC_EVENT_HANDLE.load(Ordering::Acquire);
+        if !ev.is_null() {
+            let _ = SetEvent(ev);
+        }
+    }
+}
+
+/// Returns `(tap_alive, explorer_pid, matched_count, applied_mode, last_hr)`.
+pub fn read_tap_telemetry() -> (bool, u32, u32, u32, i32) {
+    let view = IPC_STATE_VIEW.load(Ordering::Acquire);
+    if view.is_null() {
+        return (false, 0, 0, MODE_DEFAULT, 0);
+    }
+    unsafe {
+        (
+            (*view).tap_alive.load(Ordering::Acquire) != 0,
+            (*view).explorer_pid.load(Ordering::Acquire),
+            (*view).matched_count.load(Ordering::Acquire),
+            (*view).applied_mode.load(Ordering::Acquire),
+            (*view).last_hr.load(Ordering::Acquire),
+        )
+    }
+}
+
+fn tap_dll_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    Some(dir.join(TAP_DLL_FILENAME))
+}
+
+fn get_primary_explorer_pid() -> Option<u32> {
+    let primary_class = to_wide_null("Shell_TrayWnd");
+    unsafe {
+        let hwnd = FindWindowW(primary_class.as_ptr(), null());
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 { None } else { Some(pid) }
+    }
+}
+
+fn is_retryable_diag_hr(hr: i32) -> bool {
+    matches!(
+        hr as u32,
+        0x8007_00B7 // ERROR_ALREADY_EXISTS
+            | 0x8007_0005 // E_ACCESSDENIED
+            | 0x8000_4005 // E_FAIL
+            | 0x8007_0580 // ERROR_INVALID_INDEX
+    )
+}
+
+fn spawn_tap_injection(explorer_pid: u32, desired_mode: u32, opacity_pct: f32) {
+    if INJECT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(dll_path) = tap_dll_path() else {
+        INJECT_IN_FLIGHT.store(false, Ordering::Release);
+        set_status_note("Unable to resolve notchrs executable directory.");
+        apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
+        return;
+    };
+    if !dll_path.is_file() {
+        INJECT_IN_FLIGHT.store(false, Ordering::Release);
+        INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
+        set_status_note("notchrs_tb_tap.dll not found next to notchrs.exe.");
+        apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
+        return;
+    }
+    let Some(init_fn) = init_xaml_diag_fn() else {
+        INJECT_IN_FLIGHT.store(false, Ordering::Release);
+        INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
+        set_status_note("InitializeXamlDiagnosticsEx unavailable in Windows.UI.Xaml.dll.");
+        apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
+        return;
+    };
+
+    // Ensure shared state already carries our mode + PID before SetSite runs inside explorer.exe
+    write_tap_mode(desired_mode);
+    set_status_note("Attaching XAML taskbar hook...");
+
+    let dll_str = dll_path.to_string_lossy().into_owned();
+    std::thread::spawn(move || {
+        let dll_wide = to_wide_null(&dll_str);
+        let empty_wide = to_wide_null("");
+        let clsid = CLSID_NOTCHRS_TB_TAP;
+
+        let mut final_hr: i32 = -1;
+        for idx in 1..=8u32 {
+            let endpoint = format!("VisualDiagConnection{idx}");
+            let endpoint_wide = to_wide_null(&endpoint);
+            let hr = unsafe {
+                init_fn(
+                    endpoint_wide.as_ptr(),
+                    explorer_pid,
+                    empty_wide.as_ptr(),
+                    dll_wide.as_ptr(),
+                    &clsid,
+                    empty_wide.as_ptr(),
+                )
+            };
+            final_hr = hr;
+            if hr >= 0 {
+                break;
+            }
+            if !is_retryable_diag_hr(hr) {
+                break;
+            }
+        }
+
+        if final_hr >= 0 {
+            INJECTED_EXPLORER_PID.store(explorer_pid, Ordering::Release);
+            INJECT_FAILED_PID.store(0, Ordering::Release);
+            INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+            set_status_note("");
+            // Re-signal so TAP definitely sees the latest mode once its monitor thread starts
+            let cur_mode = IPC_STATE_VIEW.load(Ordering::Acquire);
+            if !cur_mode.is_null() {
+                let m = unsafe { (*cur_mode).mode.load(Ordering::Acquire) };
+                write_tap_mode(m);
+            }
+        } else {
+            let attempts = INJECT_ATTEMPTS_FOR_PID.fetch_add(1, Ordering::AcqRel) + 1;
+            if attempts >= 4 {
+                INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
+            }
+            set_status_note(format!(
+                "XAML Diagnostics attach failed (0x{:08X}). Taskbar left native.",
+                final_hr as u32
+            ));
+            apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
+        }
+
+        INJECT_IN_FLIGHT.store(false, Ordering::Release);
+    });
+}
 
 pub fn set_notch_hwnd(hwnd: isize) {
     NOTCH_HWND_CACHE.store(hwnd, Ordering::Release);
@@ -100,17 +429,46 @@ fn collect_taskbar_hwnds() -> Vec<HWND> {
     list
 }
 
-/// Leaves `Shell_TrayWnd` and secondary taskbars cleanly at native Windows 11 styling
-/// (`ACCENT_DISABLED`). Called only on startup/exit so any prior accent override is cleared.
-pub fn reset_taskbar_accent_to_default() {
+fn acrylic_gradient_color(opacity_pct: f32) -> u32 {
+    let clamped = if opacity_pct.is_finite() {
+        opacity_pct.clamp(0.0, 100.0)
+    } else {
+        55.0
+    };
+    let alpha = ((clamped / 100.0) * 255.0).round().clamp(1.0, 255.0) as u32;
+    // ABGR dark obsidian tint (#121216) scaled by user opacity
+    (alpha << 24) | 0x0016_1212
+}
+
+fn apply_taskbar_accent(style: TaskbarStyle, opacity_pct: f32) {
     let Some(f) = set_wca_fn() else {
         return;
     };
-    let policy = AccentPolicy {
-        accent_state: ACCENT_DISABLED,
-        accent_flags: 0,
-        gradient_color: 0,
-        animation_id: 0,
+    let policy = match style {
+        TaskbarStyle::Default => AccentPolicy {
+            accent_state: ACCENT_DISABLED,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        },
+        TaskbarStyle::Clear => AccentPolicy {
+            accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            accent_flags: ACCENT_FLAG_ENABLE_FULL_GLASS,
+            gradient_color: CLEAR_GRADIENT_COLOR,
+            animation_id: 0,
+        },
+        TaskbarStyle::Blur => AccentPolicy {
+            accent_state: ACCENT_ENABLE_BLURBEHIND,
+            accent_flags: ACCENT_FLAG_ENABLE_FULL_GLASS,
+            gradient_color: CLEAR_GRADIENT_COLOR,
+            animation_id: 0,
+        },
+        TaskbarStyle::Acrylic => AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            accent_flags: ACCENT_FLAG_ENABLE_FULL_GLASS,
+            gradient_color: acrylic_gradient_color(opacity_pct),
+            animation_id: 0,
+        },
     };
     for hwnd in collect_taskbar_hwnds() {
         let mut data = WindowCompositionAttribData {
@@ -122,6 +480,12 @@ pub fn reset_taskbar_accent_to_default() {
             let _ = f(hwnd, &mut data);
         }
     }
+}
+
+/// Leaves `Shell_TrayWnd` and secondary taskbars cleanly at native Windows 11 styling
+/// (`ACCENT_DISABLED`). Called only on startup/exit so any prior accent override is cleared.
+pub fn reset_taskbar_accent_to_default() {
+    apply_taskbar_accent(TaskbarStyle::Default, 55.0);
 }
 
 fn get_appbar_state() -> Option<usize> {
@@ -259,54 +623,208 @@ pub fn is_any_window_maximized_on_primary() -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum TaskbarStyle {
+    #[default]
+    Default = 0,
+    Clear = 1,
+    Blur = 2,
+    Acrylic = 3,
+}
+
+impl TaskbarStyle {
+    pub fn from_slug(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("clear") {
+            Self::Clear
+        } else if s.eq_ignore_ascii_case("blur") {
+            Self::Blur
+        } else if s.eq_ignore_ascii_case("acrylic") {
+            Self::Acrylic
+        } else {
+            Self::Default
+        }
+    }
+
+    pub fn as_mode(self) -> u32 {
+        match self {
+            Self::Default => MODE_DEFAULT,
+            Self::Clear => MODE_CLEAR,
+            Self::Blur => MODE_BLUR,
+            Self::Acrylic => MODE_ACRYLIC,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaskbarSettings {
     pub autohide_maximized: bool,
+    pub style: TaskbarStyle,
+    pub opacity_pct: f32,
+    pub dynamic_maximized: bool,
+}
+
+impl Default for TaskbarSettings {
+    fn default() -> Self {
+        Self {
+            autohide_maximized: false,
+            style: TaskbarStyle::Default,
+            opacity_pct: 55.0,
+            dynamic_maximized: true,
+        }
+    }
+}
+
+fn resolve_effective_style(settings: &TaskbarSettings, is_max: bool) -> TaskbarStyle {
+    match settings.style {
+        TaskbarStyle::Default => TaskbarStyle::Default,
+        base if settings.dynamic_maximized && is_max => match base {
+            TaskbarStyle::Clear | TaskbarStyle::Blur => TaskbarStyle::Acrylic,
+            other => other,
+        },
+        base => base,
+    }
 }
 
 pub struct TaskbarController {
     last_maximized: Option<bool>,
+    last_effective_style: Option<TaskbarStyle>,
+    last_opacity_bits: u32,
+    last_inject_attempt: Option<Instant>,
 }
 
 impl TaskbarController {
     pub fn new() -> Self {
         Self {
             last_maximized: None,
+            last_effective_style: None,
+            last_opacity_bits: 55.0_f32.to_bits(),
+            last_inject_attempt: None,
         }
     }
 
     /// Evaluates whether the taskbar monitor timer needs to run.
-    /// Returns `false` (0% CPU) when `autohide_maximized` is OFF.
+    /// Returns `false` (0% CPU) when auto-hide is OFF and style is `Default`.
     pub fn is_active(settings: &TaskbarSettings) -> bool {
-        settings.autohide_maximized
+        settings.autohide_maximized || settings.style != TaskbarStyle::Default
     }
 
-    /// Called on settings change, resume/unlock, or every ~250ms strictly while active.
+    /// Clears retry backoff so a fresh user selection in Settings re-tries attach if needed.
+    pub fn reset_inject_backoff(&mut self) {
+        INJECT_FAILED_PID.store(0, Ordering::Release);
+        INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+        self.last_inject_attempt = None;
+    }
+
+    /// Called on settings change, resume/unlock, display change, or every ~250ms strictly while active.
     pub fn tick(&mut self, settings: &TaskbarSettings, force_reapply: bool) {
+        let need_max_check = settings.autohide_maximized
+            || (settings.style != TaskbarStyle::Default && settings.dynamic_maximized);
+        let is_max = if need_max_check {
+            is_any_window_maximized_on_primary()
+        } else {
+            false
+        };
+
+        // 1) Auto-hide taskbar when maximized
         if !settings.autohide_maximized {
             if AUTOHIDE_CAPTURED.load(Ordering::Acquire) {
                 restore_autohide_if_captured();
             }
             self.last_maximized = None;
+        } else {
+            ensure_autohide_captured();
+            if force_reapply || self.last_maximized != Some(is_max) {
+                set_appbar_autohide(is_max);
+            }
+            self.last_maximized = Some(is_max);
+        }
+
+        // 2) TranslucentTB XAML Diagnostics TAP + SetWindowCompositionAttribute
+        let eff_style = resolve_effective_style(settings, is_max);
+        let opacity_bits = settings.opacity_pct.to_bits();
+        let style_changed = force_reapply
+            || self.last_effective_style != Some(eff_style)
+            || self.last_opacity_bits != opacity_bits;
+
+        if settings.style == TaskbarStyle::Default {
+            if !IPC_STATE_VIEW.load(Ordering::Acquire).is_null() {
+                write_tap_mode(MODE_DEFAULT);
+            }
+            if style_changed {
+                apply_taskbar_accent(TaskbarStyle::Default, settings.opacity_pct);
+                set_status_note("");
+            }
+            self.last_effective_style = Some(TaskbarStyle::Default);
+            self.last_opacity_bits = opacity_bits;
             return;
         }
 
-        ensure_autohide_captured();
-        let is_max = is_any_window_maximized_on_primary();
-        if force_reapply || self.last_maximized != Some(is_max) {
-            set_appbar_autohide(is_max);
+        if force_reapply {
+            self.reset_inject_backoff();
         }
-        self.last_maximized = Some(is_max);
+
+        let Some(explorer_pid) = get_primary_explorer_pid() else {
+            return;
+        };
+
+        let (tap_alive, tap_exp_pid, _, _, _) = read_tap_telemetry();
+        let explorer_changed = INJECTED_EXPLORER_PID.load(Ordering::Acquire) != explorer_pid
+            || (tap_alive && tap_exp_pid != 0 && tap_exp_pid != explorer_pid);
+
+        if explorer_changed {
+            // Explorer restarted: clear old state and prepare fresh injection
+            INJECTED_EXPLORER_PID.store(0, Ordering::Release);
+            INJECT_FAILED_PID.store(0, Ordering::Release);
+            INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+        }
+
+        let need_inject = !tap_alive || explorer_changed;
+        if need_inject {
+            let failed_for_this_pid = INJECT_FAILED_PID.load(Ordering::Acquire) == explorer_pid;
+            let cooldown_elapsed = self
+                .last_inject_attempt
+                .map(|t| t.elapsed() >= Duration::from_millis(2000))
+                .unwrap_or(true);
+            if !failed_for_this_pid && !INJECT_IN_FLIGHT.load(Ordering::Acquire) && cooldown_elapsed {
+                self.last_inject_attempt = Some(Instant::now());
+                spawn_tap_injection(explorer_pid, eff_style.as_mode(), settings.opacity_pct);
+            }
+            // Apply accent only once TAP is alive or attaching; if attach hard-failed, leave taskbar native.
+            if !failed_for_this_pid && style_changed {
+                apply_taskbar_accent(eff_style, settings.opacity_pct);
+            }
+        } else if style_changed {
+            write_tap_mode(eff_style.as_mode());
+            apply_taskbar_accent(eff_style, settings.opacity_pct);
+        }
+
+        self.last_effective_style = Some(eff_style);
+        self.last_opacity_bits = opacity_bits;
     }
 
     pub fn restore_all(&mut self) {
         self.last_maximized = None;
+        self.last_effective_style = None;
         emergency_restore();
+        // Give the in-process TAP DLL a brief moment to apply Opacity = 1.0 cleanly before exit
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(120) {
+            let (alive, _, _, applied, _) = read_tap_telemetry();
+            if !alive || applied == MODE_DEFAULT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 /// Panic-safe & shutdown-safe lock-free taskbar restore.
-/// Clears any stale accent override and restores the original `SHAppBarMessage` auto-hide state.
+/// Signals the TAP DLL to restore XAML `Opacity = 1.0`, clears `SetWindowCompositionAttribute`,
+/// and restores the original `SHAppBarMessage` auto-hide state.
 pub fn emergency_restore() {
+    if !IPC_STATE_VIEW.load(Ordering::Acquire).is_null() {
+        write_tap_mode(MODE_DEFAULT);
+    }
     restore_autohide_if_captured();
     reset_taskbar_accent_to_default();
 }

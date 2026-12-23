@@ -95,6 +95,54 @@ impl SettingsWindowController {
         {
             let cfg_rc = self.config_state.clone();
             let cb = cbs.on_taskbar_changed.clone();
+            let win_weak = win.as_weak();
+            win.on_taskbar_style_changed(move |style_id| {
+                let slug = config::taskbar_id_to_style(style_id);
+                {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    cfg.taskbar_style = slug.to_string();
+                    config::save_config(&cfg);
+                }
+                cb();
+                if let Some(w) = win_weak.upgrade() {
+                    w.set_taskbar_status_msg(SharedString::from(taskbar::last_status_note()));
+                }
+                let win_weak_delayed = win_weak.clone();
+                Timer::single_shot(std::time::Duration::from_millis(350), move || {
+                    if let Some(w) = win_weak_delayed.upgrade() {
+                        w.set_taskbar_status_msg(SharedString::from(taskbar::last_status_note()));
+                    }
+                });
+            });
+        }
+        {
+            let cfg_rc = self.config_state.clone();
+            let cb = cbs.on_taskbar_changed.clone();
+            win.on_taskbar_opacity_changed(move |val| {
+                let clamped = val.clamp(0.0, 100.0);
+                {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    cfg.taskbar_opacity = clamped;
+                    config::save_config(&cfg);
+                }
+                cb();
+            });
+        }
+        {
+            let cfg_rc = self.config_state.clone();
+            let cb = cbs.on_taskbar_changed.clone();
+            win.on_taskbar_dynamic_maximized_toggled(move |v| {
+                {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    cfg.taskbar_dynamic_maximized = v;
+                    config::save_config(&cfg);
+                }
+                cb();
+            });
+        }
+        {
+            let cfg_rc = self.config_state.clone();
+            let cb = cbs.on_taskbar_changed.clone();
             win.on_taskbar_autohide_max_toggled(move |v| {
                 {
                     let mut cfg = cfg_rc.borrow_mut();
@@ -196,6 +244,9 @@ impl SettingsWindowController {
                     if let Some(ctrl) = ctrl_weak.upgrade() {
                         if let Some(w) = ctrl.handle.borrow().as_ref() {
                             w.set_notch_ram_text(format_ram_readout());
+                            w.set_taskbar_status_msg(SharedString::from(
+                                taskbar::last_status_note(),
+                            ));
                         }
                     }
                 });
@@ -247,6 +298,10 @@ impl SettingsWindowController {
         win.set_pill_scroll_mode(config::pill_scroll_mode_to_id(&cfg.pill_scroll_mode));
         win.set_pill_media_art(cfg.pill_media_art);
         win.set_charging_animation(cfg.charging_animation);
+        win.set_taskbar_style(config::taskbar_style_to_id(&cfg.taskbar_style));
+        win.set_taskbar_opacity(cfg.taskbar_opacity);
+        win.set_taskbar_dynamic_maximized(cfg.taskbar_dynamic_maximized);
+        win.set_taskbar_status_msg(SharedString::from(taskbar::last_status_note()));
         win.set_taskbar_autohide_max(cfg.taskbar_autohide_max);
         win.set_classic_context_menu(taskbar::is_classic_context_menu_enabled());
         win.set_start_with_windows(win32::is_autostart_enabled());

@@ -16,6 +16,9 @@ pub struct AppConfig {
     pub pill_media_art: bool,
     pub charging_animation: bool,
     pub taskbar_autohide_max: bool,
+    pub taskbar_style: String,
+    pub taskbar_opacity: f32,
+    pub taskbar_dynamic_maximized: bool,
     pub weather_unit: String,
     pub weather_custom_city: Option<String>,
     pub show_notifications: bool,
@@ -37,6 +40,9 @@ impl Default for AppConfig {
             pill_media_art: true,
             charging_animation: true,
             taskbar_autohide_max: false,
+            taskbar_style: "default".to_string(),
+            taskbar_opacity: 55.0,
+            taskbar_dynamic_maximized: true,
             weather_unit: "c".to_string(),
             weather_custom_city: None,
             show_notifications: true,
@@ -113,6 +119,36 @@ pub fn pill_scroll_id_to_mode(id: i32) -> &'static str {
     }
 }
 
+pub fn normalize_taskbar_style(style: &str) -> &'static str {
+    if style.eq_ignore_ascii_case("clear") {
+        "clear"
+    } else if style.eq_ignore_ascii_case("blur") {
+        "blur"
+    } else if style.eq_ignore_ascii_case("acrylic") {
+        "acrylic"
+    } else {
+        "default"
+    }
+}
+
+pub fn taskbar_style_to_id(style: &str) -> i32 {
+    match normalize_taskbar_style(style) {
+        "clear" => 1,
+        "blur" => 2,
+        "acrylic" => 3,
+        _ => 0,
+    }
+}
+
+pub fn taskbar_id_to_style(id: i32) -> &'static str {
+    match id {
+        1 => "clear",
+        2 => "blur",
+        3 => "acrylic",
+        _ => "default",
+    }
+}
+
 pub fn normalize_weather_unit(unit: &str) -> &'static str {
     if unit.eq_ignore_ascii_case("f") || unit.eq_ignore_ascii_case("fahrenheit") {
         "f"
@@ -163,6 +199,12 @@ impl AppConfig {
             32.0
         };
         self.pill_scroll_mode = normalize_pill_scroll_mode(&self.pill_scroll_mode).to_string();
+        self.taskbar_style = normalize_taskbar_style(&self.taskbar_style).to_string();
+        self.taskbar_opacity = if self.taskbar_opacity.is_finite() {
+            self.taskbar_opacity.clamp(0.0, 100.0)
+        } else {
+            55.0
+        };
         self.weather_unit = normalize_weather_unit(&self.weather_unit).to_string();
         if let Some(ref c) = self.weather_custom_city {
             let trimmed = c.trim();
@@ -223,6 +265,12 @@ fn save_config_to_path(path: &Path, cfg: &AppConfig) {
 pub fn serialize_config_json(cfg: &AppConfig) -> String {
     let theme = normalize_theme(&cfg.theme);
     let pill_scroll_mode = normalize_pill_scroll_mode(&cfg.pill_scroll_mode);
+    let taskbar_style = normalize_taskbar_style(&cfg.taskbar_style);
+    let taskbar_opacity = if cfg.taskbar_opacity.is_finite() {
+        cfg.taskbar_opacity.clamp(0.0, 100.0)
+    } else {
+        55.0
+    };
     let weather_unit = normalize_weather_unit(&cfg.weather_unit);
     let corner_roundness = if cfg.corner_roundness.is_finite() {
         cfg.corner_roundness.clamp(50.0, 100.0)
@@ -274,6 +322,9 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         \x20\x20\"pill_media_art\": {},\n\
         \x20\x20\"charging_animation\": {},\n\
         \x20\x20\"taskbar_autohide_max\": {},\n\
+        \x20\x20\"taskbar_style\": \"{taskbar_style}\",\n\
+        \x20\x20\"taskbar_opacity\": {taskbar_opacity:.1},\n\
+        \x20\x20\"taskbar_dynamic_maximized\": {},\n\
         \x20\x20\"weather_unit\": \"{weather_unit}\",\n\
         \x20\x20\"weather_custom_city\": {custom_city_str},\n\
         \x20\x20\"show_notifications\": {}\n\
@@ -282,6 +333,7 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         b(cfg.pill_media_art),
         b(cfg.charging_animation),
         b(cfg.taskbar_autohide_max),
+        b(cfg.taskbar_dynamic_maximized),
         b(cfg.show_notifications),
     )
 }
@@ -348,6 +400,17 @@ pub fn parse_config_json(input: &str) -> Option<AppConfig> {
             "pill_media_art" => cfg.pill_media_art = parser.parse_bool()?,
             "charging_animation" => cfg.charging_animation = parser.parse_bool()?,
             "taskbar_autohide_max" => cfg.taskbar_autohide_max = parser.parse_bool()?,
+            "taskbar_style" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.taskbar_style = s;
+                }
+            }
+            "taskbar_opacity" => {
+                if let Some(v) = parser.parse_opt_f64()? {
+                    cfg.taskbar_opacity = v as f32;
+                }
+            }
+            "taskbar_dynamic_maximized" => cfg.taskbar_dynamic_maximized = parser.parse_bool()?,
             "weather_unit" => {
                 if let Some(s) = parser.parse_opt_string()? {
                     cfg.weather_unit = s;
@@ -697,6 +760,9 @@ mod tests {
             pill_media_art: false,
             charging_animation: false,
             taskbar_autohide_max: true,
+            taskbar_style: "clear".to_string(),
+            taskbar_opacity: 62.0,
+            taskbar_dynamic_maximized: false,
             weather_unit: "f".to_string(),
             weather_custom_city: Some("Tokyo".to_string()),
             show_notifications: false,
@@ -722,6 +788,9 @@ mod tests {
         assert!(parsed.pill_media_art);
         assert!(parsed.charging_animation);
         assert!(!parsed.taskbar_autohide_max);
+        assert_eq!(parsed.taskbar_style, "default");
+        assert_eq!(parsed.taskbar_opacity, 55.0);
+        assert!(parsed.taskbar_dynamic_maximized);
         assert_eq!(parsed.weather_unit, "c");
         assert!(parsed.show_notifications);
     }
@@ -742,6 +811,9 @@ mod tests {
         assert_eq!(parsed.corner_roundness, 100.0);
         assert_eq!(parsed.glass_tint_opacity, 32.0);
         assert_eq!(parsed.pill_scroll_mode, "volume");
+        assert_eq!(parsed.taskbar_style, "default");
+        assert_eq!(parsed.taskbar_opacity, 55.0);
+        assert!(parsed.taskbar_dynamic_maximized);
         assert_eq!(parsed.weather_unit, "c");
         assert!(parsed.show_notifications);
     }

@@ -251,6 +251,10 @@ export component SettingsWindow inherits Window {
     in-out property <bool> charging-animation: true;
 
     // Taskbar & Tweaks
+    in-out property <int> taskbar-style: 0; // 0: Default, 1: Clear, 2: Blur, 3: Acrylic
+    in-out property <float> taskbar-opacity: 55.0;
+    in-out property <bool> taskbar-dynamic-maximized: true;
+    in-out property <string> taskbar-status-msg: "";
     in-out property <bool> taskbar-autohide-max: false;
     in-out property <bool> classic-context-menu: false;
     in-out property <bool> start-with-windows: false;
@@ -276,6 +280,9 @@ export component SettingsWindow inherits Window {
     callback charging-animation-toggled(bool);
     callback reset-pill-position();
 
+    callback taskbar-style-changed(int);
+    callback taskbar-opacity-changed(float);
+    callback taskbar-dynamic-maximized-toggled(bool);
     callback taskbar-autohide-max-toggled(bool);
     callback classic-menu-toggled(bool);
     callback restart-explorer();
@@ -680,8 +687,8 @@ export component SettingsWindow inherits Window {
 
             // PAGE 2: Taskbar & Tweaks
             if root.active-page == 2 : VerticalLayout {
-                padding: 24px;
-                spacing: 14px;
+                padding: 20px;
+                spacing: 10px;
 
                 Text {
                     text: "Taskbar & Tweaks";
@@ -691,7 +698,100 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 62px;
+                    height: 212px;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 9px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Transparent Taskbar (TranslucentTB Mode)";
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    color: #E2E8F0;
+                                }
+                            }
+                            Text {
+                                text: root.taskbar-status-msg != "" ? root.taskbar-status-msg : "Uses companion XAML Diagnostics TAP DLL (notchrs_tb_tap.dll) — restores cleanly on exit";
+                                font-size: 10px;
+                                color: root.taskbar-status-msg != "" ? #7DD3FC : #64748B;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 9px;
+                            background: #0A0B10;
+                            border-width: 1px;
+                            border-color: #FFFFFF14;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 3px;
+                                SegBtn { label: "Default"; active: root.taskbar-style == 0; clicked => { root.taskbar-style = 0; root.taskbar-style-changed(0); } }
+                                SegBtn { label: "Clear"; active: root.taskbar-style == 1; clicked => { root.taskbar-style = 1; root.taskbar-style-changed(1); } }
+                                SegBtn { label: "Blur"; active: root.taskbar-style == 2; clicked => { root.taskbar-style = 2; root.taskbar-style-changed(2); } }
+                                SegBtn { label: "Acrylic"; active: root.taskbar-style == 3; clicked => { root.taskbar-style = 3; root.taskbar-style-changed(3); } }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #FFFFFF0D; }
+
+                        VerticalLayout {
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Acrylic Tint Opacity";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: (root.taskbar-style == 3 || (root.taskbar-style != 0 && root.taskbar-dynamic-maximized)) ? #E2E8F0 : #64748B;
+                                }
+                                Text {
+                                    text: Math.round(root.taskbar-opacity) + "%";
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    color: (root.taskbar-style == 3 || (root.taskbar-style != 0 && root.taskbar-dynamic-maximized)) ? #7DD3FC : #475569;
+                                }
+                            }
+                            SSlider {
+                                value: root.taskbar-opacity;
+                                min-val: 0.0;
+                                max-val: 100.0;
+                                enabled: root.taskbar-style == 3 || (root.taskbar-style != 0 && root.taskbar-dynamic-maximized);
+                                changed-val(v) => { root.taskbar-opacity = v; root.taskbar-opacity-changed(v); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #FFFFFF0D; }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 1px;
+                                Text { text: "Dynamic on Maximized Window"; font-size: 12px; font-weight: 600; color: #E2E8F0; }
+                                Text { text: "Switches Clear / Blur to frosted Acrylic while a window is maximized"; font-size: 10px; color: #64748B; }
+                            }
+                            SToggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.taskbar-dynamic-maximized;
+                                enabled: root.taskbar-style == 1 || root.taskbar-style == 2;
+                                toggled(v) => { root.taskbar-dynamic-maximized = v; root.taskbar-dynamic-maximized-toggled(v); }
+                            }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 58px;
                     HorizontalLayout {
                         padding-left: 14px;
                         padding-right: 14px;
@@ -711,7 +811,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 112px;
+                    height: 106px;
                     VerticalLayout {
                         padding-left: 14px;
                         padding-right: 14px;
