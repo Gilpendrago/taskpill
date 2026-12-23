@@ -16,10 +16,10 @@ use crate::clipboard::ClipboardController;
 use crate::shelf::ShelfController;
 use crate::{AppWindow, win32};
 
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024; // 256 KB streaming buffer for uploads & downloads
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MB hard cap
-const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_UPLOAD_BYTES: u64 = 10u64 * 1024 * 1024 * 1024; // 10 GB hard cap
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(15); // per-chunk idle timeout
 const QR_TARGET_PX: usize = 160;
 const QR_QUIET_MODULES: usize = 4;
 
@@ -363,6 +363,7 @@ fn run_accept_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 let stop = stop_flag.clone();
                 let tok = token.clone();
                 let files = shared_files.clone();
@@ -870,7 +871,7 @@ fn handle_file_upload(stream: &mut TcpStream, req: &ParsedRequest, stop_flag: &A
             stream,
             "413 Payload Too Large",
             "text/plain; charset=utf-8",
-            b"File exceeds 100 MB limit",
+            b"File exceeds 10 GB limit",
         );
         return;
     }
@@ -1259,7 +1260,7 @@ mod tests {
         assert!(partial.ends_with("\r\n\r\n456789"));
 
         let too_big = send_req(
-            "POST /abc123def0123456/upload?name=big.bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000000\r\n\r\n",
+            "POST /abc123def0123456/upload?name=big.bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11811160064\r\n\r\n",
         );
         assert!(too_big.starts_with("HTTP/1.1 413 Payload Too Large"));
 
