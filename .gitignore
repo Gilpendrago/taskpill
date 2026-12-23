@@ -14,3 +14,5 @@ shelf.txt
 *.log
 *.tmp
 *.bak
+
+dist/
