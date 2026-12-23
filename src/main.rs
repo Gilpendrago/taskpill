@@ -1660,7 +1660,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fps_ctrl = Rc::new(RefCell::new(fps::FpsController::new()));
     let hotkey_mgr = Rc::new(RefCell::new(hotkeys::HotkeyManager::new()));
     let hud_auto_shown_for_fs = Rc::new(Cell::new(false));
-    let hud_fs_suppressed = Rc::new(Cell::new(false));
+    let hud_dismissed_fullscreen_pid: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
+    let last_active_fullscreen_pid: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
+    let last_dismissed_pid_check: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let fps_poll_timer = Rc::new(Timer::default());
     app.set_hud_enabled(config_state.borrow().hud_enabled);
 
@@ -2578,7 +2580,9 @@ fn end_active_drag(
         let hotkey_mgr = hotkey_mgr.clone();
         let game_hud_ctrl = game_hud_ctrl.clone();
         let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
-        let hud_fs_suppressed = hud_fs_suppressed.clone();
+        let hud_dismissed_fullscreen_pid = hud_dismissed_fullscreen_pid.clone();
+        let last_active_fullscreen_pid = last_active_fullscreen_pid.clone();
+        let last_dismissed_pid_check = last_dismissed_pid_check.clone();
         let set_hud_visible_state = set_hud_visible_state.clone();
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let fullscreen_auto_hide = fullscreen_auto_hide.clone();
@@ -2688,13 +2692,19 @@ fn end_active_drag(
                 }
             }
             if win32::take_hotkey_hud_dirty() {
-                let in_fs = win32::is_fullscreen_app_active(app.window());
+                let fs_pid = win32::foreground_fullscreen_pid(app.window());
+                let in_fs = fs_pid.is_some();
                 let next = !game_hud_ctrl.is_visible();
                 hud_auto_shown_for_fs.set(false);
-                if !next && in_fs {
-                    hud_fs_suppressed.set(true);
-                } else {
-                    hud_fs_suppressed.set(false);
+                if next {
+                    hud_dismissed_fullscreen_pid.set(None);
+                } else if let Some(pid) = fs_pid.or_else(|| last_active_fullscreen_pid.get()) {
+                    if win32::is_process_alive(pid) {
+                        hud_dismissed_fullscreen_pid.set(Some(pid));
+                        last_dismissed_pid_check.set(Some(Instant::now()));
+                    } else if last_active_fullscreen_pid.get() == Some(pid) {
+                        last_active_fullscreen_pid.set(None);
+                    }
                 }
                 {
                     let mut cfg = config_state.borrow_mut();
@@ -3178,7 +3188,9 @@ fn end_active_drag(
         let config_state = config_state.clone();
         let game_hud_ctrl = game_hud_ctrl.clone();
         let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
-        let hud_fs_suppressed = hud_fs_suppressed.clone();
+        let hud_dismissed_fullscreen_pid = hud_dismissed_fullscreen_pid.clone();
+        let last_active_fullscreen_pid = last_active_fullscreen_pid.clone();
+        let last_dismissed_pid_check = last_dismissed_pid_check.clone();
         let set_hud_visible_state = set_hud_visible_state.clone();
 
         fullscreen_poll_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
@@ -3189,17 +3201,50 @@ fn end_active_drag(
                 return;
             }
             let in_fs = win32::is_fullscreen_app_active(app.window());
+            let fs_pid = if in_fs {
+                win32::foreground_fullscreen_pid(app.window())
+            } else {
+                None
+            };
+            if let Some(pid) = fs_pid {
+                last_active_fullscreen_pid.set(Some(pid));
+            }
             game_hud_ctrl.set_in_fullscreen(in_fs);
 
-            // Auto-show / auto-hide Performance HUD for fullscreen apps without clobbering manual setting
+            // Auto-show / auto-hide Performance HUD for fullscreen apps with per-game PID dismissal memory
             if in_fs {
+                let dismissed = hud_dismissed_fullscreen_pid.get();
+                if let (Some(dpid), Some(cur_pid)) = (dismissed, fs_pid)
+                    && dpid != cur_pid
+                {
+                    // Different fullscreen game/app focused: clear stale dismissal
+                    hud_dismissed_fullscreen_pid.set(None);
+                }
+                let is_dismissed_for_current = matches!(
+                    (hud_dismissed_fullscreen_pid.get(), fs_pid),
+                    (Some(dpid), Some(cur_pid)) if dpid == cur_pid
+                );
                 let want_auto = config_state.borrow().hud_auto_show_fullscreen;
-                if want_auto && !game_hud_ctrl.is_visible() && !hud_fs_suppressed.get() {
+                if want_auto && !game_hud_ctrl.is_visible() && !is_dismissed_for_current {
                     hud_auto_shown_for_fs.set(true);
                     set_hud_visible_state(&app, true, true);
                 }
             } else {
-                hud_fs_suppressed.set(false);
+                // Only clear dismissed PID once the dismissed game process actually exits (~2s poll)
+                if let Some(dpid) = hud_dismissed_fullscreen_pid.get() {
+                    let should_check = last_dismissed_pid_check
+                        .get()
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                    if should_check {
+                        last_dismissed_pid_check.set(Some(Instant::now()));
+                        if !win32::is_process_alive(dpid) {
+                            hud_dismissed_fullscreen_pid.set(None);
+                            if last_active_fullscreen_pid.get() == Some(dpid) {
+                                last_active_fullscreen_pid.set(None);
+                            }
+                        }
+                    }
+                }
                 if hud_auto_shown_for_fs.replace(false) && !config_state.borrow().hud_enabled {
                     set_hud_visible_state(&app, false, false);
                 }
@@ -3854,20 +3899,28 @@ fn end_active_drag(
         let config_state = config_state.clone();
         let game_hud_ctrl = game_hud_ctrl.clone();
         let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
-        let hud_fs_suppressed = hud_fs_suppressed.clone();
+        let hud_dismissed_fullscreen_pid = hud_dismissed_fullscreen_pid.clone();
+        let last_active_fullscreen_pid = last_active_fullscreen_pid.clone();
+        let last_dismissed_pid_check = last_dismissed_pid_check.clone();
         let set_hud_visible_state = set_hud_visible_state.clone();
         let settings_ctrl = settings_ctrl.clone();
         app.on_toggle_game_hud(move || {
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            let in_fs = win32::is_fullscreen_app_active(app.window());
+            let fs_pid = win32::foreground_fullscreen_pid(app.window());
+            let in_fs = fs_pid.is_some();
             let next = !game_hud_ctrl.is_visible();
             hud_auto_shown_for_fs.set(false);
-            if !next && in_fs {
-                hud_fs_suppressed.set(true);
-            } else {
-                hud_fs_suppressed.set(false);
+            if next {
+                hud_dismissed_fullscreen_pid.set(None);
+            } else if let Some(pid) = fs_pid.or_else(|| last_active_fullscreen_pid.get()) {
+                if win32::is_process_alive(pid) {
+                    hud_dismissed_fullscreen_pid.set(Some(pid));
+                    last_dismissed_pid_check.set(Some(Instant::now()));
+                } else if last_active_fullscreen_pid.get() == Some(pid) {
+                    last_active_fullscreen_pid.set(None);
+                }
             }
             {
                 let mut cfg = config_state.borrow_mut();
@@ -4521,18 +4574,26 @@ fn end_active_drag(
                 let weak = app.as_weak();
                 let config_state = config_state.clone();
                 let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
-                let hud_fs_suppressed = hud_fs_suppressed.clone();
+                let hud_dismissed_fullscreen_pid = hud_dismissed_fullscreen_pid.clone();
+                let last_active_fullscreen_pid = last_active_fullscreen_pid.clone();
+                let last_dismissed_pid_check = last_dismissed_pid_check.clone();
                 let set_hud_visible_state = set_hud_visible_state.clone();
                 Rc::new(move |enabled| {
                     let Some(app) = weak.upgrade() else {
                         return;
                     };
-                    let in_fs = win32::is_fullscreen_app_active(app.window());
+                    let fs_pid = win32::foreground_fullscreen_pid(app.window());
+                    let in_fs = fs_pid.is_some();
                     hud_auto_shown_for_fs.set(false);
-                    if !enabled && in_fs {
-                        hud_fs_suppressed.set(true);
-                    } else {
-                        hud_fs_suppressed.set(false);
+                    if enabled {
+                        hud_dismissed_fullscreen_pid.set(None);
+                    } else if let Some(pid) = fs_pid.or_else(|| last_active_fullscreen_pid.get()) {
+                        if win32::is_process_alive(pid) {
+                            hud_dismissed_fullscreen_pid.set(Some(pid));
+                            last_dismissed_pid_check.set(Some(Instant::now()));
+                        } else if last_active_fullscreen_pid.get() == Some(pid) {
+                            last_active_fullscreen_pid.set(None);
+                        }
                     }
                     {
                         let mut cfg = config_state.borrow_mut();
@@ -4546,7 +4607,7 @@ fn end_active_drag(
                 let config_state = config_state.clone();
                 let weak = app.as_weak();
                 let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
-                let hud_fs_suppressed = hud_fs_suppressed.clone();
+                let hud_dismissed_fullscreen_pid = hud_dismissed_fullscreen_pid.clone();
                 let game_hud_ctrl = game_hud_ctrl.clone();
                 let set_hud_visible_state = set_hud_visible_state.clone();
                 Rc::new(move |enabled| {
@@ -4556,8 +4617,17 @@ fn end_active_drag(
                         config::save_config(&cfg);
                     }
                     if let Some(app) = weak.upgrade() {
-                        let in_fs = win32::is_fullscreen_app_active(app.window());
-                        if enabled && in_fs && !game_hud_ctrl.is_visible() && !hud_fs_suppressed.get() {
+                        let fs_pid = win32::foreground_fullscreen_pid(app.window());
+                        let in_fs = fs_pid.is_some();
+                        let is_dismissed_for_current = matches!(
+                            (hud_dismissed_fullscreen_pid.get(), fs_pid),
+                            (Some(dpid), Some(cur_pid)) if dpid == cur_pid
+                        );
+                        if enabled
+                            && in_fs
+                            && !game_hud_ctrl.is_visible()
+                            && !is_dismissed_for_current
+                        {
                             hud_auto_shown_for_fs.set(true);
                             set_hud_visible_state(&app, true, true);
                         } else if !enabled

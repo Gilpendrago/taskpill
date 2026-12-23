@@ -12,9 +12,9 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
-    DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
@@ -1506,7 +1506,14 @@ pub fn try_configure_floating_window(
 
                 let border_color: u32 = DWMWA_COLOR_NONE;
                 let corner_pref: u32 = DWMWCP_DONOTROUND as u32;
+                let nc_policy: u32 = DWMNCRP_DISABLED as u32;
                 let disable_transitions: i32 = 1;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY as u32,
+                    (&raw const nc_policy).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
                 DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_BORDER_COLOR as u32,
@@ -1921,6 +1928,43 @@ pub fn is_fullscreen_app_active(window: &slint::Window) -> bool {
             && fg_rect.top <= mon.top
             && fg_rect.right >= mon.right
             && fg_rect.bottom >= mon.bottom
+    }
+}
+
+/// Returns the PID of the active fullscreen foreground window, if any.
+pub fn foreground_fullscreen_pid(window: &slint::Window) -> Option<u32> {
+    if !is_fullscreen_app_active(window) {
+        return None;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let target = if root.is_null() { fg } else { root };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, &mut pid);
+        (pid != 0).then_some(pid)
+    }
+}
+
+/// Lightweight check for whether a process ID is still running.
+/// Closes the handle immediately and treats `ERROR_ACCESS_DENIED` as alive (protected/elevated games).
+pub fn is_process_alive(pid: u32) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
     }
 }
 

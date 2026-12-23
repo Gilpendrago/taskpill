@@ -1414,35 +1414,6 @@ export component AppWindow inherits Window {
             }
         ]
 
-        // GPU-fast layered soft shadow for opaque themes (hidden in Liquid Glass & Smoked Frost so CreateRoundRectRgn clips razor-sharp!)
-        Rectangle {
-            visible: !root.is-glass-theme && root.theme-id != 3;
-            x: notch-card.x - 6px;
-            y: notch-card.y + (is-expanded ? 6px : 2px);
-            width: notch-card.width + 12px;
-            height: notch-card.height + (is-expanded ? 8px : 4px);
-            border-radius: notch-card.border-radius + 6px;
-            background: #00000024;
-        }
-        Rectangle {
-            visible: !root.is-glass-theme && root.theme-id != 3;
-            x: notch-card.x - 3px;
-            y: notch-card.y + (is-expanded ? 3px : 1px);
-            width: notch-card.width + 6px;
-            height: notch-card.height + (is-expanded ? 5px : 3px);
-            border-radius: notch-card.border-radius + 3px;
-            background: #0000003D;
-        }
-        Rectangle {
-            visible: !root.is-glass-theme && root.theme-id != 3;
-            x: notch-card.x - 1px;
-            y: notch-card.y + 1px;
-            width: notch-card.width + 2px;
-            height: notch-card.height + 2px;
-            border-radius: notch-card.border-radius + 1px;
-            background: #00000055;
-        }
-
         notch-card := Rectangle {
             // Base dimensions: sleek compact 220x36 Dynamic Island pill centered inside 840x460 canvas
             width: 220px;
