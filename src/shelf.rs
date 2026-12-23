@@ -200,7 +200,17 @@ fn build_entry_from_disk(path: PathBuf) -> Option<ShelfEntry> {
 
 fn shelf_storage_path() -> Option<PathBuf> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local_app_data).join("notchrs").join("shelf.txt"))
+    let new_path = PathBuf::from(&local_app_data).join("Taskpill").join("shelf.txt");
+    if !new_path.exists() {
+        let legacy_path = PathBuf::from(local_app_data).join("notchrs").join("shelf.txt");
+        if legacy_path.is_file() {
+            if let Some(parent) = new_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy_path, &new_path);
+        }
+    }
+    Some(new_path)
 }
 
 fn load_paths_from_file(storage_path: &Path) -> Vec<PathBuf> {
@@ -770,7 +780,7 @@ mod tests {
 
     #[test]
     fn shelf_persistence_roundtrip_and_skip_missing() {
-        let dir = std::env::temp_dir().join(format!("notchrs_shelf_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("taskpill_shelf_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let existing_file = dir.join("sample.rs");
         std::fs::write(&existing_file, "fn main() {}").unwrap();

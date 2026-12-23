@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use slint::{CloseRequestResponse, ComponentHandle, SharedString, Timer, TimerMode};
 
-use crate::{AppWindow, SettingsWindow, config, stats, taskbar, win32};
+use crate::{AppWindow, SettingsWindow, config, fps, hotkeys, stats, taskbar, win32};
 
 pub struct SettingsCallbacks {
     pub on_select_theme: Rc<dyn Fn(i32)>,
@@ -20,6 +20,19 @@ pub struct SettingsCallbacks {
     pub on_weather_auto_detect: Rc<dyn Fn()>,
     pub on_weather_unit_changed: Rc<dyn Fn(bool)>,
     pub on_show_notifications: Rc<dyn Fn(bool)>,
+    pub on_hud_enabled_toggled: Rc<dyn Fn(bool)>,
+    pub on_hud_auto_show_fs_toggled: Rc<dyn Fn(bool)>,
+    pub on_hud_layout_changed: Rc<dyn Fn(i32)>,
+    pub on_hud_corner_changed: Rc<dyn Fn(i32)>,
+    pub on_hud_opacity_changed: Rc<dyn Fn(f32)>,
+    pub on_hud_theme_changed: Rc<dyn Fn(i32)>,
+    pub on_hud_text_color_changed: Rc<dyn Fn(i32)>,
+    pub on_hud_metric_toggled: Rc<dyn Fn(i32, bool)>,
+    pub on_hud_fps_toggled: Rc<dyn Fn(bool)>,
+    pub on_hotkey_recording_changed: Rc<dyn Fn(bool)>,
+    pub on_hotkey_key_pressed: Rc<dyn Fn(i32, bool, bool, bool, String)>,
+    pub on_hotkey_clear: Rc<dyn Fn(i32)>,
+    pub on_hotkey_reset: Rc<dyn Fn(i32)>,
     pub on_request_quit: Rc<dyn Fn()>,
 }
 
@@ -31,6 +44,7 @@ pub struct SettingsWindowController {
     ram_timer: Timer,
     config_state: Rc<RefCell<config::AppConfig>>,
     app_weak: slint::Weak<AppWindow>,
+    on_close_resume_hotkeys: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl SettingsWindowController {
@@ -43,12 +57,19 @@ impl SettingsWindowController {
             ram_timer: Timer::default(),
             config_state,
             app_weak,
+            on_close_resume_hotkeys: RefCell::new(None),
         })
     }
 
-    pub fn open_or_focus(self: &Rc<Self>, cbs: &SettingsCallbacks) {
+    pub fn open_or_focus(
+        self: &Rc<Self>,
+        cbs: &SettingsCallbacks,
+        fps_status: fps::FpsEngineStatus,
+        overlay_err: &str,
+        hud_err: &str,
+    ) {
         if let Some(existing) = self.handle.borrow().as_ref() {
-            self.sync_from_state(existing);
+            self.sync_from_state(existing, fps_status, overlay_err, hud_err);
             win32::bring_window_to_foreground(existing.window());
             return;
         }
@@ -57,7 +78,12 @@ impl SettingsWindowController {
             return;
         };
 
-        self.sync_from_state(&win);
+        self.sync_from_state(&win, fps_status, overlay_err, hud_err);
+
+        {
+            let cb = cbs.on_hotkey_recording_changed.clone();
+            *self.on_close_resume_hotkeys.borrow_mut() = Some(Rc::new(move || cb(false)));
+        }
 
         // Wire callbacks
         {
@@ -123,18 +149,6 @@ impl SettingsWindowController {
                 {
                     let mut cfg = cfg_rc.borrow_mut();
                     cfg.taskbar_opacity = clamped;
-                    config::save_config(&cfg);
-                }
-                cb();
-            });
-        }
-        {
-            let cfg_rc = self.config_state.clone();
-            let cb = cbs.on_taskbar_changed.clone();
-            win.on_taskbar_dynamic_maximized_toggled(move |v| {
-                {
-                    let mut cfg = cfg_rc.borrow_mut();
-                    cfg.taskbar_dynamic_maximized = v;
                     config::save_config(&cfg);
                 }
                 cb();
@@ -210,8 +224,63 @@ impl SettingsWindowController {
             let cb = cbs.on_show_notifications.clone();
             win.on_show_notifications_toggled(move |v| cb(v));
         }
+        // Gaming tab callbacks
+        {
+            let cb = cbs.on_hud_enabled_toggled.clone();
+            win.on_hud_enabled_toggled(move |v| cb(v));
+        }
+        {
+            let cb = cbs.on_hud_auto_show_fs_toggled.clone();
+            win.on_hud_auto_show_fs_toggled(move |v| cb(v));
+        }
+        {
+            let cb = cbs.on_hud_layout_changed.clone();
+            win.on_hud_layout_changed(move |id| cb(id));
+        }
+        {
+            let cb = cbs.on_hud_corner_changed.clone();
+            win.on_hud_corner_changed(move |id| cb(id));
+        }
+        {
+            let cb = cbs.on_hud_opacity_changed.clone();
+            win.on_hud_opacity_changed(move |v| cb(v));
+        }
+        {
+            let cb = cbs.on_hud_theme_changed.clone();
+            win.on_hud_theme_changed(move |id| cb(id));
+        }
+        {
+            let cb = cbs.on_hud_text_color_changed.clone();
+            win.on_hud_text_color_changed(move |id| cb(id));
+        }
+        {
+            let cb = cbs.on_hud_metric_toggled.clone();
+            win.on_hud_metric_toggled(move |idx, val| cb(idx, val));
+        }
+        {
+            let cb = cbs.on_hud_fps_toggled.clone();
+            win.on_hud_fps_toggled(move |v| cb(v));
+        }
+        {
+            let cb = cbs.on_hotkey_recording_changed.clone();
+            win.on_hotkey_recording_changed(move |recording| cb(recording));
+        }
+        {
+            let cb = cbs.on_hotkey_key_pressed.clone();
+            win.on_hotkey_key_pressed(move |target, ctrl, alt, shift, text| {
+                cb(target, ctrl, alt, shift, text.to_string());
+            });
+        }
+        {
+            let cb = cbs.on_hotkey_clear.clone();
+            win.on_hotkey_clear(move |target| cb(target));
+        }
+        {
+            let cb = cbs.on_hotkey_reset.clone();
+            win.on_hotkey_reset(move |target| cb(target));
+        }
         win.on_open_github(|| {
-            win32::open_url("https://github.com/Gilpendrago/Notchrs");
+            win32::open_url("https://github.com/Gilpendrago/taskpill");
         });
         {
             let cb = cbs.on_request_quit.clone();
@@ -258,7 +327,16 @@ impl SettingsWindowController {
     pub fn close_and_drop(&self) {
         self.ram_timer.stop();
         let taken = self.handle.borrow_mut().take();
+        let was_recording = taken
+            .as_ref()
+            .map(|w| w.get_recording_hotkey() != 0)
+            .unwrap_or(false);
         drop(taken);
+        if was_recording {
+            if let Some(resume) = self.on_close_resume_hotkeys.borrow().as_ref() {
+                resume();
+            }
+        }
         win32::trim_working_set();
     }
 
@@ -289,7 +367,56 @@ impl SettingsWindowController {
         }
     }
 
-    fn sync_from_state(&self, win: &SettingsWindow) {
+    pub fn sync_hud_enabled_if_open(&self, enabled: bool) {
+        if let Some(w) = self.handle.borrow().as_ref() {
+            w.set_hud_enabled(enabled);
+        }
+    }
+
+    pub fn sync_fps_status_if_open(&self, toggle_on: bool, status: fps::FpsEngineStatus) {
+        if let Some(w) = self.handle.borrow().as_ref() {
+            w.set_hud_show_fps(toggle_on);
+            w.set_fps_status_msg(SharedString::from(status.label()));
+            w.set_fps_status_kind(fps_status_kind(status));
+        }
+    }
+
+    pub fn sync_hotkeys_if_open(
+        &self,
+        overlay_raw: &str,
+        overlay_err: &str,
+        hud_raw: &str,
+        hud_err: &str,
+        stop_recording: bool,
+    ) {
+        if let Some(w) = self.handle.borrow().as_ref() {
+            if stop_recording {
+                w.set_recording_hotkey(0);
+            }
+            w.set_hotkey_overlay_display(SharedString::from(hotkeys::display_hotkey(overlay_raw)));
+            w.set_hotkey_overlay_error(SharedString::from(overlay_err));
+            w.set_hotkey_hud_display(SharedString::from(hotkeys::display_hotkey(hud_raw)));
+            w.set_hotkey_hud_error(SharedString::from(hud_err));
+        }
+    }
+
+    pub fn set_hotkey_inline_error_if_open(&self, target: i32, err: &str) {
+        if let Some(w) = self.handle.borrow().as_ref() {
+            if target == 1 {
+                w.set_hotkey_overlay_error(SharedString::from(err));
+            } else if target == 2 {
+                w.set_hotkey_hud_error(SharedString::from(err));
+            }
+        }
+    }
+
+    fn sync_from_state(
+        &self,
+        win: &SettingsWindow,
+        fps_status: fps::FpsEngineStatus,
+        overlay_err: &str,
+        hud_err: &str,
+    ) {
         let cfg = self.config_state.borrow();
         win.set_theme_id(cfg.theme_id());
         win.set_corner_roundness(cfg.corner_roundness);
@@ -300,7 +427,6 @@ impl SettingsWindowController {
         win.set_charging_animation(cfg.charging_animation);
         win.set_taskbar_style(config::taskbar_style_to_id(&cfg.taskbar_style));
         win.set_taskbar_opacity(cfg.taskbar_opacity);
-        win.set_taskbar_dynamic_maximized(cfg.taskbar_dynamic_maximized);
         win.set_taskbar_status_msg(SharedString::from(taskbar::last_status_note()));
         win.set_taskbar_autohide_max(cfg.taskbar_autohide_max);
         win.set_classic_context_menu(taskbar::is_classic_context_menu_enabled());
@@ -316,7 +442,38 @@ impl SettingsWindowController {
         win.set_weather_current_city(SharedString::from(city));
         win.set_weather_is_fahrenheit(cfg.is_fahrenheit());
         win.set_show_notifications(cfg.show_notifications);
+
+        // Gaming tab sync
+        win.set_hud_enabled(cfg.hud_enabled);
+        win.set_hud_auto_show_fs(cfg.hud_auto_show_fullscreen);
+        win.set_hud_layout(config::hud_layout_to_id(&cfg.hud_layout));
+        win.set_hud_corner(config::hud_corner_to_id(&cfg.hud_corner));
+        win.set_hud_opacity(cfg.hud_opacity);
+        win.set_hud_theme(config::hud_theme_to_id(&cfg.hud_theme));
+        win.set_hud_text_color(config::hud_text_color_to_id(&cfg.hud_text_color));
+        win.set_hud_show_cpu(cfg.hud_show_cpu);
+        win.set_hud_show_gpu(cfg.hud_show_gpu);
+        win.set_hud_show_temp(cfg.hud_show_temp);
+        win.set_hud_show_ram(cfg.hud_show_ram);
+        win.set_hud_show_fps(cfg.hud_show_fps);
+        win.set_fps_status_msg(SharedString::from(fps_status.label()));
+        win.set_fps_status_kind(fps_status_kind(fps_status));
+        win.set_hotkey_overlay_display(SharedString::from(hotkeys::display_hotkey(
+            &cfg.hotkey_overlay,
+        )));
+        win.set_hotkey_overlay_error(SharedString::from(overlay_err));
+        win.set_hotkey_hud_display(SharedString::from(hotkeys::display_hotkey(&cfg.hotkey_hud)));
+        win.set_hotkey_hud_error(SharedString::from(hud_err));
+        win.set_recording_hotkey(0);
+
         win.set_notch_ram_text(format_ram_readout());
+    }
+}
+
+fn fps_status_kind(status: fps::FpsEngineStatus) -> i32 {
+    match status {
+        fps::FpsEngineStatus::Active => 1,
+        fps::FpsEngineStatus::Off => 0,
     }
 }
 

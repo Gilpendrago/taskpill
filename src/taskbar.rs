@@ -54,9 +54,9 @@ const MODE_DEFAULT: u32 = 0;
 const MODE_CLEAR: u32 = 1;
 const MODE_BLUR: u32 = 2;
 const MODE_ACRYLIC: u32 = 3;
-const STATE_MAP_NAME: &str = "Local\\notchrs_tb_tap_state";
-const STATE_EVENT_NAME: &str = "Local\\notchrs_tb_tap_event";
-const TAP_DLL_FILENAME: &str = "notchrs_tb_tap.dll";
+const STATE_MAP_NAME: &str = "Local\\taskpill_tb_tap_state";
+const STATE_EVENT_NAME: &str = "Local\\taskpill_tb_tap_event";
+const TAP_DLL_FILENAME: &str = "taskpill_tb_tap.dll";
 
 #[repr(C)]
 struct SharedTbState {
@@ -83,7 +83,7 @@ struct Guid {
 }
 
 // {7A4C9E21-5B38-4F62-9D14-2E8C6B0F3A71}
-const CLSID_NOTCHRS_TB_TAP: Guid = Guid {
+const CLSID_TASKPILL_TB_TAP: Guid = Guid {
     data1: 0x7A4C_9E21,
     data2: 0x5B38,
     data3: 0x4F62,
@@ -321,14 +321,14 @@ fn spawn_tap_injection(explorer_pid: u32, desired_mode: u32, opacity_pct: f32) {
     }
     let Some(dll_path) = tap_dll_path() else {
         INJECT_IN_FLIGHT.store(false, Ordering::Release);
-        set_status_note("Unable to resolve notchrs executable directory.");
+        set_status_note("Unable to resolve Taskpill executable directory.");
         apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
         return;
     };
     if !dll_path.is_file() {
         INJECT_IN_FLIGHT.store(false, Ordering::Release);
         INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
-        set_status_note("notchrs_tb_tap.dll not found next to notchrs.exe.");
+        set_status_note("taskpill_tb_tap.dll not found next to taskpill.exe.");
         apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
         return;
     }
@@ -348,7 +348,7 @@ fn spawn_tap_injection(explorer_pid: u32, desired_mode: u32, opacity_pct: f32) {
     std::thread::spawn(move || {
         let dll_wide = to_wide_null(&dll_str);
         let empty_wide = to_wide_null("");
-        let clsid = CLSID_NOTCHRS_TB_TAP;
+        let clsid = CLSID_TASKPILL_TB_TAP;
 
         let mut final_hr: i32 = -1;
         for idx in 1..=8u32 {
@@ -660,7 +660,6 @@ pub struct TaskbarSettings {
     pub autohide_maximized: bool,
     pub style: TaskbarStyle,
     pub opacity_pct: f32,
-    pub dynamic_maximized: bool,
 }
 
 impl Default for TaskbarSettings {
@@ -669,19 +668,7 @@ impl Default for TaskbarSettings {
             autohide_maximized: false,
             style: TaskbarStyle::Default,
             opacity_pct: 55.0,
-            dynamic_maximized: true,
         }
-    }
-}
-
-fn resolve_effective_style(settings: &TaskbarSettings, is_max: bool) -> TaskbarStyle {
-    match settings.style {
-        TaskbarStyle::Default => TaskbarStyle::Default,
-        base if settings.dynamic_maximized && is_max => match base {
-            TaskbarStyle::Clear | TaskbarStyle::Blur => TaskbarStyle::Acrylic,
-            other => other,
-        },
-        base => base,
     }
 }
 
@@ -717,14 +704,6 @@ impl TaskbarController {
 
     /// Called on settings change, resume/unlock, display change, or every ~250ms strictly while active.
     pub fn tick(&mut self, settings: &TaskbarSettings, force_reapply: bool) {
-        let need_max_check = settings.autohide_maximized
-            || (settings.style != TaskbarStyle::Default && settings.dynamic_maximized);
-        let is_max = if need_max_check {
-            is_any_window_maximized_on_primary()
-        } else {
-            false
-        };
-
         // 1) Auto-hide taskbar when maximized
         if !settings.autohide_maximized {
             if AUTOHIDE_CAPTURED.load(Ordering::Acquire) {
@@ -733,14 +712,15 @@ impl TaskbarController {
             self.last_maximized = None;
         } else {
             ensure_autohide_captured();
+            let is_max = is_any_window_maximized_on_primary();
             if force_reapply || self.last_maximized != Some(is_max) {
                 set_appbar_autohide(is_max);
             }
             self.last_maximized = Some(is_max);
         }
 
-        // 2) TranslucentTB XAML Diagnostics TAP + SetWindowCompositionAttribute
-        let eff_style = resolve_effective_style(settings, is_max);
+        // 2) XAML Diagnostics TAP + SetWindowCompositionAttribute (one-click exact mode)
+        let eff_style = settings.style;
         let opacity_bits = settings.opacity_pct.to_bits();
         let style_changed = force_reapply
             || self.last_effective_style != Some(eff_style)

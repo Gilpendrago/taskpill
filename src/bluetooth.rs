@@ -883,7 +883,7 @@ where
     let (tx, rx): (Sender<BtCommand>, Receiver<BtCommand>) = mpsc::channel();
 
     std::thread::Builder::new()
-        .name("notchrs-bluetooth".into())
+        .name("taskpill-bluetooth".into())
         .spawn(move || {
             let _com = ComGuard::new_mta();
 
@@ -1022,7 +1022,7 @@ where
                                     .map(|d| (d.address, ()))
                                     .collect();
                                 std::thread::Builder::new()
-                                    .name("notchrs-bt-scan".into())
+                                    .name("taskpill-bt-scan".into())
                                     .spawn(move || {
                                         let _com = ComGuard::new_mta();
                                         let list = run_discovery_scan(&cancel_clone, &paired_map);
@@ -1210,6 +1210,6 @@ where
 
             scan_cancel.store(true, Ordering::Release);
         })
-        .expect("spawn notchrs-bluetooth thread");
+        .expect("spawn taskpill-bluetooth thread");
     tx
 }

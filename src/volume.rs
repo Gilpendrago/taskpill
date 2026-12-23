@@ -401,7 +401,7 @@ fn wait_for_event(rx: &Receiver<VolThreadEvent>, has_active_callbacks: bool) -> 
 /// - Default render endpoint master volume and mute (`eRender`)
 /// - Default capture endpoint mic mute (`eCapture`)
 ///
-/// Suppresses HUD flash when changes originate from notchrs Control Center slider/tiles.
+/// Suppresses HUD flash when changes originate from Taskpill Control Center slider/tiles.
 pub fn spawn_volume_monitor<F, G, H>(
     on_change: F,
     on_mic_change: G,
@@ -423,7 +423,7 @@ where
     let sup_until_worker = Arc::clone(&suppress_until_ms);
 
     let _ = thread::Builder::new()
-        .name("notchrs-vol".into())
+        .name("taskpill-vol".into())
         .spawn(move || {
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let should_uninit = hr.is_ok() || hr == S_FALSE;

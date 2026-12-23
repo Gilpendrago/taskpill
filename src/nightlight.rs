@@ -249,7 +249,7 @@ where
 {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let _ = thread::Builder::new()
-        .name("notchrs-nightlight".into())
+        .name("taskpill-nightlight".into())
         .spawn(move || {
             worker_loop(rx, on_state);
         });

@@ -873,7 +873,7 @@ component SplitControlTile inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "notchrs";
+    title: "Taskpill";
     no-frame: true;
     always-on-top: true;
     background: transparent;
@@ -1198,7 +1198,7 @@ export component AppWindow inherits Window {
     in-out property <string> mem-percent: "--%";
     in-out property <float> mem-ratio: 0.0;
     in-out property <string> mem-detail: "-- / -- GB";
-    in-out property <string> notch-ram: "Notch RAM: -- MB";
+    in-out property <string> notch-ram: "Taskpill RAM: -- MB";
     in-out property <string> net-down-str: "0 B/s";
     in-out property <string> net-up-str: "0 B/s";
     in-out property <float> net-down-ratio: 0.0;
@@ -1215,7 +1215,9 @@ export component AppWindow inherits Window {
     in-out property <bool> keep-awake-on: false;
     in-out property <int> keep-awake-mode: 0; // 0 = ∞, 1 = 30m, 2 = 1h, 3 = 2h
     in-out property <string> keep-awake-status: "Normal sleep";
+    in-out property <bool> hud-enabled: false;
     callback keep-awake-toggle();
+    callback toggle-game-hud();
     callback keep-awake-select-mode(int);
 
     // Home Widgets Bento (Tab 0): Live Windows Notifications (winsqlite3 read-only)
@@ -5531,19 +5533,20 @@ export component AppWindow inherits Window {
                                         }
 
                                         VerticalLayout {
-                                            padding-left: 16px;
-                                            padding-right: 16px;
-                                            padding-top: 12px;
-                                            padding-bottom: 12px;
-                                            alignment: space-between;
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 6px;
+                                            alignment: center;
 
                                             // Network section
                                             VerticalLayout {
-                                                spacing: 6px;
+                                                spacing: 4px;
 
                                                 Text {
                                                     text: "Network";
-                                                    font-size: 11.5px;
+                                                    font-size: 11px;
                                                     font-weight: 700;
                                                     color: #FFFFFF9A;
                                                 }
@@ -5554,20 +5557,20 @@ export component AppWindow inherits Window {
                                                     // Download
                                                     VerticalLayout {
                                                         horizontal-stretch: 1;
-                                                        spacing: 4px;
+                                                        spacing: 3px;
 
                                                         HorizontalLayout {
                                                             spacing: 4px;
-                                                            Text { text: "↓"; font-size: 11.5px; font-weight: 700; color: #38BDF8; }
-                                                            Text { text: root.net-down-str; font-family: "Consolas"; font-size: 11.5px; font-weight: 700; color: #F1F5F9; overflow: elide; }
+                                                            Text { text: "↓"; font-size: 11px; font-weight: 700; color: #38BDF8; }
+                                                            Text { text: root.net-down-str; font-family: "Consolas"; font-size: 11px; font-weight: 700; color: #F1F5F9; overflow: elide; }
                                                         }
                                                         Rectangle {
-                                                            height: 5px; border-radius: 2.5px; background: rgba(255, 255, 255, 0.09); clip: true;
+                                                            height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.09); clip: true;
                                                             Rectangle {
                                                                 x: 0px; y: 0px;
                                                                 width: parent.width * clamp(root.net-down-ratio, 0.0, 1.0);
                                                                 height: parent.height;
-                                                                border-radius: 2.5px;
+                                                                border-radius: 2px;
                                                                 background: @linear-gradient(90deg, #38BDF8 0%, #7DD3FC 100%);
                                                                 animate width { duration: 280ms; easing: ease-out; }
                                                             }
@@ -5577,20 +5580,20 @@ export component AppWindow inherits Window {
                                                     // Upload
                                                     VerticalLayout {
                                                         horizontal-stretch: 1;
-                                                        spacing: 4px;
+                                                        spacing: 3px;
 
                                                         HorizontalLayout {
                                                             spacing: 4px;
-                                                            Text { text: "↑"; font-size: 11.5px; font-weight: 700; color: #A78BFA; }
-                                                            Text { text: root.net-up-str; font-family: "Consolas"; font-size: 11.5px; font-weight: 700; color: #F1F5F9; overflow: elide; }
+                                                            Text { text: "↑"; font-size: 11px; font-weight: 700; color: #A78BFA; }
+                                                            Text { text: root.net-up-str; font-family: "Consolas"; font-size: 11px; font-weight: 700; color: #F1F5F9; overflow: elide; }
                                                         }
                                                         Rectangle {
-                                                            height: 5px; border-radius: 2.5px; background: rgba(255, 255, 255, 0.09); clip: true;
+                                                            height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.09); clip: true;
                                                             Rectangle {
                                                                 x: 0px; y: 0px;
                                                                 width: parent.width * clamp(root.net-up-ratio, 0.0, 1.0);
                                                                 height: parent.height;
-                                                                border-radius: 2.5px;
+                                                                border-radius: 2px;
                                                                 background: @linear-gradient(90deg, #8B5CF6 0%, #C084FC 100%);
                                                                 animate width { duration: 280ms; easing: ease-out; }
                                                             }
@@ -5607,23 +5610,24 @@ export component AppWindow inherits Window {
 
                                             // Disk (C:) section
                                             VerticalLayout {
-                                                spacing: 5px;
+                                                spacing: 4px;
 
                                                 HorizontalLayout {
                                                     alignment: space-between;
+                                                    spacing: 6px;
 
                                                     Text {
                                                         text: "Disk (C:)";
-                                                        font-size: 11.5px;
+                                                        font-size: 11px;
                                                         font-weight: 700;
                                                         color: #FFFFFF9A;
                                                         vertical-alignment: center;
                                                     }
 
                                                     Rectangle {
-                                                        height: 18px;
-                                                        width: drw-lbl.preferred-width + 12px;
-                                                        border-radius: 9px;
+                                                        height: 17px;
+                                                        width: drw-lbl.preferred-width + 10px;
+                                                        border-radius: 8.5px;
                                                         background: rgba(255, 255, 255, 0.07);
                                                         border-width: 1px;
                                                         border-color: rgba(255, 255, 255, 0.11);
@@ -5631,7 +5635,7 @@ export component AppWindow inherits Window {
                                                         drw-lbl := Text {
                                                             text: "R " + root.disk-read-str + " · W " + root.disk-write-str;
                                                             font-family: "Consolas";
-                                                            font-size: 9.5px;
+                                                            font-size: 9px;
                                                             font-weight: 600;
                                                             color: #CBD5E1;
                                                             horizontal-alignment: center;
@@ -5641,8 +5645,8 @@ export component AppWindow inherits Window {
                                                 }
 
                                                 Rectangle {
-                                                    height: 6px;
-                                                    border-radius: 3px;
+                                                    height: 5px;
+                                                    border-radius: 2.5px;
                                                     background: rgba(255, 255, 255, 0.10);
                                                     clip: true;
 
@@ -5650,7 +5654,7 @@ export component AppWindow inherits Window {
                                                         x: 0px; y: 0px;
                                                         width: parent.width * clamp(root.disk-used-ratio, 0.0, 1.0);
                                                         height: parent.height;
-                                                        border-radius: 3px;
+                                                        border-radius: 2.5px;
                                                         background: root.disk-used-ratio > 0.88
                                                             ? @linear-gradient(90deg, #F59E0B 0%, #EF4444 100%)
                                                             : @linear-gradient(90deg, #34D399 0%, #38BDF8 100%);
@@ -5661,9 +5665,10 @@ export component AppWindow inherits Window {
                                                 Text {
                                                     text: root.disk-label;
                                                     font-family: "Consolas";
-                                                    font-size: 10.5px;
+                                                    font-size: 10px;
                                                     font-weight: 600;
                                                     color: #94A3B8;
+                                                    overflow: elide;
                                                 }
                                             }
                                         }
@@ -5687,7 +5692,7 @@ export component AppWindow inherits Window {
                                     padding-top: 8px;
                                     padding-left: 4px;
                                     padding-right: 4px;
-                                    alignment: space-between;
+                                    alignment: start;
 
                                     Text {
                                         text: root.notch-ram;
@@ -5696,48 +5701,6 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                         color: #FFFFFF90;
                                         vertical-alignment: center;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-
-                                        Text {
-                                            text: "Auto-hide";
-                                            font-size: 12px;
-                                            font-weight: 500;
-                                            color: #FFFFFFB0;
-                                            vertical-alignment: center;
-                                        }
-
-                                        Rectangle {
-                                            width: 36px;
-                                            height: 20px;
-                                            y: 6px;
-                                            border-radius: 10px;
-                                            background: root.auto-hide ? #38BDF850 : #FFFFFF1A;
-                                            border-width: 1px;
-                                            border-color: root.auto-hide ? #7DD3FC77 : #FFFFFF24;
-                                            animate background, border-color { duration: 160ms; }
-
-                                            ah-ta := TouchArea {
-                                                enabled: root.is-expanded;
-                                                mouse-cursor: pointer;
-                                                clicked => { root.toggle-auto-hide(); }
-                                            }
-
-                                            Rectangle {
-                                                width: 14px;
-                                                height: 14px;
-                                                x: root.auto-hide ? 18px : 2px;
-                                                y: 2px;
-                                                border-radius: 7px;
-                                                background: root.auto-hide ? #FFFFFF : #FFFFFFB8;
-                                                animate x {
-                                                    duration: 160ms;
-                                                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -7669,92 +7632,193 @@ export component AppWindow inherits Window {
                                 height: 170px;
                                 spacing: 12px;
 
-                                // 1. Left: Screen Record (190px)
-                                Rectangle {
+                                // 1. Left Column (190px): Screen Record (top) + Game HUD toggle (bottom)
+                                VerticalLayout {
                                     width: 190px;
-                                    border-radius: 18px;
-                                    background: tools-rec-ta.pressed ? #F43F5E38
-                                        : (tools-rec-ta.has-hover ? #F43F5E1E : subcard-bg);
-                                    border-width: 1px;
-                                    border-color: tools-rec-ta.has-hover ? #FDA4AF88 : subcard-border;
-                                    clip: true;
-                                    animate background, border-color { duration: 140ms; easing: ease-out; }
+                                    height: 170px;
+                                    spacing: 10px;
 
-                                    tools-rec-ta := TouchArea {
-                                        enabled: root.is-expanded;
-                                        mouse-cursor: pointer;
-                                        clicked => { root.trigger-screen-record(); }
-                                    }
+                                    // Top card: Screen Record (80px)
+                                    Rectangle {
+                                        height: 80px;
+                                        border-radius: 16px;
+                                        background: tools-rec-ta.pressed ? #F43F5E38
+                                            : (tools-rec-ta.has-hover ? #F43F5E1E : subcard-bg);
+                                        border-width: 1px;
+                                        border-color: tools-rec-ta.has-hover ? #FDA4AF88 : subcard-border;
+                                        clip: true;
+                                        animate background, border-color { duration: 140ms; easing: ease-out; }
 
-                                    VerticalLayout {
-                                        padding: 15px;
-                                        alignment: space-between;
+                                        tools-rec-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.trigger-screen-record(); }
+                                        }
 
                                         HorizontalLayout {
-                                            alignment: space-between;
+                                            padding-left: 13px;
+                                            padding-right: 12px;
+                                            spacing: 11px;
+                                            alignment: start;
 
                                             // Circular red record badge
                                             Rectangle {
-                                                width: 38px;
-                                                height: 38px;
-                                                border-radius: 19px;
+                                                width: 34px;
+                                                height: 34px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 17px;
                                                 background: #F43F5E24;
                                                 border-width: 1.5px;
                                                 border-color: tools-rec-ta.has-hover ? #FDA4AFCC : #FB718588;
 
                                                 Rectangle {
-                                                    width: 16px;
-                                                    height: 16px;
-                                                    x: 11px;
-                                                    y: 11px;
-                                                    border-radius: 8px;
-                                                    border-width: 1.8px;
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    x: 10px;
+                                                    y: 10px;
+                                                    border-radius: 7px;
+                                                    border-width: 1.6px;
                                                     border-color: tools-rec-ta.has-hover ? #FFE4E6 : #FDA4AF;
                                                     background: transparent;
 
                                                     Rectangle {
-                                                        width: 7px;
-                                                        height: 7px;
-                                                        x: 4.5px;
-                                                        y: 4.5px;
-                                                        border-radius: 3.5px;
+                                                        width: 6px;
+                                                        height: 6px;
+                                                        x: 4px;
+                                                        y: 4px;
+                                                        border-radius: 3px;
                                                         background: #FB7185;
                                                     }
                                                 }
                                             }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 4px;
+
+                                                Text {
+                                                    text: "Screen Record";
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    color: #F8FAFC;
+                                                }
+
+                                                Rectangle {
+                                                    height: 19px;
+                                                    width: srec-key.preferred-width + 12px;
+                                                    border-radius: 6px;
+                                                    background: #FFFFFF10;
+                                                    border-width: 1px;
+                                                    border-color: #FFFFFF1C;
+
+                                                    srec-key := Text {
+                                                        text: "Win+Shift+R";
+                                                        font-family: "Consolas";
+                                                        font-size: 9.5px;
+                                                        font-weight: 600;
+                                                        color: #CBD5E1;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Bottom card: Game HUD Quick Toggle (80px)
+                                    Rectangle {
+                                        height: 80px;
+                                        border-radius: 16px;
+                                        background: root.hud-enabled
+                                            ? (tools-hud-ta.has-hover ? rgba(16, 185, 129, 0.22) : rgba(16, 185, 129, 0.14))
+                                            : (tools-hud-ta.has-hover ? rgba(255, 255, 255, 0.08) : subcard-bg);
+                                        border-width: 1px;
+                                        border-color: root.hud-enabled
+                                            ? rgba(52, 211, 153, 0.55)
+                                            : (tools-hud-ta.has-hover ? #FFFFFF38 : subcard-border);
+                                        clip: true;
+                                        animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                        tools-hud-ta := TouchArea {
+                                            enabled: root.is-expanded;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-game-hud(); }
                                         }
 
-                                        VerticalLayout {
-                                            spacing: 5px;
+                                        HorizontalLayout {
+                                            padding-left: 13px;
+                                            padding-right: 12px;
+                                            spacing: 10px;
+                                            alignment: space-between;
 
-                                            Text {
-                                                text: "Screen Record";
-                                                font-size: 14.5px;
-                                                font-weight: 700;
-                                                color: #F8FAFC;
-                                            }
-                                            Text {
-                                                text: "Capture screen";
-                                                font-size: 11.5px;
-                                                color: #94A3B8;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                alignment: start;
+
+                                                // Monitor / gauge icon badge
+                                                Rectangle {
+                                                    width: 34px;
+                                                    height: 34px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 17px;
+                                                    background: root.hud-enabled ? rgba(52, 211, 153, 0.22) : #FFFFFF10;
+                                                    border-width: 1.4px;
+                                                    border-color: root.hud-enabled ? #34D399AA : #FFFFFF24;
+
+                                                    Path {
+                                                        width: 16px;
+                                                        height: 16px;
+                                                        x: 9px;
+                                                        y: 9px;
+                                                        viewbox-x: 0;
+                                                        viewbox-y: 0;
+                                                        viewbox-width: 24;
+                                                        viewbox-height: 24;
+                                                        commands: "M2 5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5z M8 21h8 M12 18v3 M6 13l3-3 3 2 4-5";
+                                                        fill: transparent;
+                                                        stroke: root.hud-enabled ? #6EE7B7 : #CBD5E1;
+                                                        stroke-width: 1.8px;
+                                                        stroke-line-cap: round;
+                                                        stroke-line-join: round;
+                                                    }
+                                                }
+
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 2px;
+
+                                                    Text {
+                                                        text: "Game HUD";
+                                                        font-size: 13px;
+                                                        font-weight: 700;
+                                                        color: #F8FAFC;
+                                                    }
+                                                    Text {
+                                                        text: root.hud-enabled ? "Active" : "Off";
+                                                        font-size: 10.5px;
+                                                        font-weight: 600;
+                                                        color: root.hud-enabled ? #6EE7B7 : #94A3B8;
+                                                    }
+                                                }
                                             }
 
+                                            // Sleek ON/OFF toggle pill
                                             Rectangle {
-                                                height: 22px;
-                                                width: srec-key.preferred-width + 16px;
-                                                border-radius: 7px;
-                                                background: #FFFFFF10;
-                                                border-width: 1px;
-                                                border-color: #FFFFFF1C;
+                                                width: 34px;
+                                                height: 18px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 9px;
+                                                background: root.hud-enabled ? #10B981 : #2E303E;
+                                                animate background { duration: 150ms; easing: ease-out; }
 
-                                                srec-key := Text {
-                                                    text: "Win+Shift+R";
-                                                    font-family: "Consolas";
-                                                    font-size: 10px;
-                                                    font-weight: 600;
-                                                    color: #CBD5E1;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                Rectangle {
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    border-radius: 7px;
+                                                    y: 2px;
+                                                    x: root.hud-enabled ? 18px : 2px;
+                                                    background: #F8FAFC;
+                                                    animate x { duration: 150ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                                                 }
                                             }
                                         }
@@ -8106,35 +8170,36 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     padding-left: 2px;
                                     padding-right: 2px;
-                                    alignment: space-between;
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        alignment: start;
-
-                                        Text {
-                                            text: "APPEARANCE";
-                                            font-size: 10.5px;
-                                            font-weight: 700;
-                                            color: #FFFFFF80;
-                                            vertical-alignment: center;
-                                        }
-
-                                        if root.theme-id == 2 : Text {
-                                            text: "Bends & blurs behind notch (hidden from capture)";
-                                            font-size: 10px;
-                                            font-weight: 500;
-                                            color: #7DD3FCC0;
-                                            vertical-alignment: center;
-                                        }
-                                    }
+                                    spacing: 10px;
+                                    alignment: start;
 
                                     Text {
-                                        text: root.theme-name;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: root.theme-accent;
+                                        text: "APPEARANCE";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: #FFFFFF80;
                                         vertical-alignment: center;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            background: root.theme-accent;
+                                        }
+
+                                        Text {
+                                            text: root.theme-name;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: root.theme-accent;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                 }
 
@@ -8891,3 +8956,4 @@ export component AppWindow inherits Window {
 }
 
 export { SettingsWindow } from "settings-window.slint";
+export { GameHudWindow } from "game-hud.slint";

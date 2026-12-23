@@ -5,7 +5,10 @@ mod bluetooth;
 mod brightness;
 mod clipboard;
 mod config;
+mod fps;
+mod game_hud;
 mod glass;
+mod hotkeys;
 mod media;
 mod nightlight;
 mod notifications;
@@ -135,6 +138,18 @@ thread_local! {
     static HARDWARE_UI_CTX: RefCell<Option<HardwareUiContext>> = const { RefCell::new(None) };
     static CONFIG_UI_CTX: RefCell<Option<Rc<RefCell<config::AppConfig>>>> = const { RefCell::new(None) };
     static KEEP_AWAKE_CTX: RefCell<Option<Rc<awake::KeepAwakeController>>> = const { RefCell::new(None) };
+    static GAMING_OVERLAY_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+    static RESUME_FS_HOOK: RefCell<Option<Rc<dyn Fn(&AppWindow)>>> = const { RefCell::new(None) };
+}
+
+fn clear_gaming_overlay_and_maybe_resume_fs(app: &AppWindow) {
+    if GAMING_OVERLAY_OVERRIDE.replace(false) {
+        RESUME_FS_HOOK.with(|cell| {
+            if let Some(hook) = cell.borrow().as_ref() {
+                hook(app);
+            }
+        });
+    }
 }
 
 fn release_keep_awake() {
@@ -1282,8 +1297,11 @@ fn is_morph_active(morph_active_until: &Cell<Option<Instant>>) -> bool {
 
 struct StatsController {
     active: Cell<bool>,
+    hud_active: Cell<bool>,
     last_heavy: Cell<bool>,
+    current_interval_ms: Cell<u64>,
     collector: RefCell<StatsCollector>,
+    hud_ctrl: Rc<game_hud::GameHudController>,
     cpu_bars_model: Rc<VecModel<f32>>,
     mem_bars_model: Rc<VecModel<f32>>,
     gpu_bars_model: Rc<VecModel<f32>>,
@@ -1294,6 +1312,7 @@ struct StatsController {
 
 impl StatsController {
     fn new(
+        hud_ctrl: Rc<game_hud::GameHudController>,
         cpu_bars_model: Rc<VecModel<f32>>,
         mem_bars_model: Rc<VecModel<f32>>,
         gpu_bars_model: Rc<VecModel<f32>>,
@@ -1301,8 +1320,11 @@ impl StatsController {
     ) -> Rc<Self> {
         Rc::new(Self {
             active: Cell::new(false),
+            hud_active: Cell::new(false),
             last_heavy: Cell::new(false),
+            current_interval_ms: Cell::new(1000),
             collector: RefCell::new(StatsCollector::new()),
+            hud_ctrl,
             cpu_bars_model,
             mem_bars_model,
             gpu_bars_model,
@@ -1312,25 +1334,84 @@ impl StatsController {
         })
     }
 
+    fn set_hud_active(self: &Rc<Self>, app: &AppWindow, active: bool) {
+        self.hud_active.set(active);
+        self.sync(app);
+    }
+
+    fn apply_snap(self: &Rc<Self>, app: &AppWindow, snap: StatsSnapshot, notch_visible: bool) {
+        if self.hud_active.get() {
+            self.hud_ctrl.apply_stats(&snap);
+        }
+        if notch_visible {
+            apply_stats_snapshot(
+                app,
+                snap,
+                &self.cpu_bars_model,
+                &self.mem_bars_model,
+                &self.gpu_bars_model,
+            );
+        }
+    }
+
+    fn start_refresh_loop(self: &Rc<Self>, app: &AppWindow, interval_ms: u64) {
+        self.current_interval_ms.set(interval_ms);
+        let weak_rep = app.as_weak();
+        let ctrl_rep = Rc::clone(self);
+        self.refresh_timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(interval_ms),
+            move || {
+                let Some(app) = weak_rep.upgrade() else {
+                    return;
+                };
+                let tab = app.get_active_tab();
+                let notch_poll =
+                    app.get_is_notch_visible() && app.get_is_expanded() && matches!(tab, 0 | 3);
+                let hud_poll = ctrl_rep.hud_active.get();
+                if !ctrl_rep.active.get() || (!notch_poll && !hud_poll) {
+                    ctrl_rep.active.set(false);
+                    ctrl_rep.last_heavy.set(false);
+                    ctrl_rep.refresh_timer.stop();
+                    return;
+                }
+                if !hud_poll && is_morph_active(&ctrl_rep.morph_active_until) {
+                    return;
+                }
+                let heavy_rep = notch_poll && tab == 3;
+                ctrl_rep.last_heavy.set(heavy_rep);
+                let snap = ctrl_rep.collector.borrow_mut().sample_live(heavy_rep);
+                ctrl_rep.apply_snap(&app, snap, notch_poll);
+            },
+        );
+    }
+
     fn sync(self: &Rc<Self>, app: &AppWindow) {
         sync_notifications_tab(app);
         let tab = app.get_active_tab();
-        let should_poll =
+        let notch_poll =
             app.get_is_notch_visible() && app.get_is_expanded() && matches!(tab, 0 | 3);
-        let is_heavy = should_poll && tab == 3;
+        let hud_poll = self.hud_active.get();
+        let should_poll = notch_poll || hud_poll;
+        let is_heavy = notch_poll && tab == 3;
+        let desired_interval = if hud_poll { 750 } else { 1000 };
+
         if should_poll == self.active.get() {
-            // Switching Home -> Stats: fetch heavy Disk C: & I/O immediately
-            if is_heavy && !self.last_heavy.replace(true) && !is_morph_active(&self.morph_active_until) {
+            if should_poll
+                && is_heavy
+                && !self.last_heavy.replace(true)
+                && !is_morph_active(&self.morph_active_until)
+            {
                 let snap = self.collector.borrow_mut().sample_live(true);
-                apply_stats_snapshot(
-                    app,
-                    snap,
-                    &self.cpu_bars_model,
-                    &self.mem_bars_model,
-                    &self.gpu_bars_model,
-                );
+                self.apply_snap(app, snap, notch_poll);
             } else if !is_heavy {
                 self.last_heavy.set(false);
+            }
+            if should_poll
+                && self.refresh_timer.running()
+                && self.current_interval_ms.get() != desired_interval
+            {
+                self.start_refresh_loop(app, desired_interval);
             }
             return;
         }
@@ -1338,22 +1419,15 @@ impl StatsController {
 
         if should_poll {
             self.active.set(true);
-            // If an open morph animation is playing, defer the initial Stats/PDH read
-            // until the morph completes so animation frames stay unobstructed.
-            let delay_ms = if is_morph_active(&self.morph_active_until) {
+            // If only the notch (not the HUD) opened with a morph animation, defer PDH briefly.
+            let delay_ms = if !hud_poll && is_morph_active(&self.morph_active_until) {
                 320
             } else {
                 0
             };
             if delay_ms == 0 {
                 let baseline = self.collector.borrow_mut().sample_baseline(is_heavy);
-                apply_stats_snapshot(
-                    app,
-                    baseline,
-                    &self.cpu_bars_model,
-                    &self.mem_bars_model,
-                    &self.gpu_bars_model,
-                );
+                self.apply_snap(app, baseline, notch_poll);
             }
 
             let weak = app.as_weak();
@@ -1365,73 +1439,29 @@ impl StatsController {
                     let Some(app) = weak.upgrade() else {
                         return;
                     };
-                    if !ctrl.active.get()
-                        || !app.get_is_notch_visible()
-                        || !app.get_is_expanded()
-                        || !matches!(app.get_active_tab(), 0 | 3)
-                    {
+                    let tab_now = app.get_active_tab();
+                    let notch_now =
+                        app.get_is_notch_visible() && app.get_is_expanded() && matches!(tab_now, 0 | 3);
+                    let hud_now = ctrl.hud_active.get();
+                    if !ctrl.active.get() || (!notch_now && !hud_now) {
                         ctrl.active.set(false);
                         ctrl.last_heavy.set(false);
                         ctrl.refresh_timer.stop();
                         return;
                     }
 
-                    let heavy_now = app.get_active_tab() == 3;
+                    let heavy_now = notch_now && tab_now == 3;
                     ctrl.last_heavy.set(heavy_now);
                     if needs_baseline {
                         let baseline = ctrl.collector.borrow_mut().sample_baseline(heavy_now);
-                        apply_stats_snapshot(
-                            &app,
-                            baseline,
-                            &ctrl.cpu_bars_model,
-                            &ctrl.mem_bars_model,
-                            &ctrl.gpu_bars_model,
-                        );
+                        ctrl.apply_snap(&app, baseline, notch_now);
                     } else {
                         let snap = ctrl.collector.borrow_mut().sample_live(heavy_now);
-                        apply_stats_snapshot(
-                            &app,
-                            snap,
-                            &ctrl.cpu_bars_model,
-                            &ctrl.mem_bars_model,
-                            &ctrl.gpu_bars_model,
-                        );
+                        ctrl.apply_snap(&app, snap, notch_now);
                     }
 
-                    let weak_rep = app.as_weak();
-                    let ctrl_rep = Rc::clone(&ctrl);
-                    ctrl.refresh_timer.start(
-                        TimerMode::Repeated,
-                        Duration::from_millis(1000),
-                        move || {
-                            let Some(app) = weak_rep.upgrade() else {
-                                return;
-                            };
-                            if !ctrl_rep.active.get()
-                                || !app.get_is_notch_visible()
-                                || !app.get_is_expanded()
-                                || !matches!(app.get_active_tab(), 0 | 3)
-                            {
-                                ctrl_rep.active.set(false);
-                                ctrl_rep.last_heavy.set(false);
-                                ctrl_rep.refresh_timer.stop();
-                                return;
-                            }
-                            if is_morph_active(&ctrl_rep.morph_active_until) {
-                                return;
-                            }
-                            let heavy_rep = app.get_active_tab() == 3;
-                            ctrl_rep.last_heavy.set(heavy_rep);
-                            let snap = ctrl_rep.collector.borrow_mut().sample_live(heavy_rep);
-                            apply_stats_snapshot(
-                                &app,
-                                snap,
-                                &ctrl_rep.cpu_bars_model,
-                                &ctrl_rep.mem_bars_model,
-                                &ctrl_rep.gpu_bars_model,
-                            );
-                        },
-                    );
+                    let interval = if hud_now { 750 } else { 1000 };
+                    ctrl.start_refresh_loop(&app, interval);
                 });
         } else {
             self.active.set(false);
@@ -1461,10 +1491,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = AppWindow::new()?;
 
-    // Panic-safe taskbar restore hook so a crash never leaves a stuck taskbar
+    // Panic-safe taskbar & ETW restore hook so a crash never leaves stuck state
     taskbar::install_panic_restore_hook();
+    {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            fps::emergency_stop();
+            prev(info);
+        }));
+    }
 
-    // Load persistent config (%LOCALAPPDATA%\notchrs\config.json) and apply saved theme before first paint
+    // Load persistent config (%LOCALAPPDATA%\Taskpill\config.json) and apply saved theme before first paint
     let config_state = Rc::new(RefCell::new(config::load_config()));
     CONFIG_UI_CTX.with(|cell| {
         *cell.borrow_mut() = Some(config_state.clone());
@@ -1487,7 +1524,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fullscreen_auto_hide = Rc::new(Cell::new(config_state.borrow().fullscreen_auto_hide));
 
-    // Windows Taskbar controller: TranslucentTB XAML Diagnostics TAP + auto-hide-when-maximized (0% CPU when Default & OFF)
+    // Windows Taskbar controller: XAML Diagnostics TAP + auto-hide-when-maximized (0% CPU when Default & OFF)
     let taskbar_ctrl = Rc::new(RefCell::new(taskbar::TaskbarController::new()));
     let taskbar_timer = Rc::new(Timer::default());
     let read_taskbar_settings = {
@@ -1498,7 +1535,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 autohide_maximized: cfg.taskbar_autohide_max,
                 style: taskbar::TaskbarStyle::from_slug(&cfg.taskbar_style),
                 opacity_pct: cfg.taskbar_opacity,
-                dynamic_maximized: cfg.taskbar_dynamic_maximized,
             }
         })
     };
@@ -1619,13 +1655,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_mem_bars(ModelRc::from(mem_bars_model.clone()));
     app.set_gpu_bars(ModelRc::from(gpu_bars_model.clone()));
 
-    // Live Windows system stats controller (zero-idle: polls ONLY when visible + expanded on Home or Stats)
+    // On-demand, click-through In-Game Performance HUD controller (0 idle RAM when hidden)
+    let game_hud_ctrl = game_hud::GameHudController::new(config_state.clone());
+    let fps_ctrl = Rc::new(RefCell::new(fps::FpsController::new()));
+    let hotkey_mgr = Rc::new(RefCell::new(hotkeys::HotkeyManager::new()));
+    let hud_auto_shown_for_fs = Rc::new(Cell::new(false));
+    let hud_fs_suppressed = Rc::new(Cell::new(false));
+    let fps_poll_timer = Rc::new(Timer::default());
+    app.set_hud_enabled(config_state.borrow().hud_enabled);
+
+    // Live Windows system stats controller (zero-idle: polls ONLY when HUD visible OR notch expanded on Home/Stats)
     let stats_ctrl = StatsController::new(
+        game_hud_ctrl.clone(),
         cpu_bars_model,
         mem_bars_model,
         gpu_bars_model,
         morph_active_until.clone(),
     );
+
+    let sync_fps_engine = {
+        let config_state = config_state.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
+        let fps_ctrl = fps_ctrl.clone();
+        let fps_poll_timer = fps_poll_timer.clone();
+        let settings_ctrl = settings_ctrl.clone();
+        Rc::new(move || {
+            // Pure standard-user DXGI Desktop Duplication runs strictly while hud_show_fps && (hud_enabled || hud_visible)
+            let (cfg_fps, cfg_hud) = {
+                let c = config_state.borrow();
+                (c.hud_show_fps, c.hud_enabled)
+            };
+            let want_fps = cfg_fps && (cfg_hud || game_hud_ctrl.is_visible());
+            if want_fps {
+                fps_ctrl.borrow_mut().start();
+                let st = fps_ctrl.borrow().status();
+                settings_ctrl.sync_fps_status_if_open(cfg_fps, st);
+
+                let fps_ctrl_t = fps_ctrl.clone();
+                let hud_t = game_hud_ctrl.clone();
+                fps_poll_timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+                    let (reading, _) = fps_ctrl_t.borrow().poll();
+                    hud_t.apply_fps(reading);
+                });
+            } else {
+                fps_poll_timer.stop();
+                fps_ctrl.borrow_mut().stop();
+                game_hud_ctrl.apply_fps(fps::FpsReading::default());
+                settings_ctrl.sync_fps_status_if_open(cfg_fps, fps::FpsEngineStatus::Off);
+            }
+        })
+    };
+
+    let set_hud_visible_state = {
+        let game_hud_ctrl = game_hud_ctrl.clone();
+        let fps_ctrl = fps_ctrl.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let sync_fps_engine = sync_fps_engine.clone();
+        Rc::new(move |app: &AppWindow, visible: bool, in_fs: bool| {
+            app.set_hud_enabled(visible);
+            if visible {
+                let (reading, _) = fps_ctrl.borrow().poll();
+                game_hud_ctrl.show(in_fs, reading);
+                stats_ctrl.set_hud_active(app, true);
+                sync_fps_engine();
+            } else {
+                game_hud_ctrl.hide();
+                stats_ctrl.set_hud_active(app, false);
+                sync_fps_engine();
+            }
+        })
+    };
+
+    // Register initial passive Win32 global hotkeys (zero hooks, MOD_NOREPEAT)
+    {
+        let cfg = config_state.borrow();
+        hotkey_mgr
+            .borrow_mut()
+            .apply(&cfg.hotkey_overlay, &cfg.hotkey_hud);
+    }
+    if config_state.borrow().hud_enabled {
+        set_hud_visible_state(&app, true, false);
+    }
 
     // Native Win32 Keep Awake (Caffeine utility in Tools Tab 2)
     let keep_awake_ctrl = awake::KeepAwakeController::new();
@@ -1874,6 +1984,7 @@ fn collapse_notch_now(
     sync_connect_tab(app);
     region_shrink_deadline.set(Some(now + Duration::from_millis(350)));
     schedule_collapse_trim(collapse_trim_timer);
+    clear_gaming_overlay_and_maybe_resume_fs(app);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2378,6 +2489,7 @@ fn end_active_drag(
         let clipboard_ctrl = clipboard_ctrl.clone();
         let power_ctrl = power_ctrl.clone();
         let sync_taskbar_state = sync_taskbar_state.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
 
         Rc::new(move |app: &AppWindow| {
             fullscreen_hide_rgn_timer.stop();
@@ -2425,6 +2537,7 @@ fn end_active_drag(
             clipboard_ctrl.sync_timer(app);
             sync_connect_tab(app);
             sync_taskbar_state(true);
+            game_hud_ctrl.recover_after_wake();
         })
     };
 
@@ -2461,6 +2574,14 @@ fn end_active_drag(
         let settings_ctrl = settings_ctrl.clone();
         let settings_cbs_slot = settings_cbs_slot.clone();
         let sync_taskbar_state = sync_taskbar_state.clone();
+        let fps_ctrl = fps_ctrl.clone();
+        let hotkey_mgr = hotkey_mgr.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
+        let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
+        let hud_fs_suppressed = hud_fs_suppressed.clone();
+        let set_hud_visible_state = set_hud_visible_state.clone();
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let fullscreen_auto_hide = fullscreen_auto_hide.clone();
 
         cursor_poll_timer.start(TimerMode::Repeated, Duration::from_millis(24), move || {
             let Some(app) = weak.upgrade() else {
@@ -2499,6 +2620,9 @@ fn end_active_drag(
                 leave_deadline.set(None);
                 match action {
                     win32::ContextMenuAction::Quit => {
+                        fps_ctrl.borrow_mut().stop();
+                        hotkey_mgr.borrow_mut().unregister_all();
+                        game_hud_ctrl.hide();
                         taskbar::emergency_restore();
                         release_keep_awake();
                         let _ = slint::quit_event_loop();
@@ -2506,11 +2630,96 @@ fn end_active_drag(
                     }
                     win32::ContextMenuAction::Settings => {
                         if let Some(cbs) = settings_cbs_slot.borrow().as_ref() {
-                            settings_ctrl.open_or_focus(cbs);
+                            let hk = hotkey_mgr.borrow();
+                            settings_ctrl.open_or_focus(
+                                cbs,
+                                fps_ctrl.borrow().status(),
+                                hk.overlay_error.as_deref().unwrap_or(""),
+                                hk.hud_error.as_deref().unwrap_or(""),
+                            );
                         }
                     }
                     win32::ContextMenuAction::None => {}
                 }
+            }
+            // Passive Win32 global hotkeys (ID 101: In-Game Notch Overlay, ID 102: Performance HUD Toggle)
+            if win32::take_hotkey_overlay_dirty() {
+                let in_fs = win32::is_fullscreen_app_active(app.window());
+                if !app.get_is_notch_visible() {
+                    app.set_is_notch_visible(true);
+                    win32::set_window_visible(app.window(), true);
+                }
+                if app.get_is_expanded() {
+                    collapse_notch_now(
+                        &app,
+                        false,
+                        &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
+                        &morph_active_until,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                        &collapse_trim_timer,
+                    );
+                } else {
+                    if app.get_fullscreen_hidden() || (fullscreen_auto_hide.get() && in_fs) {
+                        GAMING_OVERLAY_OVERRIDE.set(true);
+                        fullscreen_hide_rgn_timer.stop();
+                        app.set_fullscreen_hidden(false);
+                    }
+                    open_notch_now(
+                        &app,
+                        &region_is_collapsed,
+                        &region_mode,
+                        &leave_deadline,
+                        &region_shrink_deadline,
+                        &allow_mid_collapse_reenter,
+                        &wide_shrink_deadline,
+                        &morph_active_until,
+                        &collapse_trim_timer,
+                        &wave_timer,
+                        &wave_phase,
+                        &stats_ctrl,
+                        &clipboard_ctrl,
+                    );
+                    win32::assert_window_topmost(app.window());
+                }
+            }
+            if win32::take_hotkey_hud_dirty() {
+                let in_fs = win32::is_fullscreen_app_active(app.window());
+                let next = !game_hud_ctrl.is_visible();
+                hud_auto_shown_for_fs.set(false);
+                if !next && in_fs {
+                    hud_fs_suppressed.set(true);
+                } else {
+                    hud_fs_suppressed.set(false);
+                }
+                {
+                    let mut cfg = config_state.borrow_mut();
+                    cfg.hud_enabled = next;
+                    config::save_config(&cfg);
+                }
+                set_hud_visible_state(&app, next, in_fs);
+                settings_ctrl.sync_hud_enabled_if_open(next);
+            }
+            // Publish exact visible pill/card rect to DXGI FPS worker so notch repaints never count as game FPS
+            if app.get_is_notch_visible() && !app.get_fullscreen_hidden() {
+                let (lw, lh) = if app.get_is_expanded() {
+                    (win32::EXPANDED_CARD_W, win32::EXPANDED_CARD_H)
+                } else if app.get_pill_live_wide() {
+                    (win32::WIDE_PILL_W, win32::WIDE_PILL_H)
+                } else {
+                    (win32::COLLAPSED_PILL_W, win32::COLLAPSED_PILL_H)
+                };
+                if let Some((nx, ny, nw, nh)) =
+                    win32::card_screen_rect_for_logical_size(app.window(), lw, lh)
+                {
+                    fps::set_notch_rect(nx, ny, nx + nw, ny + nh, true);
+                }
+            } else {
+                fps::set_notch_rect(0, 0, 0, 0, false);
             }
             // Safe Windhawk-style scroll on collapsed pill (passes straight through when expanded)
             {
@@ -2939,6 +3148,22 @@ fn end_active_drag(
         })
     };
 
+    // Register hook so collapsing an Alt+N In-Game Overlay immediately resumes Fullscreen Auto-Hide
+    {
+        let fullscreen_auto_hide_h = fullscreen_auto_hide.clone();
+        let enter_fs_h = enter_fullscreen_hide.clone();
+        RESUME_FS_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Rc::new(move |app: &AppWindow| {
+                if fullscreen_auto_hide_h.get()
+                    && app.get_is_notch_visible()
+                    && win32::is_fullscreen_app_active(app.window())
+                {
+                    enter_fs_h(app);
+                }
+            }));
+        });
+    }
+
     // Lightweight 500ms Fullscreen Detector (zero CPU impact, paused while actively dragging or morphing)
     let fullscreen_poll_timer = Timer::default();
     {
@@ -2950,13 +3175,37 @@ fn end_active_drag(
         let shelf_ctrl = shelf_ctrl.clone();
         let enter_fs = enter_fullscreen_hide.clone();
         let exit_fs = exit_fullscreen_hide.clone();
+        let config_state = config_state.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
+        let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
+        let hud_fs_suppressed = hud_fs_suppressed.clone();
+        let set_hud_visible_state = set_hud_visible_state.clone();
 
         fullscreen_poll_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            if !configured.get()
-                || is_dragging.get()
+            if !configured.get() {
+                return;
+            }
+            let in_fs = win32::is_fullscreen_app_active(app.window());
+            game_hud_ctrl.set_in_fullscreen(in_fs);
+
+            // Auto-show / auto-hide Performance HUD for fullscreen apps without clobbering manual setting
+            if in_fs {
+                let want_auto = config_state.borrow().hud_auto_show_fullscreen;
+                if want_auto && !game_hud_ctrl.is_visible() && !hud_fs_suppressed.get() {
+                    hud_auto_shown_for_fs.set(true);
+                    set_hud_visible_state(&app, true, true);
+                }
+            } else {
+                hud_fs_suppressed.set(false);
+                if hud_auto_shown_for_fs.replace(false) && !config_state.borrow().hud_enabled {
+                    set_hud_visible_state(&app, false, false);
+                }
+            }
+
+            if is_dragging.get()
                 || is_morph_active(&morph_active_until)
                 || shelf_ctrl.is_drag_out_active()
                 || !app.get_is_notch_visible()
@@ -2964,12 +3213,16 @@ fn end_active_drag(
                 return;
             }
             if !fullscreen_auto_hide.get() {
+                GAMING_OVERLAY_OVERRIDE.set(false);
                 exit_fs(&app);
                 return;
             }
-            if win32::is_fullscreen_app_active(app.window()) {
-                enter_fs(&app);
+            if in_fs {
+                if !GAMING_OVERLAY_OVERRIDE.get() {
+                    enter_fs(&app);
+                }
             } else {
+                GAMING_OVERLAY_OVERRIDE.set(false);
                 exit_fs(&app);
             }
         });
@@ -3526,6 +3779,7 @@ fn end_active_drag(
         let region_is_collapsed = region_is_collapsed.clone();
         let morph_active_until = morph_active_until.clone();
         let settings_ctrl = settings_ctrl.clone();
+        let game_hud_ctrl_t = game_hud_ctrl.clone();
         app.on_toggle_theme(move || {
             if let Some(app) = weak.upgrade() {
                 let next_id = (app.get_theme_id() + 1) % config::THEME_COUNT;
@@ -3534,7 +3788,9 @@ fn end_active_drag(
                 let mut cfg = config_state.borrow_mut();
                 cfg.set_theme_id(next_id);
                 config::save_config(&cfg);
+                drop(cfg);
                 settings_ctrl.sync_theme_if_open(next_id);
+                game_hud_ctrl_t.sync_appearance_and_layout();
                 sync_glass_after_theme_change(
                     &app,
                     &is_dragging,
@@ -3553,6 +3809,7 @@ fn end_active_drag(
         let region_is_collapsed = region_is_collapsed.clone();
         let morph_active_until = morph_active_until.clone();
         let settings_ctrl = settings_ctrl.clone();
+        let game_hud_ctrl_t = game_hud_ctrl.clone();
         app.on_select_theme(move |theme_id| {
             let clamped = theme_id.clamp(0, config::THEME_COUNT - 1);
             if let Some(app) = weak.upgrade() {
@@ -3561,7 +3818,9 @@ fn end_active_drag(
                 let mut cfg = config_state.borrow_mut();
                 cfg.set_theme_id(clamped);
                 config::save_config(&cfg);
+                drop(cfg);
                 settings_ctrl.sync_theme_if_open(clamped);
+                game_hud_ctrl_t.sync_appearance_and_layout();
                 sync_glass_after_theme_change(
                     &app,
                     &is_dragging,
@@ -3575,10 +3834,48 @@ fn end_active_drag(
     {
         let settings_ctrl = settings_ctrl.clone();
         let settings_cbs_slot = settings_cbs_slot.clone();
+        let fps_ctrl = fps_ctrl.clone();
+        let hotkey_mgr = hotkey_mgr.clone();
         app.on_open_settings(move || {
             if let Some(cbs) = settings_cbs_slot.borrow().as_ref() {
-                settings_ctrl.open_or_focus(cbs);
+                let hk = hotkey_mgr.borrow();
+                settings_ctrl.open_or_focus(
+                    cbs,
+                    fps_ctrl.borrow().status(),
+                    hk.overlay_error.as_deref().unwrap_or(""),
+                    hk.hud_error.as_deref().unwrap_or(""),
+                );
             }
+        });
+    }
+    // 2-way synced Game HUD quick toggle chip in Tools (Tab 2)
+    {
+        let weak = app.as_weak();
+        let config_state = config_state.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
+        let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
+        let hud_fs_suppressed = hud_fs_suppressed.clone();
+        let set_hud_visible_state = set_hud_visible_state.clone();
+        let settings_ctrl = settings_ctrl.clone();
+        app.on_toggle_game_hud(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let in_fs = win32::is_fullscreen_app_active(app.window());
+            let next = !game_hud_ctrl.is_visible();
+            hud_auto_shown_for_fs.set(false);
+            if !next && in_fs {
+                hud_fs_suppressed.set(true);
+            } else {
+                hud_fs_suppressed.set(false);
+            }
+            {
+                let mut cfg = config_state.borrow_mut();
+                cfg.hud_enabled = next;
+                config::save_config(&cfg);
+            }
+            set_hud_visible_state(&app, next, in_fs);
+            settings_ctrl.sync_hud_enabled_if_open(next);
         });
     }
     {
@@ -3947,11 +4244,19 @@ fn end_active_drag(
     }
 
     // In-notch Quit button (uses the exact same clean shutdown path as Tray -> Quit)
-    app.on_request_quit(|| {
-        taskbar::emergency_restore();
-        release_keep_awake();
-        let _ = slint::quit_event_loop();
-    });
+    {
+        let fps_ctrl = fps_ctrl.clone();
+        let hotkey_mgr = hotkey_mgr.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
+        app.on_request_quit(move || {
+            fps_ctrl.borrow_mut().stop();
+            hotkey_mgr.borrow_mut().unregister_all();
+            game_hud_ctrl.hide();
+            taskbar::emergency_restore();
+            release_keep_awake();
+            let _ = slint::quit_event_loop();
+        });
+    }
 
     // System tray setup & MenuEvent polling timer
     let tray_state = tray::create_tray(fullscreen_auto_hide.get())?;
@@ -4000,6 +4305,7 @@ fn end_active_drag(
                 let region_mode = region_mode.clone();
                 let region_is_collapsed = region_is_collapsed.clone();
                 let morph_active_until = morph_active_until.clone();
+                let game_hud_ctrl_t = game_hud_ctrl.clone();
                 Rc::new(move |theme_id| {
                     let clamped = theme_id.clamp(0, config::THEME_COUNT - 1);
                     if let Some(app) = weak.upgrade() {
@@ -4008,6 +4314,8 @@ fn end_active_drag(
                         let mut cfg = config_state.borrow_mut();
                         cfg.set_theme_id(clamped);
                         config::save_config(&cfg);
+                        drop(cfg);
+                        game_hud_ctrl_t.sync_appearance_and_layout();
                         sync_glass_after_theme_change(
                             &app,
                             &is_dragging,
@@ -4209,11 +4517,292 @@ fn end_active_drag(
                     }
                 })
             },
-            on_request_quit: Rc::new(|| {
-                taskbar::emergency_restore();
-                release_keep_awake();
-                let _ = slint::quit_event_loop();
-            }),
+            on_hud_enabled_toggled: {
+                let weak = app.as_weak();
+                let config_state = config_state.clone();
+                let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
+                let hud_fs_suppressed = hud_fs_suppressed.clone();
+                let set_hud_visible_state = set_hud_visible_state.clone();
+                Rc::new(move |enabled| {
+                    let Some(app) = weak.upgrade() else {
+                        return;
+                    };
+                    let in_fs = win32::is_fullscreen_app_active(app.window());
+                    hud_auto_shown_for_fs.set(false);
+                    if !enabled && in_fs {
+                        hud_fs_suppressed.set(true);
+                    } else {
+                        hud_fs_suppressed.set(false);
+                    }
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_enabled = enabled;
+                        config::save_config(&cfg);
+                    }
+                    set_hud_visible_state(&app, enabled, in_fs);
+                })
+            },
+            on_hud_auto_show_fs_toggled: {
+                let config_state = config_state.clone();
+                let weak = app.as_weak();
+                let hud_auto_shown_for_fs = hud_auto_shown_for_fs.clone();
+                let hud_fs_suppressed = hud_fs_suppressed.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                let set_hud_visible_state = set_hud_visible_state.clone();
+                Rc::new(move |enabled| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_auto_show_fullscreen = enabled;
+                        config::save_config(&cfg);
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        let in_fs = win32::is_fullscreen_app_active(app.window());
+                        if enabled && in_fs && !game_hud_ctrl.is_visible() && !hud_fs_suppressed.get() {
+                            hud_auto_shown_for_fs.set(true);
+                            set_hud_visible_state(&app, true, true);
+                        } else if !enabled
+                            && hud_auto_shown_for_fs.replace(false)
+                            && !config_state.borrow().hud_enabled
+                        {
+                            set_hud_visible_state(&app, false, in_fs);
+                        }
+                    }
+                })
+            },
+            on_hud_layout_changed: {
+                let config_state = config_state.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move |layout_id| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_layout = config::hud_id_to_layout(layout_id).to_string();
+                        config::save_config(&cfg);
+                    }
+                    game_hud_ctrl.sync_appearance_and_layout();
+                })
+            },
+            on_hud_corner_changed: {
+                let config_state = config_state.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move |corner_id| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_corner = config::hud_id_to_corner(corner_id).to_string();
+                        config::save_config(&cfg);
+                    }
+                    game_hud_ctrl.sync_appearance_and_layout();
+                })
+            },
+            on_hud_opacity_changed: {
+                let config_state = config_state.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move |pct| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_opacity = pct.clamp(50.0, 100.0);
+                        config::save_config(&cfg);
+                    }
+                    game_hud_ctrl.sync_appearance_and_layout();
+                })
+            },
+            on_hud_theme_changed: {
+                let config_state = config_state.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move |theme_id| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_theme = config::hud_id_to_theme(theme_id).to_string();
+                        config::save_config(&cfg);
+                    }
+                    game_hud_ctrl.sync_appearance_and_layout();
+                })
+            },
+            on_hud_text_color_changed: {
+                let config_state = config_state.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move |color_id| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_text_color = config::hud_id_to_text_color(color_id).to_string();
+                        config::save_config(&cfg);
+                    }
+                    game_hud_ctrl.sync_appearance_and_layout();
+                })
+            },
+            on_hud_metric_toggled: {
+                let config_state = config_state.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move |idx, val| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        match idx {
+                            0 => cfg.hud_show_cpu = val,
+                            1 => cfg.hud_show_gpu = val,
+                            2 => cfg.hud_show_temp = val,
+                            3 => cfg.hud_show_ram = val,
+                            _ => {}
+                        }
+                        config::save_config(&cfg);
+                    }
+                    game_hud_ctrl.sync_appearance_and_layout();
+                })
+            },
+            on_hud_fps_toggled: {
+                let config_state = config_state.clone();
+                let sync_fps_engine = sync_fps_engine.clone();
+                Rc::new(move |enabled| {
+                    {
+                        let mut cfg = config_state.borrow_mut();
+                        cfg.hud_show_fps = enabled;
+                        config::save_config(&cfg);
+                    }
+                    sync_fps_engine();
+                })
+            },
+            on_hotkey_recording_changed: {
+                let hotkey_mgr = hotkey_mgr.clone();
+                let config_state = config_state.clone();
+                let settings_ctrl = settings_ctrl.clone();
+                Rc::new(move |recording| {
+                    if recording {
+                        hotkey_mgr.borrow_mut().suspend();
+                    } else {
+                        let (ov, hud) = {
+                            let cfg = config_state.borrow();
+                            (cfg.hotkey_overlay.clone(), cfg.hotkey_hud.clone())
+                        };
+                        let mut hk = hotkey_mgr.borrow_mut();
+                        hk.resume(&ov, &hud);
+                        settings_ctrl.sync_hotkeys_if_open(
+                            &ov,
+                            hk.overlay_error.as_deref().unwrap_or(""),
+                            &hud,
+                            hk.hud_error.as_deref().unwrap_or(""),
+                            false,
+                        );
+                    }
+                })
+            },
+            on_hotkey_key_pressed: {
+                let config_state = config_state.clone();
+                let hotkey_mgr = hotkey_mgr.clone();
+                let settings_ctrl = settings_ctrl.clone();
+                Rc::new(move |target, ctrl, alt, shift, text| {
+                    let (cur_ov, cur_hud) = {
+                        let cfg = config_state.borrow();
+                        (cfg.hotkey_overlay.clone(), cfg.hotkey_hud.clone())
+                    };
+                    let other_raw = if target == 1 {
+                        cur_hud.as_str()
+                    } else {
+                        cur_ov.as_str()
+                    };
+                    match hotkeys::evaluate_captured_key(ctrl, alt, shift, &text, other_raw) {
+                        hotkeys::CaptureResult::IgnoreModifier => {}
+                        hotkeys::CaptureResult::Cancel => {
+                            let mut hk = hotkey_mgr.borrow_mut();
+                            hk.resume(&cur_ov, &cur_hud);
+                            settings_ctrl.sync_hotkeys_if_open(
+                                &cur_ov,
+                                hk.overlay_error.as_deref().unwrap_or(""),
+                                &cur_hud,
+                                hk.hud_error.as_deref().unwrap_or(""),
+                                true,
+                            );
+                        }
+                        hotkeys::CaptureResult::Rejected(msg) => {
+                            settings_ctrl.set_hotkey_inline_error_if_open(target, msg);
+                        }
+                        hotkeys::CaptureResult::Accepted(spec) => {
+                            let canon = spec.canonical();
+                            let (next_ov, next_hud) = {
+                                let mut cfg = config_state.borrow_mut();
+                                if target == 1 {
+                                    cfg.hotkey_overlay = canon;
+                                } else {
+                                    cfg.hotkey_hud = canon;
+                                }
+                                config::save_config(&cfg);
+                                (cfg.hotkey_overlay.clone(), cfg.hotkey_hud.clone())
+                            };
+                            let mut hk = hotkey_mgr.borrow_mut();
+                            hk.resume(&next_ov, &next_hud);
+                            settings_ctrl.sync_hotkeys_if_open(
+                                &next_ov,
+                                hk.overlay_error.as_deref().unwrap_or(""),
+                                &next_hud,
+                                hk.hud_error.as_deref().unwrap_or(""),
+                                true,
+                            );
+                        }
+                    }
+                })
+            },
+            on_hotkey_clear: {
+                let config_state = config_state.clone();
+                let hotkey_mgr = hotkey_mgr.clone();
+                let settings_ctrl = settings_ctrl.clone();
+                Rc::new(move |target| {
+                    let (next_ov, next_hud) = {
+                        let mut cfg = config_state.borrow_mut();
+                        if target == 1 {
+                            cfg.hotkey_overlay = "Off".to_string();
+                        } else if target == 2 {
+                            cfg.hotkey_hud = "Off".to_string();
+                        }
+                        config::save_config(&cfg);
+                        (cfg.hotkey_overlay.clone(), cfg.hotkey_hud.clone())
+                    };
+                    let mut hk = hotkey_mgr.borrow_mut();
+                    hk.resume(&next_ov, &next_hud);
+                    settings_ctrl.sync_hotkeys_if_open(
+                        &next_ov,
+                        hk.overlay_error.as_deref().unwrap_or(""),
+                        &next_hud,
+                        hk.hud_error.as_deref().unwrap_or(""),
+                        true,
+                    );
+                })
+            },
+            on_hotkey_reset: {
+                let config_state = config_state.clone();
+                let hotkey_mgr = hotkey_mgr.clone();
+                let settings_ctrl = settings_ctrl.clone();
+                Rc::new(move |target| {
+                    let (next_ov, next_hud) = {
+                        let mut cfg = config_state.borrow_mut();
+                        if target == 1 {
+                            cfg.hotkey_overlay = hotkeys::DEFAULT_OVERLAY_HOTKEY.to_string();
+                        } else if target == 2 {
+                            cfg.hotkey_hud = hotkeys::DEFAULT_HUD_HOTKEY.to_string();
+                        }
+                        config::save_config(&cfg);
+                        (cfg.hotkey_overlay.clone(), cfg.hotkey_hud.clone())
+                    };
+                    let mut hk = hotkey_mgr.borrow_mut();
+                    hk.resume(&next_ov, &next_hud);
+                    settings_ctrl.sync_hotkeys_if_open(
+                        &next_ov,
+                        hk.overlay_error.as_deref().unwrap_or(""),
+                        &next_hud,
+                        hk.hud_error.as_deref().unwrap_or(""),
+                        true,
+                    );
+                })
+            },
+            on_request_quit: {
+                let fps_ctrl = fps_ctrl.clone();
+                let hotkey_mgr = hotkey_mgr.clone();
+                let game_hud_ctrl = game_hud_ctrl.clone();
+                Rc::new(move || {
+                    fps_ctrl.borrow_mut().stop();
+                    hotkey_mgr.borrow_mut().unregister_all();
+                    game_hud_ctrl.hide();
+                    taskbar::emergency_restore();
+                    release_keep_awake();
+                    let _ = slint::quit_event_loop();
+                })
+            },
         });
         *settings_cbs_slot.borrow_mut() = Some(cbs);
     }
@@ -4254,6 +4843,9 @@ fn end_active_drag(
         let drag_timer = drag_timer.clone();
         let trigger_screen_record = trigger_screen_record.clone();
         let morph_active_until = morph_active_until.clone();
+        let fps_ctrl = fps_ctrl.clone();
+        let hotkey_mgr = hotkey_mgr.clone();
+        let game_hud_ctrl = game_hud_ctrl.clone();
 
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
             if is_morph_active(&morph_active_until) {
@@ -4261,13 +4853,22 @@ fn end_active_drag(
             }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == quit_id {
+                    fps_ctrl.borrow_mut().stop();
+                    hotkey_mgr.borrow_mut().unregister_all();
+                    game_hud_ctrl.hide();
                     taskbar::emergency_restore();
                     release_keep_awake();
                     let _ = slint::quit_event_loop();
                     return;
                 } else if event.id == settings_id {
                     if let Some(cbs) = settings_cbs_slot.borrow().as_ref() {
-                        settings_ctrl.open_or_focus(cbs);
+                        let hk = hotkey_mgr.borrow();
+                        settings_ctrl.open_or_focus(
+                            cbs,
+                            fps_ctrl.borrow().status(),
+                            hk.overlay_error.as_deref().unwrap_or(""),
+                            hk.hud_error.as_deref().unwrap_or(""),
+                        );
                     }
                 } else if event.id == switch_theme_id {
                     if let Some(app) = weak.upgrade() {
@@ -4277,7 +4878,9 @@ fn end_active_drag(
                         let mut cfg = config_state.borrow_mut();
                         cfg.set_theme_id(next_id);
                         config::save_config(&cfg);
+                        drop(cfg);
                         settings_ctrl.sync_theme_if_open(next_id);
+                        game_hud_ctrl.sync_appearance_and_layout();
                         sync_glass_after_theme_change(
                             &app,
                             &is_dragging,
@@ -4381,8 +4984,16 @@ fn end_active_drag(
     }
 
     app.run()?;
+    fps_poll_timer.stop();
+    fps_ctrl.borrow_mut().stop();
+    fps::emergency_stop();
+    hotkey_mgr.borrow_mut().unregister_all();
+    game_hud_ctrl.hide();
     taskbar_ctrl.borrow_mut().restore_all();
     share_ctrl.stop_session(None);
+    RESUME_FS_HOOK.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     win32::unregister_power_setting_notification();
     win32::unregister_session_notification();
     win32::unregister_clipboard_listener();

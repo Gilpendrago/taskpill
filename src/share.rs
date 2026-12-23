@@ -18,6 +18,8 @@ use crate::{AppWindow, win32};
 
 const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MB hard cap
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const QR_TARGET_PX: usize = 160;
 const QR_QUIET_MODULES: usize = 4;
 
@@ -173,9 +175,62 @@ impl ShareController {
 }
 
 fn generate_session_token() -> String {
-    use std::hash::{BuildHasher, Hasher, RandomState};
-    let hash = RandomState::new().build_hasher().finish();
-    format!("{:010x}", hash & 0xFF_FFFF_FFFF)
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    type FnBCryptGenRandom =
+        unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32;
+
+    let mut bytes = [0u8; 8];
+    let mut filled = false;
+    unsafe {
+        let dll: Vec<u16> = "bcrypt.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if !hmod.is_null() {
+            if let Some(proc_ptr) = GetProcAddress(hmod, b"BCryptGenRandom\0".as_ptr()) {
+                let gen_random: FnBCryptGenRandom = core::mem::transmute(proc_ptr);
+                let status = gen_random(
+                    core::ptr::null_mut(),
+                    bytes.as_mut_ptr(),
+                    bytes.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                );
+                if status == 0 {
+                    filled = true;
+                }
+            }
+            FreeLibrary(hmod);
+        }
+    }
+    if !filled {
+        use std::hash::{BuildHasher, Hasher, RandomState};
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        bytes = h.finish().to_le_bytes();
+    }
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn is_rfc1918_private(ip: Ipv4Addr) -> bool {
@@ -414,23 +469,31 @@ fn handle_connection(
     token: &str,
     shared_files: &Arc<Mutex<Vec<ShareFileMeta>>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
     let Some(req) = read_http_request(&mut stream) else {
         return;
     };
 
-    let prefix = format!("/{token}");
-    let Some(rest) = req.path.strip_prefix(&prefix) else {
+    let Some(after_root) = req.path.strip_prefix('/') else {
         send_simple_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"Forbidden");
         return;
     };
-
-    if !rest.is_empty() && !rest.starts_with('/') {
+    let (candidate_tok, rest) = match after_root.split_once('/') {
+        Some((t, r)) => (t, r),
+        None => (after_root, ""),
+    };
+    if !constant_time_eq(candidate_tok, token) {
         send_simple_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"Forbidden");
         return;
     }
+    let rest_slash = if rest.is_empty() {
+        String::new()
+    } else {
+        format!("/{rest}")
+    };
+    let rest = rest_slash.as_str();
 
     if (req.method == "GET" || req.method == "HEAD") && (rest.is_empty() || rest == "/") {
         let files = shared_files
@@ -686,7 +749,12 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub fn sanitize_filename(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let no_nul: String = raw.chars().filter(|&c| c != '\0').collect();
+    let tail = no_nul.rsplit(['/', '\\']).next().unwrap_or(&no_nul);
+    let base = Path::new(tail)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(tail);
     let mut cleaned: String = base
         .chars()
         .filter(|&c| {
@@ -744,9 +812,9 @@ pub fn sanitize_filename(raw: &str) -> String {
     candidate
 }
 
-fn downloads_notchrs_dir() -> Option<PathBuf> {
+fn downloads_taskpill_dir() -> Option<PathBuf> {
     let profile = std::env::var_os("USERPROFILE")?;
-    Some(PathBuf::from(profile).join("Downloads").join("Notchrs"))
+    Some(PathBuf::from(profile).join("Downloads").join("Taskpill"))
 }
 
 pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
@@ -797,8 +865,17 @@ fn handle_file_upload(stream: &mut TcpStream, req: &ParsedRequest, stop_flag: &A
         );
         return;
     };
+    if content_length > MAX_UPLOAD_BYTES {
+        send_simple_response(
+            stream,
+            "413 Payload Too Large",
+            "text/plain; charset=utf-8",
+            b"File exceeds 100 MB limit",
+        );
+        return;
+    }
 
-    let Some(dest_dir) = downloads_notchrs_dir() else {
+    let Some(dest_dir) = downloads_taskpill_dir() else {
         send_simple_response(
             stream,
             "500 Internal Server Error",
@@ -816,10 +893,28 @@ fn handle_file_upload(stream: &mut TcpStream, req: &ParsedRequest, stop_flag: &A
         );
         return;
     }
+    let Ok(canon_dir) = dest_dir.canonicalize() else {
+        send_simple_response(
+            stream,
+            "500 Internal Server Error",
+            "text/plain; charset=utf-8",
+            b"Failed to resolve destination folder",
+        );
+        return;
+    };
 
     let raw_name = parse_query_name(&req.query).unwrap_or_else(|| String::from("upload.bin"));
     let safe_name = sanitize_filename(&raw_name);
-    let dest_path = unique_destination_path(&dest_dir, &safe_name);
+    let dest_path = unique_destination_path(&canon_dir, &safe_name);
+    if dest_path.parent() != Some(canon_dir.as_path()) || dest_path.file_name().is_none() {
+        send_simple_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"Invalid filename",
+        );
+        return;
+    }
     let saved_name = dest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -892,7 +987,7 @@ fn handle_file_upload(stream: &mut TcpStream, req: &ParsedRequest, stop_flag: &A
     }
     drop(writer);
 
-    let notify_path = dest_path.clone();
+    let notify_path = dest_dir.join(&saved_name);
     let notify_name = saved_name.clone();
     let _ = slint::invoke_from_event_loop(move || {
         ShelfController::add_uploaded_path(notify_path);
@@ -907,7 +1002,18 @@ fn handle_file_upload(stream: &mut TcpStream, req: &ParsedRequest, stop_flag: &A
         });
     });
 
-    let json_name = saved_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut json_name = String::with_capacity(saved_name.len());
+    for ch in saved_name.chars() {
+        match ch {
+            '\\' => json_name.push_str("\\\\"),
+            '"' => json_name.push_str("\\\""),
+            '\n' => json_name.push_str("\\n"),
+            '\r' => json_name.push_str("\\r"),
+            '\t' => json_name.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => json_name.push(c),
+        }
+    }
     let body = format!("{{\"ok\":true,\"name\":\"{json_name}\"}}");
     send_simple_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
 }
@@ -931,7 +1037,7 @@ fn render_mobile_html(token: &str, files: &[ShareFileMeta]) -> String {
     let mut rows_html = String::new();
     if files.is_empty() {
         rows_html.push_str(
-            r#"<div class="empty">No files on PC Shelf yet.<br>Drop files onto NotchRS on your PC, or send files from your phone below.</div>"#,
+            r#"<div class="empty">No files on PC Shelf yet.<br>Drop files onto Taskpill on your PC, or send files from your phone below.</div>"#,
         );
     } else {
         for (idx, f) in files.iter().enumerate() {
@@ -955,7 +1061,7 @@ fn render_mobile_html(token: &str, files: &[ShareFileMeta]) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>NotchRS · Phone Transfer</title>
+<title>Taskpill · Phone Transfer</title>
 <style>
 :root{{--bg:#09090d;--card:#12131b;--bd:rgba(255,255,255,.11);--tx:#f8fafc;--mut:#94a3b8;--acc:#38bdf8;--acc2:#7dd3fc}}
 *{{box-sizing:border-box}}
@@ -986,7 +1092,7 @@ input[type=file]{{display:none}}
 <body>
 <div class="wrap">
   <div class="hdr">
-    <div class="brand"><span class="dot"></span>NotchRS Shelf</div>
+    <div class="brand"><span class="dot"></span>Taskpill Shelf</div>
     <span class="pill">Local Wi-Fi</span>
   </div>
 
@@ -1095,8 +1201,21 @@ mod tests {
     }
 
     #[test]
+    fn generates_16_char_csprng_token_and_escapes_html() {
+        let t1 = generate_session_token();
+        let t2 = generate_session_token();
+        assert_eq!(t1.len(), 16);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+        assert_eq!(
+            escape_html("<script>alert('x\"&')</script>"),
+            "&lt;script&gt;alert(&#39;x&quot;&amp;&#39;)&lt;/script&gt;"
+        );
+    }
+
+    #[test]
     fn http_server_enforces_token_and_streams_range_downloads() {
-        let dir = std::env::temp_dir().join(format!("notchrs_share_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("taskpill_share_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let sample_path = dir.join("payload.txt");
         std::fs::write(&sample_path, b"0123456789ABCDEF").unwrap();
@@ -1114,7 +1233,7 @@ mod tests {
 
         let stop_bg = stop.clone();
         let handle = std::thread::spawn(move || {
-            run_accept_loop(listener, stop_bg, String::from("abc123def0"), files);
+            run_accept_loop(listener, stop_bg, String::from("abc123def0123456"), files);
         });
 
         let send_req = |raw: &str| -> String {
@@ -1128,16 +1247,21 @@ mod tests {
         let forbidden = send_req("GET /wrongtoken HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(forbidden.starts_with("HTTP/1.1 403 Forbidden"));
 
-        let page = send_req("GET /abc123def0 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let page = send_req("GET /abc123def0123456 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(page.starts_with("HTTP/1.1 200 OK"));
         assert!(page.contains("payload.txt"));
 
         let partial = send_req(
-            "GET /abc123def0/download/0 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\n\r\n",
+            "GET /abc123def0123456/download/0 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\n\r\n",
         );
         assert!(partial.starts_with("HTTP/1.1 206 Partial Content"));
         assert!(partial.contains("Content-Range: bytes 4-9/16"));
         assert!(partial.ends_with("\r\n\r\n456789"));
+
+        let too_big = send_req(
+            "POST /abc123def0123456/upload?name=big.bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000000\r\n\r\n",
+        );
+        assert!(too_big.starts_with("HTTP/1.1 413 Payload Too Large"));
 
         stop.store(true, Ordering::Release);
         let _ = handle.join();

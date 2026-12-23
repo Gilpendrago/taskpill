@@ -65,7 +65,7 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
     let icon = generate_notch_icon(32, 32)?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("NotchRS")
+        .with_tooltip("Taskpill")
         .with_icon(icon)
         .build()?;
 

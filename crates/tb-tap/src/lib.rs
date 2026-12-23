@@ -40,8 +40,8 @@ const INVALID_HANDLE: HANDLE = (-1isize) as HANDLE;
 const STATE_MAGIC: u32 = 0x4E54_4231; // "NTB1"
 const STATE_VERSION: u32 = 1;
 const MODE_DEFAULT: u32 = 0;
-const STATE_MAP_NAME: &str = "Local\\notchrs_tb_tap_state";
-const STATE_EVENT_NAME: &str = "Local\\notchrs_tb_tap_event";
+const STATE_MAP_NAME: &str = "Local\\taskpill_tb_tap_state";
+const STATE_EVENT_NAME: &str = "Local\\taskpill_tb_tap_event";
 
 #[repr(C)]
 struct SharedTbState {
@@ -68,7 +68,7 @@ pub struct Guid {
 }
 
 // {7A4C9E21-5B38-4F62-9D14-2E8C6B0F3A71}
-const CLSID_NOTCHRS_TB_TAP: Guid = Guid {
+const CLSID_TASKPILL_TB_TAP: Guid = Guid {
     data1: 0x7A4C_9E21,
     data2: 0x5B38,
     data3: 0x4F62,
@@ -1353,7 +1353,7 @@ unsafe extern "system" fn monitor_thread_proc(param: *mut c_void) -> u32 {
             if Some(signaled) == idx_shut {
                 break;
             } else if Some(signaled) == idx_host {
-                // Host notchrs.exe exited or crashed: restore taskbar Opacity = 1.0 immediately!
+                // Host taskpill.exe exited or crashed: restore taskbar Opacity = 1.0 immediately!
                 if !tap.cleanup_started.swap(true, Ordering::AcqRel) {
                     let done = CreateEventW(null(), 1, 0, null());
                     if TaskbarTap::dispatch_to_ui(owner, true, MODE_DEFAULT, done) && !done.is_null()
@@ -1807,7 +1807,7 @@ pub extern "system" fn DllGetClassObject(
         if rclsid.is_null() || riid.is_null() {
             return E_INVALIDARG;
         }
-        if *rclsid != CLSID_NOTCHRS_TB_TAP {
+        if *rclsid != CLSID_TASKPILL_TB_TAP {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let target = *riid;

@@ -18,10 +18,24 @@ pub struct AppConfig {
     pub taskbar_autohide_max: bool,
     pub taskbar_style: String,
     pub taskbar_opacity: f32,
-    pub taskbar_dynamic_maximized: bool,
     pub weather_unit: String,
     pub weather_custom_city: Option<String>,
     pub show_notifications: bool,
+    // Step 4 gaming & global hotkey settings (backwards-compatible defaults)
+    pub hotkey_overlay: String,
+    pub hotkey_hud: String,
+    pub hud_enabled: bool,
+    pub hud_auto_show_fullscreen: bool,
+    pub hud_layout: String,
+    pub hud_corner: String,
+    pub hud_opacity: f32,
+    pub hud_theme: String,
+    pub hud_text_color: String,
+    pub hud_show_cpu: bool,
+    pub hud_show_gpu: bool,
+    pub hud_show_temp: bool,
+    pub hud_show_ram: bool,
+    pub hud_show_fps: bool,
 }
 
 impl Default for AppConfig {
@@ -42,10 +56,23 @@ impl Default for AppConfig {
             taskbar_autohide_max: false,
             taskbar_style: "default".to_string(),
             taskbar_opacity: 55.0,
-            taskbar_dynamic_maximized: true,
             weather_unit: "c".to_string(),
             weather_custom_city: None,
             show_notifications: true,
+            hotkey_overlay: "Alt+N".to_string(),
+            hotkey_hud: "Alt+O".to_string(),
+            hud_enabled: false,
+            hud_auto_show_fullscreen: false,
+            hud_layout: "compact".to_string(),
+            hud_corner: "top-left".to_string(),
+            hud_opacity: 90.0,
+            hud_theme: "obsidian".to_string(),
+            hud_text_color: "auto".to_string(),
+            hud_show_cpu: true,
+            hud_show_gpu: true,
+            hud_show_temp: true,
+            hud_show_ram: true,
+            hud_show_fps: false,
         }
     }
 }
@@ -157,6 +184,153 @@ pub fn normalize_weather_unit(unit: &str) -> &'static str {
     }
 }
 
+pub fn normalize_hud_layout(layout: &str) -> &'static str {
+    if layout.eq_ignore_ascii_case("bar") || layout.eq_ignore_ascii_case("horizontal") {
+        "bar"
+    } else {
+        "compact"
+    }
+}
+
+pub fn hud_layout_to_id(layout: &str) -> i32 {
+    if normalize_hud_layout(layout) == "bar" {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn hud_id_to_layout(id: i32) -> &'static str {
+    if id == 0 { "bar" } else { "compact" }
+}
+
+pub fn normalize_hud_corner(corner: &str) -> &'static str {
+    if corner.eq_ignore_ascii_case("top-right") {
+        "top-right"
+    } else if corner.eq_ignore_ascii_case("bottom-left") {
+        "bottom-left"
+    } else if corner.eq_ignore_ascii_case("bottom-right") {
+        "bottom-right"
+    } else {
+        "top-left"
+    }
+}
+
+pub fn hud_corner_to_id(corner: &str) -> i32 {
+    match normalize_hud_corner(corner) {
+        "top-right" => 1,
+        "bottom-left" => 2,
+        "bottom-right" => 3,
+        _ => 0,
+    }
+}
+
+pub fn hud_id_to_corner(id: i32) -> &'static str {
+    match id {
+        1 => "top-right",
+        2 => "bottom-left",
+        3 => "bottom-right",
+        _ => "top-left",
+    }
+}
+
+pub fn normalize_hud_theme(theme: &str) -> &'static str {
+    if theme.eq_ignore_ascii_case("match") {
+        "match"
+    } else if theme.eq_ignore_ascii_case("pure_black") {
+        "pure_black"
+    } else if theme.eq_ignore_ascii_case("midnight") {
+        "midnight"
+    } else if theme.eq_ignore_ascii_case("emerald") {
+        "emerald"
+    } else if theme.eq_ignore_ascii_case("amber") {
+        "amber"
+    } else if theme.eq_ignore_ascii_case("slate") {
+        "slate"
+    } else if theme.eq_ignore_ascii_case("light") {
+        "light"
+    } else {
+        "obsidian"
+    }
+}
+
+pub fn hud_theme_to_id(theme: &str) -> i32 {
+    match normalize_hud_theme(theme) {
+        "match" => 0,
+        "pure_black" => 2,
+        "midnight" => 3,
+        "emerald" => 4,
+        "amber" => 5,
+        "slate" => 6,
+        "light" => 7,
+        _ => 1, // obsidian
+    }
+}
+
+pub fn hud_id_to_theme(id: i32) -> &'static str {
+    match id {
+        0 => "match",
+        2 => "pure_black",
+        3 => "midnight",
+        4 => "emerald",
+        5 => "amber",
+        6 => "slate",
+        7 => "light",
+        _ => "obsidian",
+    }
+}
+
+pub fn normalize_hud_text_color(color: &str) -> &'static str {
+    if color.eq_ignore_ascii_case("white") {
+        "white"
+    } else if color.eq_ignore_ascii_case("green") {
+        "green"
+    } else if color.eq_ignore_ascii_case("cyan") {
+        "cyan"
+    } else if color.eq_ignore_ascii_case("amber") {
+        "amber"
+    } else if color.eq_ignore_ascii_case("rose") {
+        "rose"
+    } else if color.eq_ignore_ascii_case("violet") {
+        "violet"
+    } else {
+        "auto"
+    }
+}
+
+pub fn hud_text_color_to_id(color: &str) -> i32 {
+    match normalize_hud_text_color(color) {
+        "white" => 1,
+        "green" => 2,
+        "cyan" => 3,
+        "amber" => 4,
+        "rose" => 5,
+        "violet" => 6,
+        _ => 0,
+    }
+}
+
+pub fn hud_id_to_text_color(id: i32) -> &'static str {
+    match id {
+        1 => "white",
+        2 => "green",
+        3 => "cyan",
+        4 => "amber",
+        5 => "rose",
+        6 => "violet",
+        _ => "auto",
+    }
+}
+
+pub fn normalize_hotkey_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+        "Off".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn expanded_corner_radius_from_pct(pct: f32) -> f64 {
     let clamped = if pct.is_finite() {
         pct.clamp(50.0, 100.0)
@@ -214,10 +388,26 @@ impl AppConfig {
                 self.weather_custom_city = Some(trimmed.to_string());
             }
         }
+        self.hotkey_overlay = normalize_hotkey_value(&self.hotkey_overlay);
+        self.hotkey_hud = normalize_hotkey_value(&self.hotkey_hud);
+        self.hud_layout = normalize_hud_layout(&self.hud_layout).to_string();
+        self.hud_corner = normalize_hud_corner(&self.hud_corner).to_string();
+        self.hud_opacity = if self.hud_opacity.is_finite() {
+            self.hud_opacity.clamp(50.0, 100.0)
+        } else {
+            90.0
+        };
+        self.hud_theme = normalize_hud_theme(&self.hud_theme).to_string();
+        self.hud_text_color = normalize_hud_text_color(&self.hud_text_color).to_string();
     }
 }
 
 pub fn config_path() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local_app_data).join("Taskpill").join("config.json"))
+}
+
+fn legacy_config_path() -> Option<PathBuf> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local_app_data).join("notchrs").join("config.json"))
 }
@@ -226,6 +416,16 @@ pub fn load_config() -> AppConfig {
     let Some(path) = config_path() else {
         return AppConfig::default();
     };
+    if !path.exists()
+        && let Some(legacy) = legacy_config_path()
+        && legacy.is_file()
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(&legacy, &path);
+        return load_config_from_path(&path);
+    }
     load_config_from_path(&path)
 }
 
@@ -272,6 +472,17 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         55.0
     };
     let weather_unit = normalize_weather_unit(&cfg.weather_unit);
+    let hotkey_overlay = escape_json_str(&normalize_hotkey_value(&cfg.hotkey_overlay));
+    let hotkey_hud = escape_json_str(&normalize_hotkey_value(&cfg.hotkey_hud));
+    let hud_layout = normalize_hud_layout(&cfg.hud_layout);
+    let hud_corner = normalize_hud_corner(&cfg.hud_corner);
+    let hud_theme = normalize_hud_theme(&cfg.hud_theme);
+    let hud_text_color = normalize_hud_text_color(&cfg.hud_text_color);
+    let hud_opacity = if cfg.hud_opacity.is_finite() {
+        cfg.hud_opacity.clamp(50.0, 100.0)
+    } else {
+        90.0
+    };
     let corner_roundness = if cfg.corner_roundness.is_finite() {
         cfg.corner_roundness.clamp(50.0, 100.0)
     } else {
@@ -324,17 +535,36 @@ pub fn serialize_config_json(cfg: &AppConfig) -> String {
         \x20\x20\"taskbar_autohide_max\": {},\n\
         \x20\x20\"taskbar_style\": \"{taskbar_style}\",\n\
         \x20\x20\"taskbar_opacity\": {taskbar_opacity:.1},\n\
-        \x20\x20\"taskbar_dynamic_maximized\": {},\n\
         \x20\x20\"weather_unit\": \"{weather_unit}\",\n\
         \x20\x20\"weather_custom_city\": {custom_city_str},\n\
-        \x20\x20\"show_notifications\": {}\n\
+        \x20\x20\"show_notifications\": {},\n\
+        \x20\x20\"hotkey_overlay\": \"{hotkey_overlay}\",\n\
+        \x20\x20\"hotkey_hud\": \"{hotkey_hud}\",\n\
+        \x20\x20\"hud_enabled\": {},\n\
+        \x20\x20\"hud_auto_show_fullscreen\": {},\n\
+        \x20\x20\"hud_layout\": \"{hud_layout}\",\n\
+        \x20\x20\"hud_corner\": \"{hud_corner}\",\n\
+        \x20\x20\"hud_opacity\": {hud_opacity:.1},\n\
+        \x20\x20\"hud_theme\": \"{hud_theme}\",\n\
+        \x20\x20\"hud_text_color\": \"{hud_text_color}\",\n\
+        \x20\x20\"hud_show_cpu\": {},\n\
+        \x20\x20\"hud_show_gpu\": {},\n\
+        \x20\x20\"hud_show_temp\": {},\n\
+        \x20\x20\"hud_show_ram\": {},\n\
+        \x20\x20\"hud_show_fps\": {}\n\
         }}\n",
         b(cfg.fullscreen_auto_hide),
         b(cfg.pill_media_art),
         b(cfg.charging_animation),
         b(cfg.taskbar_autohide_max),
-        b(cfg.taskbar_dynamic_maximized),
         b(cfg.show_notifications),
+        b(cfg.hud_enabled),
+        b(cfg.hud_auto_show_fullscreen),
+        b(cfg.hud_show_cpu),
+        b(cfg.hud_show_gpu),
+        b(cfg.hud_show_temp),
+        b(cfg.hud_show_ram),
+        b(cfg.hud_show_fps),
     )
 }
 
@@ -410,7 +640,6 @@ pub fn parse_config_json(input: &str) -> Option<AppConfig> {
                     cfg.taskbar_opacity = v as f32;
                 }
             }
-            "taskbar_dynamic_maximized" => cfg.taskbar_dynamic_maximized = parser.parse_bool()?,
             "weather_unit" => {
                 if let Some(s) = parser.parse_opt_string()? {
                     cfg.weather_unit = s;
@@ -418,6 +647,44 @@ pub fn parse_config_json(input: &str) -> Option<AppConfig> {
             }
             "weather_custom_city" => cfg.weather_custom_city = parser.parse_opt_string()?,
             "show_notifications" => cfg.show_notifications = parser.parse_bool()?,
+            "hotkey_overlay" => {
+                cfg.hotkey_overlay = parser.parse_opt_string()?.unwrap_or_else(|| "Off".to_string());
+            }
+            "hotkey_hud" => {
+                cfg.hotkey_hud = parser.parse_opt_string()?.unwrap_or_else(|| "Off".to_string());
+            }
+            "hud_enabled" => cfg.hud_enabled = parser.parse_bool()?,
+            "hud_auto_show_fullscreen" => cfg.hud_auto_show_fullscreen = parser.parse_bool()?,
+            "hud_layout" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.hud_layout = s;
+                }
+            }
+            "hud_corner" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.hud_corner = s;
+                }
+            }
+            "hud_opacity" => {
+                if let Some(v) = parser.parse_opt_f64()? {
+                    cfg.hud_opacity = v as f32;
+                }
+            }
+            "hud_theme" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.hud_theme = s;
+                }
+            }
+            "hud_text_color" => {
+                if let Some(s) = parser.parse_opt_string()? {
+                    cfg.hud_text_color = s;
+                }
+            }
+            "hud_show_cpu" => cfg.hud_show_cpu = parser.parse_bool()?,
+            "hud_show_gpu" => cfg.hud_show_gpu = parser.parse_bool()?,
+            "hud_show_temp" => cfg.hud_show_temp = parser.parse_bool()?,
+            "hud_show_ram" => cfg.hud_show_ram = parser.parse_bool()?,
+            "hud_show_fps" => cfg.hud_show_fps = parser.parse_bool()?,
             _ => parser.skip_value()?,
         }
 
@@ -762,10 +1029,23 @@ mod tests {
             taskbar_autohide_max: true,
             taskbar_style: "clear".to_string(),
             taskbar_opacity: 62.0,
-            taskbar_dynamic_maximized: false,
             weather_unit: "f".to_string(),
             weather_custom_city: Some("Tokyo".to_string()),
             show_notifications: false,
+            hotkey_overlay: "Ctrl+Shift+N".to_string(),
+            hotkey_hud: "F10".to_string(),
+            hud_enabled: true,
+            hud_auto_show_fullscreen: true,
+            hud_layout: "compact".to_string(),
+            hud_corner: "top-right".to_string(),
+            hud_opacity: 72.0,
+            hud_theme: "emerald".to_string(),
+            hud_text_color: "amber".to_string(),
+            hud_show_cpu: true,
+            hud_show_gpu: false,
+            hud_show_temp: false,
+            hud_show_ram: true,
+            hud_show_fps: true,
         };
         let json = serialize_config_json(&cfg);
         let parsed = parse_config_json(&json).expect("valid json");
@@ -790,9 +1070,22 @@ mod tests {
         assert!(!parsed.taskbar_autohide_max);
         assert_eq!(parsed.taskbar_style, "default");
         assert_eq!(parsed.taskbar_opacity, 55.0);
-        assert!(parsed.taskbar_dynamic_maximized);
         assert_eq!(parsed.weather_unit, "c");
         assert!(parsed.show_notifications);
+        assert_eq!(parsed.hotkey_overlay, "Alt+N");
+        assert_eq!(parsed.hotkey_hud, "Alt+O");
+        assert!(!parsed.hud_enabled);
+        assert!(!parsed.hud_auto_show_fullscreen);
+        assert_eq!(parsed.hud_layout, "compact");
+        assert_eq!(parsed.hud_corner, "top-left");
+        assert_eq!(parsed.hud_opacity, 90.0);
+        assert_eq!(parsed.hud_theme, "obsidian");
+        assert_eq!(parsed.hud_text_color, "auto");
+        assert!(parsed.hud_show_cpu);
+        assert!(parsed.hud_show_gpu);
+        assert!(parsed.hud_show_temp);
+        assert!(parsed.hud_show_ram);
+        assert!(!parsed.hud_show_fps);
     }
 
     #[test]
@@ -801,7 +1094,7 @@ mod tests {
             "x": 500,
             "y": 12,
             "theme": "GLASS",
-            "fullscreen_auto_hide": true
+            "taskbar_dynamic_maximized": true
         }"#;
         let parsed = parse_config_json(raw).expect("valid json");
         assert_eq!(parsed.x, Some(500));
@@ -813,9 +1106,22 @@ mod tests {
         assert_eq!(parsed.pill_scroll_mode, "volume");
         assert_eq!(parsed.taskbar_style, "default");
         assert_eq!(parsed.taskbar_opacity, 55.0);
-        assert!(parsed.taskbar_dynamic_maximized);
         assert_eq!(parsed.weather_unit, "c");
         assert!(parsed.show_notifications);
+        assert_eq!(parsed.hotkey_overlay, "Alt+N");
+        assert_eq!(parsed.hotkey_hud, "Alt+O");
+        assert!(!parsed.hud_enabled);
+        assert!(!parsed.hud_auto_show_fullscreen);
+        assert_eq!(parsed.hud_layout, "compact");
+        assert_eq!(parsed.hud_corner, "top-left");
+        assert_eq!(parsed.hud_opacity, 90.0);
+        assert_eq!(parsed.hud_theme, "obsidian");
+        assert_eq!(parsed.hud_text_color, "auto");
+        assert!(parsed.hud_show_cpu);
+        assert!(parsed.hud_show_gpu);
+        assert!(parsed.hud_show_temp);
+        assert!(parsed.hud_show_ram);
+        assert!(!parsed.hud_show_fps);
     }
 
     #[test]
@@ -844,9 +1150,10 @@ mod tests {
 
     #[test]
     fn invalid_theme_falls_back_to_obsidian() {
-        let raw = r#"{"theme": "neon"}"#;
+        let raw = r#"{"theme": "neon", "hud_text_color": "black"}"#;
         let parsed = parse_config_json(raw).expect("valid json");
         assert_eq!(parsed.theme, "obsidian");
+        assert_eq!(parsed.hud_text_color, "auto");
     }
 
     #[test]

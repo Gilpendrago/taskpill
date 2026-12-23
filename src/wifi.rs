@@ -905,7 +905,7 @@ where
 {
     let (tx, rx): (Sender<WifiCommand>, Receiver<WifiCommand>) = mpsc::channel();
     std::thread::Builder::new()
-        .name("notchrs-wifi".into())
+        .name("taskpill-wifi".into())
         .spawn(move || {
             let _com = ComGuard::new_mta();
 
@@ -1271,6 +1271,6 @@ where
                 }
             }
         })
-        .expect("spawn notchrs-wifi thread");
+        .expect("spawn taskpill-wifi thread");
     tx
 }

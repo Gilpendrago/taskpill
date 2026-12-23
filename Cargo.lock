@@ -3173,28 +3173,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "notchrs"
-version = "0.1.0"
-dependencies = [
- "image",
- "local-ip-address",
- "qrcode",
- "slint",
- "slint-build",
- "tray-icon",
- "windows",
- "windows-core",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "notchrs_tb_tap"
-version = "0.1.0"
-dependencies = [
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4833,6 +4811,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2972044a9e5e448a506a7ff6f0d03b566d8ef4cd6918a58fc59835a0f8666626"
 dependencies = [
  "pin-project-lite",
+]
+
+[[package]]
+name = "taskpill"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "local-ip-address",
+ "qrcode",
+ "slint",
+ "slint-build",
+ "tray-icon",
+ "windows",
+ "windows-core",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "taskpill_tb_tap"
+version = "1.0.0"
+dependencies = [
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

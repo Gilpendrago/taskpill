@@ -34,6 +34,8 @@ type FnPrepareV2 = unsafe extern "C" fn(
     pp_stmt: *mut *mut Sqlite3Stmt,
     pz_tail: *mut *const c_char,
 ) -> c_int;
+type FnBindInt64 =
+    unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, idx: c_int, value: i64) -> c_int;
 type FnStep = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt) -> c_int;
 type FnColumnText = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const u8;
 type FnColumnBytes = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, i_col: c_int) -> c_int;
@@ -45,6 +47,7 @@ struct WinSqliteApi {
     open_v2: FnOpenV2,
     busy_timeout: FnBusyTimeout,
     prepare_v2: FnPrepareV2,
+    bind_int64: FnBindInt64,
     step: FnStep,
     column_text: FnColumnText,
     column_bytes: FnColumnBytes,
@@ -79,6 +82,7 @@ impl WinSqliteApi {
                 open_v2: load_fn!("sqlite3_open_v2", FnOpenV2),
                 busy_timeout: load_fn!("sqlite3_busy_timeout", FnBusyTimeout),
                 prepare_v2: load_fn!("sqlite3_prepare_v2", FnPrepareV2),
+                bind_int64: load_fn!("sqlite3_bind_int64", FnBindInt64),
                 step: load_fn!("sqlite3_step", FnStep),
                 column_text: load_fn!("sqlite3_column_text", FnColumnText),
                 column_bytes: load_fn!("sqlite3_column_bytes", FnColumnBytes),
@@ -121,21 +125,18 @@ impl WinSqliteApi {
             (self.busy_timeout)(db_guard.db, 150);
         }
 
-        let sql = format!(
-            "SELECT n.Id, COALESCE(h.PrimaryId, ''), CAST(n.Payload AS TEXT), n.ArrivalTime \
+        const STATIC_SQL: &[u8] = b"SELECT n.Id, COALESCE(h.PrimaryId, ''), CAST(n.Payload AS TEXT), n.ArrivalTime \
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
              WHERE n.Type = 'toast' \
-               AND (n.ExpiryTime IS NULL OR n.ExpiryTime = 0 OR n.ExpiryTime > {now_ft}) \
+               AND (n.ExpiryTime IS NULL OR n.ExpiryTime = 0 OR n.ExpiryTime > ?1) \
              ORDER BY n.ArrivalTime DESC \
-             LIMIT 24"
-        );
-        let c_sql = CString::new(sql).ok()?;
+             LIMIT 24\0";
         let mut stmt: *mut Sqlite3Stmt = null_mut();
         let prep_rc = unsafe {
             (self.prepare_v2)(
                 db_guard.db,
-                c_sql.as_ptr(),
+                STATIC_SQL.as_ptr().cast::<c_char>(),
                 -1,
                 &mut stmt,
                 null_mut(),
@@ -158,6 +159,9 @@ impl WinSqliteApi {
             }
         }
         let stmt_guard = StmtGuard { stmt, api: self };
+        if unsafe { (self.bind_int64)(stmt_guard.stmt, 1, now_ft) } != SQLITE_OK {
+            return None;
+        }
 
         let mut rows = Vec::new();
         loop {
@@ -236,7 +240,7 @@ fn wpn_db_path() -> Option<PathBuf> {
 }
 
 fn copy_wpn_snapshot(src_db: &Path) -> Option<PathBuf> {
-    let tmp_dir = std::env::temp_dir().join("notchrs-wpn-snap");
+    let tmp_dir = std::env::temp_dir().join("taskpill-wpn-snap");
     std::fs::create_dir_all(&tmp_dir).ok()?;
     let dst_db = tmp_dir.join("wpndatabase.db");
     std::fs::copy(src_db, &dst_db).ok()?;
@@ -314,7 +318,7 @@ pub fn friendly_app_name(primary_id: &str) -> String {
         ("onedrive", "OneDrive"),
         ("steam", "Steam"),
         ("explorer", "Explorer"),
-        ("notchrs", "notchrs"),
+        ("taskpill", "Taskpill"),
     ] {
         if lower.contains(needle) {
             return friendly.to_string();

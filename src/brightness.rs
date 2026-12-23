@@ -87,7 +87,7 @@ where
     let worker_shared = Arc::clone(&shared);
 
     let join = thread::Builder::new()
-        .name("notchrs-brightness".into())
+        .name("taskpill-brightness".into())
         .spawn(move || {
             worker_loop(&worker_shared, on_state);
         })

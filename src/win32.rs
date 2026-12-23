@@ -264,6 +264,9 @@ static CLIPBOARD_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
 static WTS_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
 static POWER_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static MENU_HELPER_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOTKEY_OVERLAY_DIRTY: AtomicBool = AtomicBool::new(false);
+static HOTKEY_HUD_DIRTY: AtomicBool = AtomicBool::new(false);
+static HUD_PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static CONTEXT_MENU_DIRTY: AtomicBool = AtomicBool::new(false);
 static CONTEXT_MENU_X: AtomicI32 = AtomicI32::new(0);
 static CONTEXT_MENU_Y: AtomicI32 = AtomicI32::new(0);
@@ -474,6 +477,86 @@ pub fn enable_dark_mode_menus() {
     });
 }
 
+const WM_HOTKEY_MSG: u32 = 0x0312;
+const HOTKEY_ID_OVERLAY_MSG: usize = 101;
+const HOTKEY_ID_HUD_MSG: usize = 102;
+const WS_EX_TRANSPARENT_STYLE: isize = 0x0000_0020;
+const WS_EX_LAYERED_STYLE: isize = 0x0008_0000;
+const WS_EX_ACCEPTFILES_STYLE: isize = 0x0000_0010;
+const WS_EX_TOPMOST_STYLE: isize = 0x0000_0008;
+const LWA_ALPHA_FLAG: u32 = 0x0000_0002;
+const DWMWCP_ROUND_VAL: u32 = 2;
+const HUD_CLICKTHROUGH_MASK: isize = WS_EX_LAYERED_STYLE | WS_EX_TRANSPARENT_STYLE; // 0x0008_0020
+const HUD_EX_STYLE_TARGET: isize = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize
+    | WS_EX_TOPMOST_STYLE
+    | WS_EX_LAYERED_STYLE
+    | WS_EX_TRANSPARENT_STYLE; // 0x0808_00A8
+const WM_NCHITTEST_MSG: u32 = 0x0084;
+const WM_WINDOWPOSCHANGING_MSG: u32 = 0x0046;
+const WM_SYSCOMMAND_MSG: u32 = 0x0112;
+const SC_MINIMIZE_CMD: usize = 0xF020;
+const SWP_SHOWWINDOW_FLAG: u32 = 0x0040;
+const SWP_HIDEWINDOW_FLAG: u32 = 0x0080;
+const GWLP_HWNDPARENT_IDX: i32 = -8;
+const HTTRANSPARENT_VAL: LRESULT = -1;
+static HUD_PIN_TOPMOST: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" {
+    fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+}
+
+/// Maps `hud_opacity` (`0.50..=1.00`) smoothly to `LWA_ALPHA` (`195..=252`,
+/// default `0.90` -> ~`241`) so HUD text stays crisp and never looks washed out.
+pub fn hud_alpha_u8(hud_opacity_01: f32) -> u8 {
+    let t = ((hud_opacity_01 - 0.50) / 0.50).clamp(0.0, 1.0);
+    (195.0 + t * (252.0 - 195.0)).round() as u8
+}
+
+#[repr(C)]
+struct WinWindowPos {
+    hwnd: HWND,
+    hwnd_insert_after: HWND,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
+unsafe extern "system" fn helper_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_HOTKEY_MSG {
+        match wparam {
+            HOTKEY_ID_OVERLAY_MSG => {
+                HOTKEY_OVERLAY_DIRTY.store(true, Ordering::Release);
+                return 0;
+            }
+            HOTKEY_ID_HUD_MSG => {
+                HOTKEY_HUD_DIRTY.store(true, Ordering::Release);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+pub fn ensure_hotkey_helper_hwnd() -> HWND {
+    ensure_menu_helper_hwnd()
+}
+
+pub fn take_hotkey_overlay_dirty() -> bool {
+    HOTKEY_OVERLAY_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_hotkey_hud_dirty() -> bool {
+    HOTKEY_HUD_DIRTY.swap(false, Ordering::AcqRel)
+}
+
 fn ensure_menu_helper_hwnd() -> HWND {
     let existing = MENU_HELPER_HWND.load(Ordering::Acquire);
     if existing != 0 {
@@ -481,10 +564,10 @@ fn ensure_menu_helper_hwnd() -> HWND {
     }
     unsafe {
         let hinst = GetModuleHandleW(null());
-        let class_name = to_wide_null("notchrs_menu_owner");
+        let class_name = to_wide_null("taskpill_menu_owner");
         let wc = WNDCLASSW {
             style: 0,
-            lpfnWndProc: Some(DefWindowProcW),
+            lpfnWndProc: Some(helper_wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
@@ -514,6 +597,340 @@ fn ensure_menu_helper_hwnd() -> HWND {
         }
         hwnd
     }
+}
+
+unsafe extern "system" fn hud_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND_MSG => 1,
+        WM_NCACTIVATE => 1,
+        WM_NCPAINT => 0,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_NCHITTEST_MSG => HTTRANSPARENT_VAL,
+        WM_SYSCOMMAND_MSG if (wparam & 0xFFF0) == SC_MINIMIZE_CMD => 0,
+        WM_WINDOWPOSCHANGING_MSG if HUD_PIN_TOPMOST.load(Ordering::Acquire) && lparam != 0 => {
+            unsafe {
+                let wp = &mut *(lparam as *mut WinWindowPos);
+                // Prevent Win+D / Show Desktop from dropping the HUD behind WorkerW or hiding it
+                wp.hwnd_insert_after = HWND_TOPMOST;
+                wp.flags &= !SWP_HIDEWINDOW_FLAG;
+                wp.flags &= !SWP_NOZORDER;
+            }
+            let prev = HUD_PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        _ => {
+            let prev = HUD_PREV_WNDPROC.load(Ordering::Relaxed);
+            if prev != 0 {
+                let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                    unsafe { core::mem::transmute(prev) };
+                unsafe { CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+}
+
+/// Configures `GameHudWindow` as a 100% cross-process click-through, frameless, non-activating
+/// topmost HUD using `WS_EX_LAYERED | WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes(LWA_ALPHA)`
+/// (no `DwmExtendFrameIntoClientArea(-1)` so OpenGL/femtovg never produces black corner halos).
+pub fn configure_clickthrough_hud_window(window: &slint::Window, hud_opacity_01: f32) -> bool {
+    let mut ok = false;
+    let alpha_u8 = hud_alpha_u8(hud_opacity_01);
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                // Ensure unowned so Show Desktop / Settings close never minimizes or hides the HUD
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT_IDX, 0);
+
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let strip_mask = (WS_CAPTION
+                    | WS_THICKFRAME
+                    | WS_BORDER
+                    | WS_DLGFRAME
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX) as isize;
+                let new_style = (style & !strip_mask)
+                    | ((WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+
+                // Exact required extended style: 0x080800A8
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let new_ex_style = (ex_style | HUD_EX_STYLE_TARGET)
+                    & !((WS_EX_APPWINDOW as isize) | WS_EX_ACCEPTFILES_STYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+                let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+
+                HUD_PIN_TOPMOST.store(true, Ordering::Release);
+
+                if HUD_PREV_WNDPROC.load(Ordering::Relaxed) == 0 {
+                    let proc_ptr: WNDPROC = Some(hud_wndproc);
+                    let proc_addr = core::mem::transmute::<WNDPROC, isize>(proc_ptr);
+                    let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_addr);
+                    if prev != 0 {
+                        HUD_PREV_WNDPROC.store(prev, Ordering::Relaxed);
+                    }
+                }
+
+                let border_color: u32 = DWMWA_COLOR_NONE;
+                let corner_pref: u32 = DWMWCP_ROUND_VAL;
+                let disable_transitions: i32 = 1;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    (&raw const border_color).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&raw const corner_pref).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                    (&raw const disable_transitions).cast::<c_void>(),
+                    size_of::<i32>() as u32,
+                );
+
+                // Commit WS_EX_LAYERED | WS_EX_TRANSPARENT immediately
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            ok = true;
+        }
+    });
+    ok
+}
+
+/// Updates `SetLayeredWindowAttributes(LWA_ALPHA)` live (and restores `WS_EX_LAYERED | WS_EX_TRANSPARENT`
+/// if `winit` ever cleared them during resize/re-layout).
+pub fn sync_hud_layered_style(window: &slint::Window, hud_opacity_01: f32) {
+    let alpha_u8 = hud_alpha_u8(hud_opacity_01);
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let style_missing = (ex_style & HUD_CLICKTHROUGH_MASK) != HUD_CLICKTHROUGH_MASK
+                    || (ex_style & WS_EX_TOPMOST_STYLE) == 0;
+                if style_missing {
+                    let new_ex_style = (ex_style | HUD_EX_STYLE_TARGET)
+                        & !((WS_EX_APPWINDOW as isize) | WS_EX_ACCEPTFILES_STYLE);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                } else {
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+                }
+            }
+        }
+    });
+}
+
+pub fn uninstall_hud_wndproc(window: &slint::Window) {
+    HUD_PIN_TOPMOST.store(false, Ordering::Release);
+    let prev = HUD_PREV_WNDPROC.swap(0, Ordering::AcqRel);
+    if prev != 0 {
+        window.with_winit_window(|winit_win| {
+            if let Some(hwnd) = extract_hwnd(winit_win) {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
+                }
+            }
+        });
+    }
+}
+
+pub fn window_screen_rect(window: &slint::Window) -> Option<(i32, i32, i32, i32)> {
+    window
+        .with_winit_window(|winit_win| {
+            let hwnd = extract_hwnd(winit_win)?;
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
+                return None;
+            }
+            Some((wr.left, wr.top, wr.right, wr.bottom))
+        })
+        .flatten()
+}
+
+/// Positions `GameHudWindow` with a 14px inset at the chosen corner
+/// (`0 = top-left`, `1 = top-right`, `2 = bottom-left`, `3 = bottom-right`)
+/// and applies a `+3px` anti-aliased `CreateRoundRectRgn` matching its pill/card.
+pub fn position_hud_window(
+    window: &slint::Window,
+    corner_id: i32,
+    logical_w: f64,
+    logical_h: f64,
+    corner_r: f64,
+    use_full_monitor: bool,
+) {
+    window.with_winit_window(|winit_win| {
+        let Some(hwnd) = extract_hwnd(winit_win) else {
+            return;
+        };
+        let (mon_x, mon_w, scale) = match winit_win.primary_monitor() {
+            Some(mon) => (mon.position().x, mon.size().width as i32, mon.scale_factor()),
+            None => (
+                0,
+                unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                winit_win.scale_factor(),
+            ),
+        };
+        let hmon = unsafe {
+            MonitorFromPoint(
+                POINT {
+                    x: mon_x + mon_w / 2,
+                    y: 0,
+                },
+                MONITOR_DEFAULTTOPRIMARY,
+            )
+        };
+        let bounds = if !hmon.is_null() {
+            let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+                if use_full_monitor {
+                    info.rcMonitor
+                } else {
+                    info.rcWork
+                }
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                    bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+                }
+            }
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            }
+        };
+
+        let inset = (14.0 * scale).round() as i32;
+        let px_w = (logical_w * scale).round().max(1.0) as i32;
+        let px_h = (logical_h * scale).round().max(1.0) as i32;
+
+        let (px_x, px_y) = match corner_id {
+            1 => (bounds.right - px_w - inset, bounds.top + inset),
+            2 => (bounds.left + inset, bounds.bottom - px_h - inset),
+            3 => (bounds.right - px_w - inset, bounds.bottom - px_h - inset),
+            _ => (bounds.left + inset, bounds.top + inset),
+        };
+
+        unsafe {
+            let ellipse = (corner_r * 2.0 * scale).round() as i32;
+            let rgn = CreateRoundRectRgn(0, 0, px_w, px_h, ellipse, ellipse);
+            if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                DeleteObject(rgn);
+            }
+            let corner_pref: u32 = DWMWCP_ROUND_VAL;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner_pref).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            );
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                px_x,
+                px_y,
+                px_w,
+                px_h,
+                SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+        }
+    });
+    window.request_redraw();
+}
+
+/// Silently re-asserts `HWND_TOPMOST` without moving, resizing, activating, or erasing.
+pub fn assert_window_topmost(window: &slint::Window) {
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+            }
+        }
+    });
+}
+
+/// Ensures `GameHudWindow` stays visible, click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`),
+/// and topmost even after `Win + D` / Show Desktop or winit style resets on resize.
+pub fn ensure_hud_visible_topmost(window: &slint::Window, hud_opacity_01: f32) {
+    let alpha_u8 = hud_alpha_u8(hud_opacity_01);
+    window.with_winit_window(|winit_win| {
+        if let Some(hwnd) = extract_hwnd(winit_win) {
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let style_missing = (ex_style & HUD_CLICKTHROUGH_MASK) != HUD_CLICKTHROUGH_MASK
+                    || (ex_style & WS_EX_TOPMOST_STYLE) == 0;
+                if style_missing {
+                    let new_ex_style = (ex_style | HUD_EX_STYLE_TARGET)
+                        & !((WS_EX_APPWINDOW as isize) | WS_EX_ACCEPTFILES_STYLE);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA_FLAG);
+                }
+                if IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                let flags = SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | SWP_SHOWWINDOW_FLAG
+                    | if style_missing { SWP_FRAMECHANGED } else { 0 };
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
+    });
 }
 
 pub fn destroy_menu_helper() {
@@ -555,7 +972,7 @@ pub fn show_notch_context_menu(x: i32, y: i32) -> ContextMenuAction {
             return ContextMenuAction::None;
         }
         let settings_label = to_wide_null("Settings...");
-        let quit_label = to_wide_null("Quit notchrs");
+        let quit_label = to_wide_null("Quit Taskpill");
         let _ = AppendMenuW(hmenu, MF_STRING, 2, settings_label.as_ptr());
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         let _ = AppendMenuW(hmenu, MF_STRING, 1, quit_label.as_ptr());
@@ -682,7 +1099,13 @@ pub fn bring_window_to_foreground(window: &slint::Window) {
 }
 
 pub fn open_url(url: &str) {
-    open_ms_settings(url);
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ms-settings:")
+    {
+        open_ms_settings(trimmed);
+    }
 }
 
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
@@ -1920,9 +2343,9 @@ impl Drop for SingleInstanceGuard {
 }
 
 /// Acquires the process-wide single-instance named mutex.
-/// Returns `None` if another instance of NotchRS is already running.
+/// Returns `None` if another instance of Taskpill is already running.
 pub fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
-    let name: Vec<u16> = "Local\\notchrs_single_instance_mutex\0"
+    let name: Vec<u16> = "Local\\taskpill_single_instance_mutex\0"
         .encode_utf16()
         .collect();
     unsafe {
@@ -1939,7 +2362,8 @@ pub fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 }
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE_NAME: &str = "notchrs";
+const RUN_VALUE_NAME: &str = "Taskpill";
+const LEGACY_RUN_VALUE_NAME: &str = "notchrs";
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
@@ -2001,6 +2425,9 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
         {
             return false;
         }
+
+        let legacy_name = to_wide_null(LEGACY_RUN_VALUE_NAME);
+        let _ = RegDeleteValueW(hkey, legacy_name.as_ptr());
 
         let ok = if enable {
             if let Ok(exe) = std::env::current_exe() {

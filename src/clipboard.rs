@@ -1036,8 +1036,8 @@ mod tests {
         assert!(capped.len() <= MAX_TEXT_BYTES);
         assert!(capped.is_char_boundary(capped.len()));
 
-        let preview = make_single_line_preview("  hello\r\n\tworld   from   notchrs  ");
-        assert_eq!(preview, "hello world from notchrs");
+        let preview = make_single_line_preview("  hello\r\n\tworld   from   taskpill  ");
+        assert_eq!(preview, "hello world from taskpill");
 
         let long = "a".repeat(200);
         let long_prev = make_single_line_preview(&long);

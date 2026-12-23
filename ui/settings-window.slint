@@ -226,8 +226,84 @@ component ThemeTile inherits Rectangle {
     }
 }
 
+component ThemePill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 25px;
+    border-radius: 6px;
+    background: root.active ? #38BDF82E : (ta.has-hover ? #FFFFFF14 : #0A0B10);
+    border-width: 1px;
+    border-color: root.active ? #7DD3FC99 : (ta.has-hover ? #FFFFFF2E : #FFFFFF18);
+    animate background, border-color { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: root.active ? 700 : 500;
+        color: root.active ? #E0F2FE : #CBD5E1;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ColorSwatchPill inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch-color;
+    in property <bool> is-auto: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 25px;
+    border-radius: 6px;
+    background: root.active ? rgba(255, 255, 255, 0.14) : (ta.has-hover ? rgba(255, 255, 255, 0.08) : #0A0B10);
+    border-width: root.active ? 1.5px : 1px;
+    border-color: root.active
+        ? (root.is-auto ? #7DD3FC : root.swatch-color)
+        : #FFFFFF1A;
+    animate background, border-color { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 6px;
+        alignment: center;
+
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 5px;
+            background: root.is-auto
+                ? @linear-gradient(135deg, #34D399 0%, #38BDF8 50%, #A78BFA 100%)
+                : root.swatch-color;
+        }
+
+        Text {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? #F8FAFC : #CBD5E1;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
-    title: "notchrs Settings";
+    title: "Taskpill Settings";
     background: #0E1017;
     default-font-family: "Segoe UI Variable";
     preferred-width: 780px;
@@ -237,7 +313,7 @@ export component SettingsWindow inherits Window {
     max-width: 780px;
     max-height: 500px;
 
-    in-out property <int> active-page: 0; // 0: Appearance, 1: Island & Pill, 2: Taskbar & Tweaks, 3: Widgets, 4: About
+    in-out property <int> active-page: 0; // 0: Appearance, 1: Island & Pill, 2: Taskbar & Tweaks, 3: Widgets, 4: Gaming, 5: About
 
     // Appearance
     in-out property <int> theme-id: 0;
@@ -253,7 +329,6 @@ export component SettingsWindow inherits Window {
     // Taskbar & Tweaks
     in-out property <int> taskbar-style: 0; // 0: Default, 1: Clear, 2: Blur, 3: Acrylic
     in-out property <float> taskbar-opacity: 55.0;
-    in-out property <bool> taskbar-dynamic-maximized: true;
     in-out property <string> taskbar-status-msg: "";
     in-out property <bool> taskbar-autohide-max: false;
     in-out property <bool> classic-context-menu: false;
@@ -265,6 +340,28 @@ export component SettingsWindow inherits Window {
     in-out property <string> weather-status-msg: "";
     in-out property <bool> weather-is-fahrenheit: false;
     in-out property <bool> show-notifications: true;
+
+    // Gaming
+    in-out property <bool> hud-enabled: false;
+    in-out property <bool> hud-auto-show-fs: false;
+    in-out property <int> hud-layout: 1; // 0: Horizontal Bar, 1: Compact Stack (default)
+    in-out property <int> hud-corner: 0; // 0: Top-Left, 1: Top-Right, 2: Bottom-Left, 3: Bottom-Right
+    in-out property <float> hud-opacity: 90.0;
+    in-out property <int> hud-theme: 1; // 0: Match Notch, 1: Obsidian, 2: Pure Black, 3: Midnight, 4: Emerald, 5: Amber, 6: Slate, 7: Light
+    in-out property <int> hud-text-color: 0; // 0: Auto, 1: White, 2: Green, 3: Cyan, 4: Amber, 5: Rose, 6: Violet
+    in-out property <bool> hud-show-cpu: true;
+    in-out property <bool> hud-show-gpu: true;
+    in-out property <bool> hud-show-temp: true;
+    in-out property <bool> hud-show-ram: true;
+    in-out property <bool> hud-show-fps: false;
+    in-out property <string> fps-status-msg: "Off";
+    in-out property <int> fps-status-kind: 0; // 0: off, 1: active
+
+    in-out property <string> hotkey-overlay-display: "Alt + N";
+    in-out property <string> hotkey-overlay-error: "";
+    in-out property <string> hotkey-hud-display: "Alt + O";
+    in-out property <string> hotkey-hud-error: "";
+    in-out property <int> recording-hotkey: 0; // 0: none, 1: overlay, 2: hud
 
     // About
     in-out property <string> notch-ram-text: "-- MB";
@@ -282,7 +379,6 @@ export component SettingsWindow inherits Window {
 
     callback taskbar-style-changed(int);
     callback taskbar-opacity-changed(float);
-    callback taskbar-dynamic-maximized-toggled(bool);
     callback taskbar-autohide-max-toggled(bool);
     callback classic-menu-toggled(bool);
     callback restart-explorer();
@@ -292,6 +388,20 @@ export component SettingsWindow inherits Window {
     callback weather-auto-detect();
     callback weather-unit-changed(bool);
     callback show-notifications-toggled(bool);
+
+    callback hud-enabled-toggled(bool);
+    callback hud-auto-show-fs-toggled(bool);
+    callback hud-layout-changed(int);
+    callback hud-corner-changed(int);
+    callback hud-opacity-changed(float);
+    callback hud-theme-changed(int);
+    callback hud-text-color-changed(int);
+    callback hud-metric-toggled(int, bool); // 0=CPU, 1=GPU, 2=Temp, 3=RAM
+    callback hud-fps-toggled(bool);
+    callback hotkey-recording-changed(bool);
+    callback hotkey-key-pressed(int, bool, bool, bool, string); // target, ctrl, alt, shift, text
+    callback hotkey-clear(int);
+    callback hotkey-reset(int);
 
     callback open-github();
     callback request-quit();
@@ -344,7 +454,7 @@ export component SettingsWindow inherits Window {
                     }
 
                     Text {
-                        text: "notchrs";
+                        text: "Taskpill";
                         font-size: 16px;
                         font-weight: 700;
                         color: #F8FAFC;
@@ -361,7 +471,7 @@ export component SettingsWindow inherits Window {
                         border-color: #FFFFFF1A;
 
                         Text {
-                            text: "v0.1.0";
+                            text: "v1.0.0";
                             font-size: 9.5px;
                             font-weight: 600;
                             color: #94A3B8;
@@ -375,35 +485,72 @@ export component SettingsWindow inherits Window {
                     label: "Appearance";
                     icon-commands: "M12 2a10 10 0 1 0 10 10c0-1.1-.9-2-2-2h-2a2 2 0 0 1-2-2V6a4 4 0 0 0-4-4z";
                     active: root.active-page == 0;
-                    clicked => { root.active-page = 0; }
+                    clicked => {
+                        if (root.recording-hotkey != 0) {
+                            root.recording-hotkey = 0;
+                            root.hotkey-recording-changed(false);
+                        }
+                        root.active-page = 0;
+                    }
                 }
 
                 SidebarTab {
                     label: "Island & Pill";
                     icon-commands: "M4 9h16a3 3 0 0 1 0 6H4a3 3 0 0 1 0-6z";
                     active: root.active-page == 1;
-                    clicked => { root.active-page = 1; }
+                    clicked => {
+                        if (root.recording-hotkey != 0) {
+                            root.recording-hotkey = 0;
+                            root.hotkey-recording-changed(false);
+                        }
+                        root.active-page = 1;
+                    }
                 }
 
                 SidebarTab {
                     label: "Taskbar & Tweaks";
                     icon-commands: "M3 17h18v4H3z M3 5h18v8H3z";
                     active: root.active-page == 2;
-                    clicked => { root.active-page = 2; }
+                    clicked => {
+                        if (root.recording-hotkey != 0) {
+                            root.recording-hotkey = 0;
+                            root.hotkey-recording-changed(false);
+                        }
+                        root.active-page = 2;
+                    }
                 }
 
                 SidebarTab {
                     label: "Widgets";
                     icon-commands: "M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z";
                     active: root.active-page == 3;
-                    clicked => { root.active-page = 3; }
+                    clicked => {
+                        if (root.recording-hotkey != 0) {
+                            root.recording-hotkey = 0;
+                            root.hotkey-recording-changed(false);
+                        }
+                        root.active-page = 3;
+                    }
+                }
+
+                SidebarTab {
+                    label: "Gaming";
+                    icon-commands: "M6 12h4 M8 10v4 M15 13h.01 M18 11h.01 M4 8h16a2 2 0 0 1 2 2v4a4 4 0 0 1-4 4h-2l-2-2h-4l-2 2H6a4 4 0 0 1-4-4v-4a2 2 0 0 1 2-2z";
+                    active: root.active-page == 4;
+                    clicked => { root.active-page = 4; }
                 }
 
                 SidebarTab {
                     label: "About";
                     icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
-                    active: root.active-page == 4;
-                    clicked => { root.active-page = 4; }
+                    active: root.active-page == 5;
+                    clicked => {
+                        if (root.recording-hotkey != 0) {
+                            root.recording-hotkey = 0;
+                            root.hotkey-recording-changed(false);
+                        }
+                        root.active-page = 5;
+                    }
                 }
 
                 Rectangle { vertical-stretch: 1; }
@@ -509,7 +656,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 122px;
+                    height: root.theme-id == 2 ? 122px : 72px;
 
                     VerticalLayout {
                         padding: 14px;
@@ -530,7 +677,7 @@ export component SettingsWindow inherits Window {
                             }
                         }
 
-                        VerticalLayout {
+                        if root.theme-id == 2 : VerticalLayout {
                             spacing: 4px;
                             HorizontalLayout {
                                 alignment: space-between;
@@ -559,7 +706,7 @@ export component SettingsWindow inherits Window {
                             alignment: center;
                             spacing: 2px;
                             Text { text: "Fullscreen Auto-Hide"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
-                            Text { text: "Hide the pill during fullscreen games and videos (synced with Stats)"; font-size: 10.5px; color: #64748B; }
+                            Text { text: "Hide the notch only during fullscreen games and videos"; font-size: 10.5px; color: #64748B; }
                         }
 
                         SToggle {
@@ -698,7 +845,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 212px;
+                    height: root.taskbar-style == 3 ? 160px : 100px;
                     VerticalLayout {
                         padding-left: 14px;
                         padding-right: 14px;
@@ -711,14 +858,14 @@ export component SettingsWindow inherits Window {
                             HorizontalLayout {
                                 alignment: space-between;
                                 Text {
-                                    text: "Transparent Taskbar (TranslucentTB Mode)";
+                                    text: "Transparent Taskbar";
                                     font-size: 12.5px;
                                     font-weight: 600;
                                     color: #E2E8F0;
                                 }
                             }
                             Text {
-                                text: root.taskbar-status-msg != "" ? root.taskbar-status-msg : "Uses companion XAML Diagnostics TAP DLL (notchrs_tb_tap.dll) — restores cleanly on exit";
+                                text: root.taskbar-status-msg != "" ? root.taskbar-status-msg : "Uses companion XAML Diagnostics TAP DLL (taskpill_tb_tap.dll) — restores cleanly on exit";
                                 font-size: 10px;
                                 color: root.taskbar-status-msg != "" ? #7DD3FC : #64748B;
                                 overflow: elide;
@@ -742,49 +889,34 @@ export component SettingsWindow inherits Window {
                             }
                         }
 
-                        Rectangle { height: 1px; background: #FFFFFF0D; }
+                        if root.taskbar-style == 3 : VerticalLayout {
+                            spacing: 9px;
 
-                        VerticalLayout {
-                            spacing: 3px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: "Acrylic Tint Opacity";
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    color: (root.taskbar-style == 3 || (root.taskbar-style != 0 && root.taskbar-dynamic-maximized)) ? #E2E8F0 : #64748B;
-                                }
-                                Text {
-                                    text: Math.round(root.taskbar-opacity) + "%";
-                                    font-family: "Consolas";
-                                    font-size: 11.5px;
-                                    color: (root.taskbar-style == 3 || (root.taskbar-style != 0 && root.taskbar-dynamic-maximized)) ? #7DD3FC : #475569;
-                                }
-                            }
-                            SSlider {
-                                value: root.taskbar-opacity;
-                                min-val: 0.0;
-                                max-val: 100.0;
-                                enabled: root.taskbar-style == 3 || (root.taskbar-style != 0 && root.taskbar-dynamic-maximized);
-                                changed-val(v) => { root.taskbar-opacity = v; root.taskbar-opacity-changed(v); }
-                            }
-                        }
+                            Rectangle { height: 1px; background: #FFFFFF0D; }
 
-                        Rectangle { height: 1px; background: #FFFFFF0D; }
-
-                        HorizontalLayout {
-                            alignment: space-between;
                             VerticalLayout {
-                                alignment: center;
-                                spacing: 1px;
-                                Text { text: "Dynamic on Maximized Window"; font-size: 12px; font-weight: 600; color: #E2E8F0; }
-                                Text { text: "Switches Clear / Blur to frosted Acrylic while a window is maximized"; font-size: 10px; color: #64748B; }
-                            }
-                            SToggle {
-                                y: (parent.height - self.height) / 2;
-                                checked: root.taskbar-dynamic-maximized;
-                                enabled: root.taskbar-style == 1 || root.taskbar-style == 2;
-                                toggled(v) => { root.taskbar-dynamic-maximized = v; root.taskbar-dynamic-maximized-toggled(v); }
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "Acrylic Tint Opacity";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: #E2E8F0;
+                                    }
+                                    Text {
+                                        text: Math.round(root.taskbar-opacity) + "%";
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        color: #7DD3FC;
+                                    }
+                                }
+                                SSlider {
+                                    value: root.taskbar-opacity;
+                                    min-val: 0.0;
+                                    max-val: 100.0;
+                                    changed-val(v) => { root.taskbar-opacity = v; root.taskbar-opacity-changed(v); }
+                                }
                             }
                         }
                     }
@@ -855,7 +987,7 @@ export component SettingsWindow inherits Window {
                                 alignment: center;
                                 spacing: 2px;
                                 Text { text: "Start with Windows"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
-                                Text { text: "Launch notchrs automatically when signing in (synced with tray)"; font-size: 10.5px; color: #64748B; }
+                                Text { text: "Launch Taskpill automatically when signing in (synced with tray)"; font-size: 10.5px; color: #64748B; }
                             }
                             SToggle {
                                 y: (parent.height - self.height) / 2;
@@ -1014,8 +1146,539 @@ export component SettingsWindow inherits Window {
                 Rectangle { vertical-stretch: 1; }
             }
 
-            // PAGE 4: About
-            if root.active-page == 4 : VerticalLayout {
+            // PAGE 4: Gaming
+            if root.active-page == 4 : Rectangle {
+                background: transparent;
+
+                hk-focus := FocusScope {
+                    x: 0px;
+                    y: 0px;
+                    width: 0px;
+                    height: 0px;
+                    key-pressed(ev) => {
+                        if (root.recording-hotkey != 0) {
+                            root.hotkey-key-pressed(
+                                root.recording-hotkey,
+                                ev.modifiers.control,
+                                ev.modifiers.alt,
+                                ev.modifiers.shift,
+                                ev.text
+                            );
+                            return EventResult.accept;
+                        }
+                        return EventResult.reject;
+                    }
+                }
+
+                VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 10px;
+                    padding-bottom: 8px;
+                    spacing: 5px;
+
+                    Text {
+                        text: "Gaming";
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: #F8FAFC;
+                    }
+
+                    // Card 1: Performance HUD settings
+                    SettingCard {
+                        height: 274px;
+
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                height: 22px;
+
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: space-between;
+                                    Text {
+                                        text: "In-Game Performance HUD";
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: #E2E8F0;
+                                        vertical-alignment: center;
+                                    }
+                                    SToggle {
+                                        y: (parent.height - self.height) / 2;
+                                        checked: root.hud-enabled;
+                                        toggled(v) => { root.hud-enabled = v; root.hud-enabled-toggled(v); }
+                                    }
+                                }
+
+                                Rectangle { width: 1px; height: 14px; y: 4px; background: #FFFFFF14; }
+
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: space-between;
+                                    Text {
+                                        text: "Auto-Show HUD in Fullscreen";
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: #E2E8F0;
+                                        vertical-alignment: center;
+                                    }
+                                    SToggle {
+                                        y: (parent.height - self.height) / 2;
+                                        checked: root.hud-auto-show-fs;
+                                        toggled(v) => { root.hud-auto-show-fs = v; root.hud-auto-show-fs-toggled(v); }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: #FFFFFF0F; }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 22px;
+                                Text {
+                                    width: 68px;
+                                    text: "HUD Layout";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 22px;
+                                    border-radius: 6px;
+                                    background: #0A0B10;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF14;
+                                    HorizontalLayout {
+                                        padding: 1.5px;
+                                        spacing: 3px;
+                                        SegBtn { height: 17px; label: "Horizontal Bar"; active: root.hud-layout == 0; clicked => { root.hud-layout = 0; root.hud-layout-changed(0); } }
+                                        SegBtn { height: 17px; label: "Compact Stack"; active: root.hud-layout == 1; clicked => { root.hud-layout = 1; root.hud-layout-changed(1); } }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 22px;
+                                Text {
+                                    width: 68px;
+                                    text: "HUD Corner";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 22px;
+                                    border-radius: 6px;
+                                    background: #0A0B10;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF14;
+                                    HorizontalLayout {
+                                        padding: 1.5px;
+                                        spacing: 3px;
+                                        SegBtn { height: 17px; label: "Top-Left"; active: root.hud-corner == 0; clicked => { root.hud-corner = 0; root.hud-corner-changed(0); } }
+                                        SegBtn { height: 17px; label: "Top-Right"; active: root.hud-corner == 1; clicked => { root.hud-corner = 1; root.hud-corner-changed(1); } }
+                                        SegBtn { height: 17px; label: "Bottom-Left"; active: root.hud-corner == 2; clicked => { root.hud-corner = 2; root.hud-corner-changed(2); } }
+                                        SegBtn { height: 17px; label: "Bottom-Right"; active: root.hud-corner == 3; clicked => { root.hud-corner = 3; root.hud-corner-changed(3); } }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 19px;
+                                Text {
+                                    width: 68px;
+                                    text: "HUD Opacity";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                }
+                                SSlider {
+                                    horizontal-stretch: 1;
+                                    value: root.hud-opacity;
+                                    min-val: 50.0;
+                                    max-val: 100.0;
+                                    changed-val(v) => { root.hud-opacity = v; root.hud-opacity-changed(v); }
+                                }
+                                Text {
+                                    width: 36px;
+                                    text: Math.round(root.hud-opacity) + "%";
+                                    font-family: "Consolas";
+                                    font-size: 11px;
+                                    color: #7DD3FC;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 21px;
+                                Text {
+                                    width: 68px;
+                                    text: "Metrics";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    SegBtn { height: 21px; label: "CPU"; active: root.hud-show-cpu; clicked => { root.hud-show-cpu = !root.hud-show-cpu; root.hud-metric-toggled(0, root.hud-show-cpu); } }
+                                    SegBtn { height: 21px; label: "GPU"; active: root.hud-show-gpu; clicked => { root.hud-show-gpu = !root.hud-show-gpu; root.hud-metric-toggled(1, root.hud-show-gpu); } }
+                                    SegBtn { height: 21px; label: "Temp"; active: root.hud-show-temp; clicked => { root.hud-show-temp = !root.hud-show-temp; root.hud-metric-toggled(2, root.hud-show-temp); } }
+                                    SegBtn { height: 21px; label: "RAM"; active: root.hud-show-ram; clicked => { root.hud-show-ram = !root.hud-show-ram; root.hud-metric-toggled(3, root.hud-show-ram); } }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: #FFFFFF0F; }
+
+                            // HUD Theme selector — clean 2x4 grid
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 53px;
+                                Text {
+                                    width: 68px;
+                                    text: "HUD Theme";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        ThemePill { label: "Match Notch"; active: root.hud-theme == 0; clicked => { root.hud-theme = 0; root.hud-theme-changed(0); } }
+                                        ThemePill { label: "Obsidian"; active: root.hud-theme == 1; clicked => { root.hud-theme = 1; root.hud-theme-changed(1); } }
+                                        ThemePill { label: "Pure Black"; active: root.hud-theme == 2; clicked => { root.hud-theme = 2; root.hud-theme-changed(2); } }
+                                        ThemePill { label: "Light"; active: root.hud-theme == 7; clicked => { root.hud-theme = 7; root.hud-theme-changed(7); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        ThemePill { label: "Midnight"; active: root.hud-theme == 3; clicked => { root.hud-theme = 3; root.hud-theme-changed(3); } }
+                                        ThemePill { label: "Emerald"; active: root.hud-theme == 4; clicked => { root.hud-theme = 4; root.hud-theme-changed(4); } }
+                                        ThemePill { label: "Amber"; active: root.hud-theme == 5; clicked => { root.hud-theme = 5; root.hud-theme-changed(5); } }
+                                        ThemePill { label: "Slate"; active: root.hud-theme == 6; clicked => { root.hud-theme = 6; root.hud-theme-changed(6); } }
+                                    }
+                                }
+                            }
+
+                            // HUD Text Color swatch picker — clean 2-row layout (7 options)
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 53px;
+                                Text {
+                                    width: 68px;
+                                    text: "Text Color";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        ColorSwatchPill { label: "Auto"; is-auto: true; swatch-color: #38BDF8; active: root.hud-text-color == 0; clicked => { root.hud-text-color = 0; root.hud-text-color-changed(0); } }
+                                        ColorSwatchPill { label: "White"; swatch-color: #FFFFFF; active: root.hud-text-color == 1; clicked => { root.hud-text-color = 1; root.hud-text-color-changed(1); } }
+                                        ColorSwatchPill { label: "Green"; swatch-color: #4ADE80; active: root.hud-text-color == 2; clicked => { root.hud-text-color = 2; root.hud-text-color-changed(2); } }
+                                        ColorSwatchPill { label: "Cyan"; swatch-color: #38BDF8; active: root.hud-text-color == 3; clicked => { root.hud-text-color = 3; root.hud-text-color-changed(3); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        ColorSwatchPill { label: "Amber"; swatch-color: #FBBF24; active: root.hud-text-color == 4; clicked => { root.hud-text-color = 4; root.hud-text-color-changed(4); } }
+                                        ColorSwatchPill { label: "Rose"; swatch-color: #FB7185; active: root.hud-text-color == 5; clicked => { root.hud-text-color = 5; root.hud-text-color-changed(5); } }
+                                        ColorSwatchPill { label: "Violet"; swatch-color: #C084FC; active: root.hud-text-color == 6; clicked => { root.hud-text-color = 6; root.hud-text-color-changed(6); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Card 2: Live FPS Counter (DXGI Desktop Duplication)
+                    SettingCard {
+                        height: 42px;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: "Live FPS Counter (DXGI)"; font-size: 12px; font-weight: 600; color: #E2E8F0; }
+                                Text {
+                                    text: root.fps-status-msg;
+                                    font-size: 10px;
+                                    color: root.fps-status-kind == 1 ? #34D399 : #64748B;
+                                }
+                            }
+
+                            SToggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.hud-show-fps;
+                                toggled(v) => { root.hud-show-fps = v; root.hud-fps-toggled(v); }
+                            }
+                        }
+                    }
+
+                    // Card 3: Steam/Discord-style Click-to-Record Global Hotkeys
+                    SettingCard {
+                        height: 100px;
+
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 6px;
+                            padding-bottom: 5px;
+                            spacing: 2px;
+
+                            // Row 1: In-Game Notch Overlay
+                            VerticalLayout {
+                                spacing: 1px;
+
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 6px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "In-Game Notch Overlay";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: #E2E8F0;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        width: 192px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: root.recording-hotkey == 1 ? rgba(56, 189, 248, 0.20)
+                                            : (hk1-ta.has-hover ? #FFFFFF18 : #0A0B10);
+                                        border-width: root.recording-hotkey == 1 ? 1.5px : 1px;
+                                        border-color: root.recording-hotkey == 1 ? #38BDF8
+                                            : (hk1-ta.has-hover ? #FFFFFF38 : #FFFFFF20);
+                                        animate background, border-color { duration: 120ms; }
+
+                                        hk1-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (root.recording-hotkey == 1) {
+                                                    root.recording-hotkey = 0;
+                                                    root.hotkey-recording-changed(false);
+                                                } else {
+                                                    root.hotkey-overlay-error = "";
+                                                    root.recording-hotkey = 1;
+                                                    root.hotkey-recording-changed(true);
+                                                    hk-focus.focus();
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.recording-hotkey == 1 ? "Press keys... (Esc to cancel)" : root.hotkey-overlay-display;
+                                            font-family: root.recording-hotkey == 1 ? "Segoe UI Variable" : "Consolas";
+                                            font-size: root.recording-hotkey == 1 ? 10.5px : 11.5px;
+                                            font-weight: 600;
+                                            color: root.recording-hotkey == 1 ? #7DD3FC
+                                                : (root.hotkey-overlay-display == "Not set" ? #64748B : #F8FAFC);
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: hk1-clr.has-hover ? #EF444432 : #FFFFFF0D;
+                                        border-width: 1px;
+                                        border-color: hk1-clr.has-hover ? #F8717166 : #FFFFFF1A;
+                                        hk1-clr := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (root.recording-hotkey == 1) {
+                                                    root.recording-hotkey = 0;
+                                                    root.hotkey-recording-changed(false);
+                                                }
+                                                root.hotkey-clear(1);
+                                            }
+                                        }
+                                        Text { text: "×"; font-size: 13px; font-weight: 600; color: #CBD5E1; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: hk1-rst.has-hover ? #FFFFFF1F : #FFFFFF0D;
+                                        border-width: 1px;
+                                        border-color: #FFFFFF1A;
+                                        hk1-rst := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (root.recording-hotkey == 1) {
+                                                    root.recording-hotkey = 0;
+                                                    root.hotkey-recording-changed(false);
+                                                }
+                                                root.hotkey-reset(1);
+                                            }
+                                        }
+                                        Text { text: "↺"; font-size: 12.5px; font-weight: 600; color: #CBD5E1; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+
+                                Text {
+                                    height: 11px;
+                                    text: root.hotkey-overlay-error;
+                                    font-size: 9.5px;
+                                    color: #FBBF24;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: #FFFFFF0F; }
+
+                            // Row 2: Performance HUD Toggle
+                            VerticalLayout {
+                                spacing: 1px;
+
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 6px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "Performance HUD Toggle";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: #E2E8F0;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        width: 192px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: root.recording-hotkey == 2 ? rgba(56, 189, 248, 0.20)
+                                            : (hk2-ta.has-hover ? #FFFFFF18 : #0A0B10);
+                                        border-width: root.recording-hotkey == 2 ? 1.5px : 1px;
+                                        border-color: root.recording-hotkey == 2 ? #38BDF8
+                                            : (hk2-ta.has-hover ? #FFFFFF38 : #FFFFFF20);
+                                        animate background, border-color { duration: 120ms; }
+
+                                        hk2-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (root.recording-hotkey == 2) {
+                                                    root.recording-hotkey = 0;
+                                                    root.hotkey-recording-changed(false);
+                                                } else {
+                                                    root.hotkey-hud-error = "";
+                                                    root.recording-hotkey = 2;
+                                                    root.hotkey-recording-changed(true);
+                                                    hk-focus.focus();
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.recording-hotkey == 2 ? "Press keys... (Esc to cancel)" : root.hotkey-hud-display;
+                                            font-family: root.recording-hotkey == 2 ? "Segoe UI Variable" : "Consolas";
+                                            font-size: root.recording-hotkey == 2 ? 10.5px : 11.5px;
+                                            font-weight: 600;
+                                            color: root.recording-hotkey == 2 ? #7DD3FC
+                                                : (root.hotkey-hud-display == "Not set" ? #64748B : #F8FAFC);
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: hk2-clr.has-hover ? #EF444432 : #FFFFFF0D;
+                                        border-width: 1px;
+                                        border-color: hk2-clr.has-hover ? #F8717166 : #FFFFFF1A;
+                                        hk2-clr := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (root.recording-hotkey == 2) {
+                                                    root.recording-hotkey = 0;
+                                                    root.hotkey-recording-changed(false);
+                                                }
+                                                root.hotkey-clear(2);
+                                            }
+                                        }
+                                        Text { text: "×"; font-size: 13px; font-weight: 600; color: #CBD5E1; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: hk2-rst.has-hover ? #FFFFFF1F : #FFFFFF0D;
+                                        border-width: 1px;
+                                        border-color: #FFFFFF1A;
+                                        hk2-rst := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (root.recording-hotkey == 2) {
+                                                    root.recording-hotkey = 0;
+                                                    root.hotkey-recording-changed(false);
+                                                }
+                                                root.hotkey-reset(2);
+                                            }
+                                        }
+                                        Text { text: "↺"; font-size: 12.5px; font-weight: 600; color: #CBD5E1; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+
+                                Text {
+                                    height: 11px;
+                                    text: root.hotkey-hud-error;
+                                    font-size: 9.5px;
+                                    color: #FBBF24;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Works over Borderless, Windowed, and DX12 / Win11 Fullscreen Optimizations games with zero game injection.";
+                        font-size: 10px;
+                        color: #64748B;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+
+            // PAGE 5: About
+            if root.active-page == 5 : VerticalLayout {
                 padding: 24px;
                 spacing: 14px;
 
@@ -1027,15 +1690,21 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 112px;
+                    height: 126px;
                     VerticalLayout {
                         padding: 16px;
-                        spacing: 8px;
-                        Text { text: "notchrs Dynamic Island"; font-size: 15px; font-weight: 700; color: #F8FAFC; }
+                        spacing: 7px;
+                        Text { text: "Taskpill"; font-size: 15px; font-weight: 700; color: #F8FAFC; }
                         Text {
                             text: "Built in Rust + Slint + native Win32 APIs. Zero DLL injection, zero global keyboard/mouse hooks, zero idle overhead when this Settings window is closed.";
                             font-size: 11.5px;
                             color: #94A3B8;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Licensed under GPL-3.0 · Built with Rust & Slint · Weather data by Open-Meteo.com";
+                            font-size: 10.5px;
+                            color: #64748B;
                             wrap: word-wrap;
                         }
                     }
@@ -1047,7 +1716,7 @@ export component SettingsWindow inherits Window {
                         padding-left: 16px;
                         padding-right: 16px;
                         alignment: space-between;
-                        Text { text: "Notch RAM (Private WS)"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; vertical-alignment: center; }
+                        Text { text: "Taskpill RAM (Private WS)"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; vertical-alignment: center; }
                         Text { text: root.notch-ram-text; font-family: "Consolas"; font-size: 13px; font-weight: 700; color: #34D399; vertical-alignment: center; }
                     }
                 }
@@ -1061,7 +1730,7 @@ export component SettingsWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             Text { text: "GitHub Repository"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
-                            Text { text: "github.com/Gilpendrago/Notchrs"; font-size: 11px; color: #7DD3FC; }
+                            Text { text: "github.com/Gilpendrago/taskpill"; font-size: 11px; color: #7DD3FC; }
                         }
                         Rectangle {
                             width: 108px;
@@ -1089,7 +1758,7 @@ export component SettingsWindow inherits Window {
                         border-width: 1px;
                         border-color: #F8717188;
                         quit-ta := TouchArea { mouse-cursor: pointer; clicked => { root.request-quit(); } }
-                        Text { text: "Quit notchrs"; font-size: 12px; font-weight: 600; color: #FECACA; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: "Quit Taskpill"; font-size: 12px; font-weight: 600; color: #FECACA; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
             }

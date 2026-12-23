@@ -300,11 +300,11 @@ impl NvmlGpu {
         }
     }
 
-    fn read_temp_str(&self) -> Option<String> {
+    fn read_temp_c(&self) -> Option<u32> {
         let f = self.get_temp?;
         let mut temp_c: u32 = 0;
         if unsafe { f(self.device, 0, &mut temp_c) } == 0 && (1..=140).contains(&temp_c) {
-            Some(format!("{temp_c}°C"))
+            Some(temp_c)
         } else {
             None
         }
@@ -653,6 +653,7 @@ fn format_net_speed(bytes_per_sec: f64) -> String {
 struct MemorySample {
     percent: u32,
     ratio: f32,
+    used_gb: f32,
     detail: String,
 }
 
@@ -676,12 +677,13 @@ fn read_memory_status() -> Option<MemorySample> {
     Some(MemorySample {
         percent,
         ratio,
+        used_gb: used_gb as f32,
         detail: format!("{used_gb:.1} / {total_gb:.1} GB"),
     })
 }
 
 /// Reads the notch process's Active Private Working Set (`PrivateWorkingSetSize`)
-/// via `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX2`) so "Notch RAM" matches
+/// via `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX2`) so "Taskpill RAM" matches
 /// Windows Task Manager's Memory column (falling back to `WorkingSetSize` if needed).
 pub fn read_process_private_mb() -> Option<u64> {
     let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
@@ -755,16 +757,20 @@ fn history_to_array(history: &VecDeque<f32>) -> [f32; HISTORY_BARS] {
 
 pub struct StatsSnapshot {
     pub cpu_percent: Option<String>,
+    pub cpu_val: Option<u32>,
     pub cpu_ratio: Option<f32>,
     pub cpu_freq: Option<String>,
     pub gpu_label: String,
     pub gpu_value: String,
+    pub gpu_val: Option<u32>,
     pub gpu_ratio: f32,
     pub gpu_temp: String,
+    pub gpu_temp_c: Option<u32>,
     pub gpu_vram: String,
     pub gpu_bars: [f32; GPU_HISTORY_BARS],
     pub mem_percent: String,
     pub mem_ratio: f32,
+    pub ram_used_gb: f32,
     pub mem_detail: String,
     pub notch_ram: String,
     pub net_down_str: String,
@@ -883,13 +889,14 @@ impl StatsCollector {
         let mem = read_memory_status().unwrap_or(MemorySample {
             percent: 0,
             ratio: 0.0,
+            used_gb: 0.0,
             detail: "0.0 / 0.0 GB".to_string(),
         });
         push_sample(&mut self.mem_history, mem.ratio);
 
         let notch_ram = match read_process_private_mb() {
-            Some(mb) => format!("Notch RAM: {mb} MB"),
-            None => "Notch RAM: -- MB".to_string(),
+            Some(mb) => format!("Taskpill RAM: {mb} MB"),
+            None => "Taskpill RAM: -- MB".to_string(),
         };
 
         let fallback_ghz = read_power_info_avg_ghz(self.cpu_count, self.base_mhz);
@@ -899,27 +906,26 @@ impl StatsCollector {
             None
         };
 
-        let (gpu_label, gpu_value, gpu_ratio) = if let Some(pct) =
+        let (gpu_label, gpu_value, gpu_val, gpu_ratio) = if let Some(pct) =
             self.nvml_gpu.as_ref().and_then(|g| g.read_percent())
         {
             push_sample_cap(&mut self.gpu_history, pct / 100.0, GPU_HISTORY_BARS);
+            let val = pct.round() as u32;
             (
                 "GPU".to_string(),
-                format!("{}%", pct.round() as u32),
+                format!("{val}%"),
+                Some(val),
                 (pct / 100.0).clamp(0.0, 1.0),
             )
         } else if self.gpu_pdh.is_some() {
-            ("GPU".to_string(), "--%".to_string(), 0.0)
+            ("GPU".to_string(), "--%".to_string(), None, 0.0)
         } else {
             let r = ((fallback_ghz / 5.0) as f32).clamp(0.0, 1.0);
             push_sample_cap(&mut self.gpu_history, r, GPU_HISTORY_BARS);
-            ("CLK".to_string(), format!("{fallback_ghz:.2} GHz"), r)
+            ("CLK".to_string(), format!("{fallback_ghz:.2} GHz"), None, r)
         };
-        let gpu_temp = self
-            .nvml_gpu
-            .as_ref()
-            .and_then(|g| g.read_temp_str())
-            .unwrap_or_default();
+        let gpu_temp_c = self.nvml_gpu.as_ref().and_then(|g| g.read_temp_c());
+        let gpu_temp = gpu_temp_c.map(|c| format!("{c}°C")).unwrap_or_default();
         let gpu_vram = self
             .nvml_gpu
             .as_ref()
@@ -939,16 +945,20 @@ impl StatsCollector {
 
         StatsSnapshot {
             cpu_percent: None,
+            cpu_val: None,
             cpu_ratio: None,
             cpu_freq,
             gpu_label,
             gpu_value,
+            gpu_val,
             gpu_ratio,
             gpu_temp,
+            gpu_temp_c,
             gpu_vram,
             gpu_bars: history_to_array_n(&self.gpu_history),
             mem_percent: format!("{}%", mem.percent),
             mem_ratio: mem.ratio,
+            ram_used_gb: mem.used_gb,
             mem_detail: mem.detail,
             notch_ram,
             net_down_str: "0 B/s".to_string(),
@@ -964,7 +974,7 @@ impl StatsCollector {
         }
     }
 
-    /// Collects a live CPU %, boosted GHz, GPU %/temp/VRAM, RAM, Notch RAM, Network, and Disk sample.
+    /// Collects a live CPU %, boosted GHz, GPU %/temp/VRAM, RAM, Taskpill RAM, Network, and Disk sample.
     pub fn sample_live(&mut self, include_heavy: bool) -> StatsSnapshot {
         self.ensure_pdh();
         if include_heavy {
@@ -1012,24 +1022,26 @@ impl StatsCollector {
             .as_ref()
             .and_then(|g| g.read_percent())
             .or_else(|| self.gpu_pdh.as_mut().and_then(|g| g.collect_percent()));
-        let (gpu_label, gpu_value, gpu_ratio) = match gpu_pct_opt {
-            Some(pct) => (
-                "GPU".to_string(),
-                format!("{}%", pct.round() as u32),
-                (pct / 100.0).clamp(0.0, 1.0),
-            ),
+        let (gpu_label, gpu_value, gpu_val, gpu_ratio) = match gpu_pct_opt {
+            Some(pct) => {
+                let val = pct.round() as u32;
+                (
+                    "GPU".to_string(),
+                    format!("{val}%"),
+                    Some(val),
+                    (pct / 100.0).clamp(0.0, 1.0),
+                )
+            }
             None => (
                 "CLK".to_string(),
                 format!("{live_ghz:.2} GHz"),
+                None,
                 ((live_ghz / 5.0) as f32).clamp(0.0, 1.0),
             ),
         };
         push_sample_cap(&mut self.gpu_history, gpu_ratio, GPU_HISTORY_BARS);
-        let gpu_temp = self
-            .nvml_gpu
-            .as_ref()
-            .and_then(|g| g.read_temp_str())
-            .unwrap_or_default();
+        let gpu_temp_c = self.nvml_gpu.as_ref().and_then(|g| g.read_temp_c());
+        let gpu_temp = gpu_temp_c.map(|c| format!("{c}°C")).unwrap_or_default();
         let gpu_vram = self
             .nvml_gpu
             .as_ref()
@@ -1088,27 +1100,32 @@ impl StatsCollector {
         let mem = read_memory_status().unwrap_or(MemorySample {
             percent: 0,
             ratio: 0.0,
+            used_gb: 0.0,
             detail: "0.0 / 0.0 GB".to_string(),
         });
         push_sample(&mut self.mem_history, mem.ratio);
 
         let notch_ram = match read_process_private_mb() {
-            Some(mb) => format!("Notch RAM: {mb} MB"),
-            None => "Notch RAM: -- MB".to_string(),
+            Some(mb) => format!("Taskpill RAM: {mb} MB"),
+            None => "Taskpill RAM: -- MB".to_string(),
         };
 
         StatsSnapshot {
             cpu_percent: Some(format!("{}%", cpu_pct.round() as u32)),
+            cpu_val: Some(cpu_pct.round() as u32),
             cpu_ratio: Some(cpu_ratio),
             cpu_freq: Some(format!("{live_ghz:.2} GHz")),
             gpu_label,
             gpu_value,
+            gpu_val,
             gpu_ratio,
             gpu_temp,
+            gpu_temp_c,
             gpu_vram,
             gpu_bars: history_to_array_n(&self.gpu_history),
             mem_percent: format!("{}%", mem.percent),
             mem_ratio: mem.ratio,
+            ram_used_gb: mem.used_gb,
             mem_detail: mem.detail,
             notch_ram,
             net_down_str,
@@ -1141,7 +1158,7 @@ mod tests {
         assert!(base.mem_percent.ends_with('%'));
         assert!((0.0..=1.0).contains(&base.mem_ratio));
         assert!(base.mem_detail.ends_with(" GB"));
-        assert!(base.notch_ram.starts_with("Notch RAM: "));
+        assert!(base.notch_ram.starts_with("Taskpill RAM: "));
         assert!(base.mem_bars.iter().all(|&v| (0.0..=1.0).contains(&v)));
         assert!(base.gpu_bars.iter().all(|&v| (0.0..=1.0).contains(&v)));
         assert!((0.0..=1.0).contains(&base.disk_used_ratio));

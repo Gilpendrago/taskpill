@@ -855,7 +855,7 @@ where
     let (cmd_tx, cmd_rx): (Sender<MediaCommand>, Receiver<MediaCommand>) = mpsc::channel();
 
     std::thread::Builder::new()
-        .name("notchrs-gsmtc".to_string())
+        .name("taskpill-gsmtc".to_string())
         .spawn(move || {
             let _com = ComGuard::new_mta();
             let mut state = BackendState::new();

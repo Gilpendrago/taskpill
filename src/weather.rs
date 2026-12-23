@@ -151,7 +151,7 @@ impl WinHttpApi {
             }
         }
 
-        let ua = to_wide_z("notchrs/1.0");
+        let ua = to_wide_z("Taskpill/1.0");
         let mut h_session = unsafe {
             (self.open)(
                 ua.as_ptr(),

@@ -1,0 +1,466 @@
+component HudDivider inherits Rectangle {
+    in property <color> line-color: #FFFFFF36;
+    width: 1px;
+    height: 18px;
+    background: root.line-color;
+}
+
+component HudBarRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <string> sub-text: "";
+    in property <float> ratio: 0.0;
+    in property <color> label-color: #FFFFFF;
+    in property <color> accent: #38BDF8;
+    in property <color> value-color: #FFFFFF;
+    in property <color> sub-color: #E2E8F0;
+    in property <color> track-color: #FFFFFF26;
+
+    height: 32px;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 4px;
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 6px;
+
+            Text {
+                text: root.label;
+                font-family: "Segoe UI";
+                font-size: 13px;
+                font-weight: 700;
+                color: root.label-color;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: end;
+
+                Text {
+                    text: root.value-text;
+                    font-family: "Segoe UI";
+                    font-size: 14.5px;
+                    font-weight: 800;
+                    color: root.value-color;
+                    vertical-alignment: center;
+                }
+
+                if root.sub-text != "" : Text {
+                    text: root.sub-text;
+                    font-family: "Segoe UI";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: root.sub-color;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: root.track-color;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width * clamp(root.ratio, 0.0, 1.0);
+                height: parent.height;
+                border-radius: 2px;
+                background: root.accent;
+                animate width { duration: 220ms; easing: ease-out; }
+            }
+        }
+    }
+}
+
+export component GameHudWindow inherits Window {
+    title: "Taskpill HUD";
+    no-frame: true;
+    always-on-top: true;
+    background: root.surface-bg;
+    default-font-family: "Segoe UI";
+
+    // Window dimensions driven cleanly from Rust so SetWindowRgn matches 1:1
+    in-out property <length> hud-w: 180px;
+    in-out property <length> hud-h: 157px;
+    in-out property <length> hud-radius: 14px;
+
+    preferred-width: root.hud-w;
+    preferred-height: root.hud-h;
+    width: root.hud-w;
+    height: root.hud-h;
+
+    in-out property <int> layout-mode: 1; // 0 = Horizontal Bar, 1 = Compact Stack (default)
+    in-out property <float> hud-opacity: 0.90; // applied in hardware via LWA_ALPHA (195..=252)
+    in-out property <bool> is-glass-theme: false;
+
+    // 0: Match Notch, 1: Obsidian, 2: Pure Black, 3: Midnight, 4: Emerald, 5: Amber, 6: Slate, 7: Light
+    in-out property <int> hud-theme-id: 1;
+    in-out property <int> notch-theme-id: 0;
+
+    // 0: Auto, 1: White, 2: Green, 3: Cyan, 4: Amber, 5: Rose, 6: Violet
+    in-out property <int> hud-text-color-id: 0;
+
+    in-out property <bool> hud-show-fps: false;
+    in-out property <bool> show-cpu: true;
+    in-out property <bool> show-gpu: true;
+    in-out property <bool> show-temp: true;
+    in-out property <bool> show-ram: true;
+
+    in-out property <int> fps-val: 0;
+    in-out property <string> fps-text: "--";
+    in-out property <string> frametime-text: "";
+
+    in-out property <int> cpu-val: 0;
+    in-out property <float> cpu-ratio: 0.0;
+    in-out property <string> cpu-text: "--%";
+
+    in-out property <bool> has-gpu: false;
+    in-out property <int> gpu-val: 0;
+    in-out property <float> gpu-ratio: 0.0;
+    in-out property <string> gpu-text: "--%";
+
+    in-out property <bool> has-temp: false;
+    in-out property <int> temp-c: 0;
+    in-out property <string> temp-text: "";
+
+    in-out property <float> ram-ratio: 0.0;
+    in-out property <string> ram-text: "--G";
+
+    // Resolve Match Notch (0) to the corresponding solid HUD palette
+    property <int> eff-theme: root.hud-theme-id == 0
+        ? (root.notch-theme-id == 1 ? 2
+            : (root.notch-theme-id == 2 ? 6
+                : (root.notch-theme-id == 3 ? 6
+                    : (root.notch-theme-id == 4 ? 3
+                        : (root.notch-theme-id == 5 ? 4
+                            : (root.notch-theme-id == 6 ? 5 : 1))))))
+        : root.hud-theme-id;
+
+    property <bool> is-light-surface: root.eff-theme == 7;
+
+    // Solid fills; translucency is applied cleanly in hardware via SetLayeredWindowAttributes(LWA_ALPHA)
+    property <color> surface-bg: root.eff-theme == 2 ? #000000
+        : (root.eff-theme == 3 ? #0D0A1A
+            : (root.eff-theme == 4 ? #07120F
+                : (root.eff-theme == 5 ? #130E08
+                    : (root.eff-theme == 6 ? #141923
+                        : (root.eff-theme == 7 ? #EDF1F7 : #080A10)))));
+
+    property <color> rim-color: root.eff-theme == 2 ? #262830
+        : (root.eff-theme == 3 ? rgba(167, 139, 250, 0.42)
+            : (root.eff-theme == 4 ? rgba(52, 211, 153, 0.42)
+                : (root.eff-theme == 5 ? rgba(251, 191, 36, 0.42)
+                    : (root.eff-theme == 6 ? rgba(203, 213, 225, 0.36)
+                        : (root.eff-theme == 7 ? rgba(15, 23, 42, 0.22) : rgba(255, 255, 255, 0.22))))));
+
+    property <color> track-color: root.eff-theme == 7 ? rgba(15, 23, 42, 0.14)
+        : (root.eff-theme == 2 ? rgba(255, 255, 255, 0.16)
+            : (root.eff-theme == 3 ? rgba(167, 139, 250, 0.20)
+                : (root.eff-theme == 4 ? rgba(52, 211, 153, 0.20)
+                    : (root.eff-theme == 5 ? rgba(251, 191, 36, 0.20) : rgba(255, 255, 255, 0.18)))));
+
+    property <bool> custom-color: root.hud-text-color-id != 0;
+
+    property <color> custom-val: root.hud-text-color-id == 1 ? #FFFFFF
+        : (root.hud-text-color-id == 2 ? #4ADE80
+            : (root.hud-text-color-id == 3 ? #38BDF8
+                : (root.hud-text-color-id == 4 ? #FBBF24
+                    : (root.hud-text-color-id == 5 ? #FB7185 : #C084FC))));
+
+    property <color> custom-lbl: root.hud-text-color-id == 1 ? #FFFFFF
+        : (root.is-light-surface ? #0F172A : #FFFFFF);
+
+    property <color> custom-sub: root.hud-text-color-id == 1 ? #E5E7EB
+        : (root.hud-text-color-id == 2 ? #86EFAC
+            : (root.hud-text-color-id == 3 ? #BAE6FD
+                : (root.hud-text-color-id == 4 ? #FDE68A
+                    : (root.hud-text-color-id == 5 ? #FECDD3 : #E9D5FF))));
+
+    property <color> auto-title: root.is-light-surface ? #0F172A : #FFFFFF;
+    property <color> auto-val: root.is-light-surface ? #090B10 : #FFFFFF;
+    property <color> auto-sub: root.is-light-surface ? #1E293B : #E2E8F0;
+
+    // FPS row stays permanently mounted whenever hud-show-fps is true — never gated on fps > 0!
+    property <bool> fps-live: root.fps-val > 0;
+    property <color> auto-fps-color: !root.fps-live ? (root.is-light-surface ? #334155 : #E2E8F0)
+        : (root.fps-val >= 60 ? (root.is-light-surface ? #059669 : #34D399)
+            : (root.fps-val >= 30 ? (root.is-light-surface ? #B45309 : #FBBF24)
+                : (root.is-light-surface ? #E11D48 : #FB7185)));
+    property <color> fps-color: root.custom-color
+        ? (root.fps-live ? root.custom-val : root.custom-sub)
+        : root.auto-fps-color;
+    property <color> fps-lbl-color: root.custom-color ? root.custom-lbl : root.auto-title;
+    property <color> fps-sub-color: root.custom-color ? root.custom-sub : root.auto-sub;
+    property <color> fps-dot-color: !root.fps-live ? (root.is-light-surface ? #64748B : #94A3B8)
+        : (root.custom-color ? root.custom-val : root.auto-fps-color);
+
+    property <color> cpu-lbl-color: root.custom-color ? root.custom-lbl : root.auto-title;
+    property <color> cpu-val-color: root.custom-color ? root.custom-val : root.auto-val;
+    property <color> cpu-accent: root.custom-color ? root.custom-val : (root.is-light-surface ? #0284C7 : #38BDF8);
+
+    property <color> auto-temp-color: root.temp-c >= 85 ? (root.is-light-surface ? #E11D48 : #FB7185)
+        : (root.temp-c >= 75 ? (root.is-light-surface ? #B45309 : #FBBF24)
+            : root.auto-sub);
+    property <color> gpu-lbl-color: root.custom-color ? root.custom-lbl : root.auto-title;
+    property <color> gpu-val-color: root.custom-color ? root.custom-val : root.auto-val;
+    property <color> gpu-accent: root.custom-color ? root.custom-val : (root.is-light-surface ? #0D9488 : #2DD4BF);
+    property <color> temp-color: root.custom-color ? root.custom-sub : root.auto-temp-color;
+
+    property <color> ram-lbl-color: root.custom-color ? root.custom-lbl : root.auto-title;
+    property <color> ram-val-color: root.custom-color ? root.custom-val : root.auto-val;
+    property <color> ram-accent: root.custom-color ? root.custom-val : (root.is-light-surface ? #7C3AED : #A78BFA);
+
+    property <bool> show-gpu-slot: root.show-gpu || (root.show-temp && root.has-temp);
+    property <bool> any-visible: root.hud-show-fps || root.show-cpu || root.show-gpu-slot || root.show-ram;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        border-radius: root.hud-radius;
+        background: root.surface-bg;
+        border-width: 1px;
+        border-color: root.rim-color;
+        clip: true;
+
+        // Subtle top specular hairline
+        Rectangle {
+            x: root.hud-radius * 0.6;
+            y: 1px;
+            width: max(0px, parent.width - root.hud-radius * 1.2);
+            height: 1px;
+            background: root.is-light-surface
+                ? @linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.75) 50%, rgba(255,255,255,0) 100%)
+                : @linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.28) 50%, rgba(255,255,255,0) 100%);
+        }
+
+        // LAYOUT 0: Horizontal Bar (bold, crisp Segoe UI, zero clipping)
+        if root.layout-mode == 0 : HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 10px;
+            alignment: center;
+
+            if root.hud-show-fps : HorizontalLayout {
+                width: 148px;
+                spacing: 5px;
+                alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 3px;
+                    background: root.fps-dot-color;
+                }
+                Text {
+                    text: "FPS";
+                    font-family: "Segoe UI";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: root.fps-lbl-color;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.fps-live ? root.fps-text : "--";
+                    font-family: "Segoe UI";
+                    font-size: 14.5px;
+                    font-weight: 800;
+                    color: root.fps-color;
+                    vertical-alignment: center;
+                }
+                if root.fps-live && root.frametime-text != "" : Text {
+                    text: root.frametime-text;
+                    font-family: "Segoe UI";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: root.fps-sub-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.hud-show-fps && (root.show-cpu || root.show-gpu-slot || root.show-ram) : HudDivider { y: (parent.height - self.height) / 2; line-color: root.rim-color; }
+
+            if root.show-cpu : HorizontalLayout {
+                spacing: 5px;
+                alignment: center;
+                Text {
+                    text: "CPU";
+                    font-family: "Segoe UI";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: root.cpu-lbl-color;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.cpu-text;
+                    font-family: "Segoe UI";
+                    font-size: 13.5px;
+                    font-weight: 800;
+                    color: root.cpu-val-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.show-cpu && (root.show-gpu-slot || root.show-ram) : HudDivider { y: (parent.height - self.height) / 2; line-color: root.rim-color; }
+
+            if root.show-gpu-slot : HorizontalLayout {
+                spacing: 5px;
+                alignment: center;
+                if root.show-gpu : Text {
+                    text: "GPU";
+                    font-family: "Segoe UI";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: root.gpu-lbl-color;
+                    vertical-alignment: center;
+                }
+                if root.show-gpu : Text {
+                    text: root.gpu-text;
+                    font-family: "Segoe UI";
+                    font-size: 13.5px;
+                    font-weight: 800;
+                    color: root.gpu-val-color;
+                    vertical-alignment: center;
+                }
+                if root.show-temp && root.has-temp : Text {
+                    text: root.temp-text;
+                    font-family: "Segoe UI";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: root.temp-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.show-gpu-slot && root.show-ram : HudDivider { y: (parent.height - self.height) / 2; line-color: root.rim-color; }
+
+            if root.show-ram : HorizontalLayout {
+                spacing: 5px;
+                alignment: center;
+                Text {
+                    text: "RAM";
+                    font-family: "Segoe UI";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: root.ram-lbl-color;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.ram-text;
+                    font-family: "Segoe UI";
+                    font-size: 13.5px;
+                    font-weight: 800;
+                    color: root.ram-val-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.any-visible : Text {
+                text: "Taskpill HUD";
+                font-family: "Segoe UI";
+                font-size: 12.5px;
+                font-weight: 700;
+                color: root.auto-title;
+                vertical-alignment: center;
+            }
+        }
+
+        // LAYOUT 1: Compact Stack (default) — NO bar under FPS; bars strictly on CPU, GPU, RAM
+        if root.layout-mode == 1 : VerticalLayout {
+            padding-left: 13px;
+            padding-right: 13px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 5px;
+            alignment: center;
+
+            if root.hud-show-fps : HorizontalLayout {
+                height: 26px;
+                alignment: space-between;
+                spacing: 6px;
+
+                Text {
+                    text: "FPS";
+                    font-family: "Segoe UI";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: root.fps-lbl-color;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: end;
+
+                    Text {
+                        text: root.fps-live ? root.fps-text : "--";
+                        font-family: "Segoe UI";
+                        font-size: 17px;
+                        font-weight: 800;
+                        color: root.fps-color;
+                        vertical-alignment: center;
+                    }
+
+                    if root.fps-live && root.frametime-text != "" : Text {
+                        text: root.frametime-text;
+                        font-family: "Segoe UI";
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: root.fps-sub-color;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.show-cpu : HudBarRow {
+                label: "CPU";
+                value-text: root.cpu-text;
+                ratio: root.cpu-ratio;
+                label-color: root.cpu-lbl-color;
+                accent: root.cpu-accent;
+                value-color: root.cpu-val-color;
+                track-color: root.track-color;
+            }
+
+            if root.show-gpu-slot : HudBarRow {
+                label: root.show-gpu ? "GPU" : "TEMP";
+                value-text: root.show-gpu ? root.gpu-text : root.temp-text;
+                sub-text: (root.show-gpu && root.show-temp && root.has-temp) ? root.temp-text : "";
+                ratio: root.show-gpu ? root.gpu-ratio : clamp(root.temp-c / 100.0, 0.0, 1.0);
+                label-color: root.show-gpu ? root.gpu-lbl-color : root.temp-color;
+                accent: root.show-gpu ? root.gpu-accent : root.temp-color;
+                value-color: root.show-gpu ? root.gpu-val-color : root.temp-color;
+                sub-color: root.temp-color;
+                track-color: root.track-color;
+            }
+
+            if root.show-ram : HudBarRow {
+                label: "RAM";
+                value-text: root.ram-text;
+                ratio: root.ram-ratio;
+                label-color: root.ram-lbl-color;
+                accent: root.ram-accent;
+                value-color: root.ram-val-color;
+                track-color: root.track-color;
+            }
+
+            if !root.any-visible : Text {
+                text: "Taskpill HUD";
+                font-family: "Segoe UI";
+                font-size: 12.5px;
+                font-weight: 700;
+                color: root.auto-title;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

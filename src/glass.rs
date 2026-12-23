@@ -85,7 +85,7 @@ impl GlassEngine {
         let worker_shared = Arc::clone(&shared);
 
         let join = thread::Builder::new()
-            .name("notchrs-glass".into())
+            .name("taskpill-glass".into())
             .spawn(move || {
                 worker_loop(&worker_shared, on_frame);
             })

@@ -1,1 +1,16 @@
+# Rust / Cargo build outputs
 /target
+*.exe
+*.dll
+*.pdb
+
+# Local config, state, and secrets
+config.json
+shelf.txt
+.env
+.env.*
+
+# Temporary and log files
+*.log
+*.tmp
+*.bak
