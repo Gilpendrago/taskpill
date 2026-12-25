@@ -16,3 +16,4 @@ shelf.txt
 *.bak
 
 dist/
+installer/Output/

@@ -1248,7 +1248,7 @@ export component AppWindow inherits Window {
     // Callbacks to Rust
     callback start-drag();
     callback end-drag();
-    callback collapse-notch();
+    callback hide-to-tray();
     callback request-quit();
     callback open-settings();
     callback pill-scrolled(int);
@@ -2434,11 +2434,11 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Right: 4 circular icon buttons (Settings, Battery Saver, Power Options, Collapse)
+                    // Right: 4 circular icon buttons (Settings, Battery Saver, Power Options, Hide to Tray)
                     HorizontalLayout {
-                        x: parent.width - 160px;
+                        x: parent.width - 168px;
                         y: 2px;
-                        width: 160px;
+                        width: 168px;
                         height: 34px;
                         spacing: 8px;
                         alignment: end;
@@ -2622,44 +2622,44 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // 3. Collapse chevron button
+                        // 3. Close (×) button — Hide to Tray (does NOT quit Taskpill)
                         Rectangle {
                             width: 34px;
                             height: 34px;
                             border-radius: 17px;
-                            background: col-ta.pressed ? #FFFFFF28 : (col-ta.has-hover ? #FFFFFF1E : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0A));
+                            background: close-ta.pressed ? #EF444444 : (close-ta.has-hover ? #EF44442E : (is-glass-theme ? rgba(255, 255, 255, 0.08) : #FFFFFF0A));
                             border-width: 1px;
-                            border-color: col-ta.has-hover ? #FFFFFF33 : #FFFFFF14;
+                            border-color: close-ta.has-hover ? #F8717188 : #FFFFFF14;
                             animate background, border-color { duration: 140ms; easing: ease-out; }
 
-                            col-ta := TouchArea {
+                            close-ta := TouchArea {
                                 enabled: root.is-expanded;
                                 mouse-cursor: pointer;
                                 changed has-hover => {
                                     if (self.has-hover) {
-                                        root.show-tip(40, "Collapse", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        root.show-tip(45, "Hide to Tray", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                     } else {
-                                        root.hide-tip(40);
+                                        root.hide-tip(45);
                                     }
                                 }
                                 clicked => {
-                                    root.hide-tip(40);
-                                    root.collapse-notch();
+                                    root.hide-tip(45);
+                                    root.hide-to-tray();
                                 }
                             }
 
                             Path {
-                                width: 15px;
-                                height: 15px;
-                                x: 9.5px;
-                                y: 9.5px;
+                                width: 13px;
+                                height: 13px;
+                                x: 10.5px;
+                                y: 10.5px;
                                 viewbox-x: 0;
                                 viewbox-y: 0;
                                 viewbox-width: 24;
                                 viewbox-height: 24;
-                                commands: "M6 15l6-6 6 6";
+                                commands: "M18 6L6 18 M6 6l12 12";
                                 fill: transparent;
-                                stroke: col-ta.has-hover ? #FFFFFF : #FFFFFF99;
+                                stroke: close-ta.has-hover ? #FECACA : #FFFFFF99;
                                 stroke-width: 2px;
                                 stroke-line-cap: round;
                                 stroke-line-join: round;

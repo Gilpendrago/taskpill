@@ -308,6 +308,7 @@ impl SettingsWindowController {
 
         let _ = win.show();
         win32::set_window_dark_titlebar(win.window());
+        win32::apply_window_app_icon(win.window());
         win32::bring_window_to_foreground(win.window());
 
         // Refresh RAM readout every 1.5s strictly while Settings is open

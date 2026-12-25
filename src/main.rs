@@ -45,6 +45,7 @@ use wifi::WifiCommand;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::window::WindowLevel;
 use tray_icon::menu::MenuEvent;
+use tray_icon::TrayIconEvent;
 
 slint::include_modules!();
 
@@ -141,6 +142,7 @@ thread_local! {
     static GAMING_OVERLAY_OVERRIDE: Cell<bool> = const { Cell::new(false) };
     static PREV_FOREGROUND_BEFORE_EXPAND: Cell<Option<isize>> = const { Cell::new(None) };
     static RESUME_FS_HOOK: RefCell<Option<Rc<dyn Fn(&AppWindow)>>> = const { RefCell::new(None) };
+    static RESTORE_PILL_HOOK: RefCell<Option<Rc<dyn Fn(&AppWindow)>>> = const { RefCell::new(None) };
 }
 
 fn clear_gaming_overlay_and_maybe_resume_fs(app: &AppWindow) {
@@ -1622,6 +1624,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drag_moved = Rc::new(Cell::new(false));
     let drag_started_collapsed = Rc::new(Cell::new(false));
     let morph_active_until: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let pill_user_hidden = Rc::new(Cell::new(false));
+    let tray_toggle_item: Rc<RefCell<Option<tray_icon::menu::MenuItem>>> =
+        Rc::new(RefCell::new(None));
     let region_is_collapsed = Rc::new(Cell::new(true));
     let region_mode = Rc::new(Cell::new(win32::HitRegionMode::CompactPill));
     let leave_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -2435,6 +2440,7 @@ fn end_active_drag(
     let external_drag = Rc::new(Cell::new(false));
 
     let settle_before_lock_or_sleep = {
+        let pill_user_hidden = pill_user_hidden.clone();
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let is_dragging = is_dragging.clone();
         let drag_moved = drag_moved.clone();
@@ -2456,6 +2462,10 @@ fn end_active_drag(
         let power_ctrl = power_ctrl.clone();
 
         Rc::new(move |app: &AppWindow| {
+            if pill_user_hidden.get() {
+                set_glass_paused(true);
+                return;
+            }
             fullscreen_hide_rgn_timer.stop();
             collapse_trim_timer.stop();
             stop_glass_settle_timer();
@@ -2499,6 +2509,7 @@ fn end_active_drag(
     };
 
     let run_wake_recovery = {
+        let pill_user_hidden = pill_user_hidden.clone();
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let collapse_trim_timer = collapse_trim_timer.clone();
         let is_dragging = is_dragging.clone();
@@ -2523,6 +2534,11 @@ fn end_active_drag(
         let game_hud_ctrl = game_hud_ctrl.clone();
 
         Rc::new(move |app: &AppWindow| {
+            if pill_user_hidden.get() {
+                set_glass_paused(true);
+                game_hud_ctrl.recover_after_wake();
+                return;
+            }
             fullscreen_hide_rgn_timer.stop();
             collapse_trim_timer.stop();
             stop_glass_settle_timer();
@@ -2607,6 +2623,7 @@ fn end_active_drag(
         let external_drag = external_drag.clone();
         let wake_followup_timer = wake_followup_timer.clone();
         let settle_before_lock = settle_before_lock_or_sleep.clone();
+        let pill_user_hidden = pill_user_hidden.clone();
         let run_wake_recovery = run_wake_recovery.clone();
         let settings_ctrl = settings_ctrl.clone();
         let settings_cbs_slot = settings_cbs_slot.clone();
@@ -2662,6 +2679,7 @@ fn end_active_drag(
                 leave_deadline.set(None);
                 match action {
                     win32::ContextMenuAction::Quit => {
+                        config::save_config(&config_state.borrow());
                         fps_ctrl.borrow_mut().stop();
                         hotkey_mgr.borrow_mut().unregister_all();
                         game_hud_ctrl.hide();
@@ -2687,9 +2705,12 @@ fn end_active_drag(
             // Passive Win32 global hotkeys (ID 101: In-Game Notch Overlay, ID 102: Performance HUD Toggle)
             if win32::take_hotkey_overlay_dirty() {
                 let in_fs = win32::is_fullscreen_app_active(app.window());
-                if !app.get_is_notch_visible() {
-                    app.set_is_notch_visible(true);
-                    win32::set_window_visible(app.window(), true);
+                if pill_user_hidden.get() || !app.get_is_notch_visible() {
+                    RESTORE_PILL_HOOK.with(|cell| {
+                        if let Some(restore_fn) = cell.borrow().as_ref() {
+                            restore_fn(&app);
+                        }
+                    });
                 }
                 if app.get_is_expanded() {
                     collapse_notch_now(
@@ -3172,6 +3193,7 @@ fn end_active_drag(
     };
 
     let exit_fullscreen_hide = {
+        let pill_user_hidden = pill_user_hidden.clone();
         let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
@@ -3186,6 +3208,10 @@ fn end_active_drag(
 
         Rc::new(move |app: &AppWindow| {
             fullscreen_hide_rgn_timer.stop();
+            // Never self-heal or pop the pill back up while the user hid it to the system tray.
+            if pill_user_hidden.get() || !app.get_is_notch_visible() {
+                return;
+            }
             if !app.get_fullscreen_hidden()
                 && region_mode.get() != win32::HitRegionMode::Hidden
             {
@@ -3216,10 +3242,12 @@ fn end_active_drag(
     // Register hook so collapsing an Alt+N In-Game Overlay immediately resumes Fullscreen Auto-Hide
     {
         let fullscreen_auto_hide_h = fullscreen_auto_hide.clone();
+        let pill_user_hidden_h = pill_user_hidden.clone();
         let enter_fs_h = enter_fullscreen_hide.clone();
         RESUME_FS_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Rc::new(move |app: &AppWindow| {
-                if fullscreen_auto_hide_h.get()
+                if !pill_user_hidden_h.get()
+                    && fullscreen_auto_hide_h.get()
                     && app.get_is_notch_visible()
                     && win32::is_fullscreen_app_active(app.window())
                 {
@@ -3238,6 +3266,7 @@ fn end_active_drag(
         let morph_active_until = morph_active_until.clone();
         let fullscreen_auto_hide = fullscreen_auto_hide.clone();
         let shelf_ctrl = shelf_ctrl.clone();
+        let pill_user_hidden = pill_user_hidden.clone();
         let enter_fs = enter_fullscreen_hide.clone();
         let exit_fs = exit_fullscreen_hide.clone();
         let config_state = config_state.clone();
@@ -3273,7 +3302,7 @@ fn end_active_drag(
             if in_fs != prev_fs {
                 if in_fs && !GAMING_OVERLAY_OVERRIDE.get() {
                     set_glass_paused(true);
-                } else if !in_fs {
+                } else if !in_fs && !pill_user_hidden.get() && app.get_is_notch_visible() {
                     sync_glass_engine(&app, is_dragging.get(), true);
                 }
             }
@@ -3320,6 +3349,7 @@ fn end_active_drag(
             if is_dragging.get()
                 || is_morph_active(&morph_active_until)
                 || shelf_ctrl.is_drag_out_active()
+                || pill_user_hidden.get()
                 || !app.get_is_notch_visible()
             {
                 return;
@@ -4312,37 +4342,6 @@ fn end_active_drag(
     }
 
     // Explicit header collapse button (glides shut immediately without 1500ms wait)
-    {
-        let weak = app.as_weak();
-        let leave_deadline = leave_deadline.clone();
-        let region_shrink_deadline = region_shrink_deadline.clone();
-        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
-        let morph_active_until = morph_active_until.clone();
-        let wave_timer = wave_timer.clone();
-        let wave_phase = wave_phase.clone();
-        let stats_ctrl = stats_ctrl.clone();
-        let clipboard_ctrl = clipboard_ctrl.clone();
-        let collapse_trim_timer = collapse_trim_timer.clone();
-
-        app.on_collapse_notch(move || {
-            if let Some(app) = weak.upgrade() {
-                collapse_notch_now(
-                    &app,
-                    false,
-                    &leave_deadline,
-                    &region_shrink_deadline,
-                    &allow_mid_collapse_reenter,
-                    &morph_active_until,
-                    &wave_timer,
-                    &wave_phase,
-                    &stats_ctrl,
-                    &clipboard_ctrl,
-                    &collapse_trim_timer,
-                );
-            }
-        });
-    }
-
     // Keep Awake (Caffeine) callbacks in Tools Tab 2
     {
         let weak = app.as_weak();
@@ -4363,12 +4362,178 @@ fn end_active_drag(
         });
     }
 
-    // In-notch Quit button (uses the exact same clean shutdown path as Tray -> Quit)
+    // Shared Hide-to-Tray & Restore-from-Tray helpers (Close × button, Tray "Show Pill", Reset Position, Alt+N)
+    let tray_vis_state = Rc::new(Cell::new(tray::TrayVisibilityState::new()));
+
+    let hide_pill_to_tray = {
+        let pill_user_hidden = pill_user_hidden.clone();
+        let tray_vis_state = tray_vis_state.clone();
+        let tray_toggle_item = tray_toggle_item.clone();
+        let is_dragging = is_dragging.clone();
+        let drag_timer = drag_timer.clone();
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let morph_active_until = morph_active_until.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+        let collapse_trim_timer = collapse_trim_timer.clone();
+
+        Rc::new(move |app: &AppWindow| {
+            let was_expanded = app.get_is_expanded();
+            pill_user_hidden.set(true);
+            let mut tv = tray_vis_state.get();
+            tv.set_hidden(true);
+            tray_vis_state.set(tv);
+            GAMING_OVERLAY_OVERRIDE.set(false);
+            is_dragging.set(false);
+            win32::set_drag_active(false);
+            drag_timer.stop();
+            fullscreen_hide_rgn_timer.stop();
+            stop_glass_settle_timer();
+            morph_active_until.set(None);
+            leave_deadline.set(None);
+            region_shrink_deadline.set(None);
+            allow_mid_collapse_reenter.set(false);
+            wide_shrink_deadline.set(None);
+
+            // Collapse cleanly to the collapsed pill state FIRST without touching saved (x, y) anchor
+            app.set_is_dragging(false);
+            app.set_is_shelf_drop_hover(false);
+            app.set_is_expanded(false);
+            app.set_fullscreen_hidden(false);
+            app.set_battery_popover_open(false);
+            app.set_power_popover_open(false);
+            stop_outside_click_watcher();
+            clear_wifi_password_focus(app);
+            let prev_fg = PREV_FOREGROUND_BEFORE_EXPAND.take();
+            win32::deactivate_notch_on_collapse(app.window(), prev_fg);
+
+            set_glass_paused(true);
+            app.set_is_notch_visible(false);
+            sync_glass_engine(app, false, false);
+            win32::set_window_visible(app.window(), false);
+
+            region_is_collapsed.set(true);
+            region_mode.set(win32::HitRegionMode::CompactPill);
+            if let Some(item) = tray_toggle_item.borrow().as_ref() {
+                item.set_text(tray_vis_state.get().menu_label());
+            }
+            if was_expanded {
+                schedule_collapse_trim(&collapse_trim_timer);
+            }
+            sync_wave_timer(app, &wave_timer, &wave_phase);
+            stats_ctrl.sync(app);
+            clipboard_ctrl.sync_timer(app);
+            sync_connect_tab(app);
+        })
+    };
+
+    let restore_pill_visible_at = {
+        let pill_user_hidden = pill_user_hidden.clone();
+        let tray_vis_state = tray_vis_state.clone();
+        let tray_toggle_item = tray_toggle_item.clone();
+        let anchor = anchor.clone();
+        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
+        let leave_deadline = leave_deadline.clone();
+        let region_shrink_deadline = region_shrink_deadline.clone();
+        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
+        let wide_shrink_deadline = wide_shrink_deadline.clone();
+        let morph_active_until = morph_active_until.clone();
+        let region_is_collapsed = region_is_collapsed.clone();
+        let region_mode = region_mode.clone();
+        let wave_timer = wave_timer.clone();
+        let wave_phase = wave_phase.clone();
+        let stats_ctrl = stats_ctrl.clone();
+        let clipboard_ctrl = clipboard_ctrl.clone();
+
+        Rc::new(move |app: &AppWindow, target_ax: i32, target_ay: i32| {
+            pill_user_hidden.set(false);
+            let mut tv = tray_vis_state.get();
+            tv.set_hidden(false);
+            tray_vis_state.set(tv);
+            fullscreen_hide_rgn_timer.stop();
+            leave_deadline.set(None);
+            region_shrink_deadline.set(None);
+            allow_mid_collapse_reenter.set(false);
+            wide_shrink_deadline.set(None);
+            morph_active_until.set(None);
+
+            // 1. Ensure collapsed target Slint state BEFORE showing OS window
+            app.set_is_dragging(false);
+            app.set_is_shelf_drop_hover(false);
+            app.set_is_expanded(false);
+            app.set_fullscreen_hidden(false);
+            app.set_is_notch_visible(true);
+
+            // 2. Full Reset-Position-equivalent Win32 show/topmost/region/WS_EX_NOACTIVATE pipeline
+            //    preserving target_ax/target_ay (clamping to work area only if off-screen)
+            let mode = if app.get_pill_live_wide() {
+                win32::HitRegionMode::WidePill
+            } else {
+                win32::HitRegionMode::CompactPill
+            };
+            let (valid_ax, valid_ay) = win32::restore_pill_window(
+                app.window(),
+                target_ax,
+                target_ay,
+                mode,
+                should_exclude_from_capture(app),
+            );
+            anchor.set((valid_ax, valid_ay));
+            region_mode.set(mode);
+            region_is_collapsed.set(true);
+
+            // 3. Re-enable Liquid Glass, force immediate Slint repaint, refresh tray label in-place
+            app.set_redraw_nonce(app.get_redraw_nonce().wrapping_add(1));
+            win32::force_redraw_now(app.window());
+            if let Some(item) = tray_toggle_item.borrow().as_ref() {
+                item.set_text(tray_vis_state.get().menu_label());
+            }
+            sync_glass_engine(app, false, true);
+            sync_wave_timer(app, &wave_timer, &wave_phase);
+            stats_ctrl.sync(app);
+            clipboard_ctrl.sync_timer(app);
+            sync_connect_tab(app);
+        })
+    };
+
+    let restore_pill_visible = {
+        let anchor = anchor.clone();
+        let restore_at = restore_pill_visible_at.clone();
+        Rc::new(move |app: &AppWindow| {
+            let (cur_ax, cur_ay) = anchor.get();
+            restore_at(app, cur_ax, cur_ay);
+        })
+    };
+    RESTORE_PILL_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(restore_pill_visible.clone());
+    });
+
     {
+        let weak = app.as_weak();
+        let hide_fn = hide_pill_to_tray.clone();
+        app.on_hide_to_tray(move || {
+            if let Some(app) = weak.upgrade() {
+                hide_fn(&app);
+            }
+        });
+    }
+
+    // In-notch Quit button (uses the exact same clean shutdown path as Tray -> Quit Taskpill)
+    {
+        let config_state = config_state.clone();
         let fps_ctrl = fps_ctrl.clone();
         let hotkey_mgr = hotkey_mgr.clone();
         let game_hud_ctrl = game_hud_ctrl.clone();
         app.on_request_quit(move || {
+            config::save_config(&config_state.borrow());
             fps_ctrl.borrow_mut().stop();
             hotkey_mgr.borrow_mut().unregister_all();
             game_hud_ctrl.hide();
@@ -4378,8 +4543,9 @@ fn end_active_drag(
         });
     }
 
-    // System tray setup & MenuEvent polling timer
+    // System tray setup & MenuEvent / TrayIconEvent polling timer
     let tray_state = tray::create_tray(fullscreen_auto_hide.get())?;
+    *tray_toggle_item.borrow_mut() = Some(tray_state.toggle_visibility.clone());
 
     // Sync Stats footer Auto-hide toggle with fullscreen_auto_hide, tray, and Settings
     {
@@ -4503,6 +4669,7 @@ fn end_active_drag(
                 let weak = app.as_weak();
                 let config_state = config_state.clone();
                 let fullscreen_auto_hide = fullscreen_auto_hide.clone();
+                let pill_user_hidden = pill_user_hidden.clone();
                 let tray_fs_item = tray_state.fullscreen_auto_hide.clone();
                 let is_dragging = is_dragging.clone();
                 let enter_fs = enter_fullscreen_hide.clone();
@@ -4517,13 +4684,15 @@ fn end_active_drag(
                     }
                     if let Some(app) = weak.upgrade() {
                         app.set_auto_hide(next);
-                        if !next {
-                            exit_fs(&app);
-                        } else if app.get_is_notch_visible()
-                            && !is_dragging.get()
-                            && win32::is_fullscreen_app_active(app.window())
-                        {
-                            enter_fs(&app);
+                        if !pill_user_hidden.get() {
+                            if !next {
+                                exit_fs(&app);
+                            } else if app.get_is_notch_visible()
+                                && !is_dragging.get()
+                                && win32::is_fullscreen_app_active(app.window())
+                            {
+                                enter_fs(&app);
+                            }
                         }
                     }
                 })
@@ -4947,10 +5116,12 @@ fn end_active_drag(
                 })
             },
             on_request_quit: {
+                let config_state = config_state.clone();
                 let fps_ctrl = fps_ctrl.clone();
                 let hotkey_mgr = hotkey_mgr.clone();
                 let game_hud_ctrl = game_hud_ctrl.clone();
                 Rc::new(move || {
+                    config::save_config(&config_state.borrow());
                     fps_ctrl.borrow_mut().stop();
                     hotkey_mgr.borrow_mut().unregister_all();
                     game_hud_ctrl.hide();
@@ -4978,24 +5149,18 @@ fn end_active_drag(
         let quit_id = tray_state.quit_id.clone();
         let settings_ctrl = settings_ctrl.clone();
         let settings_cbs_slot = settings_cbs_slot.clone();
-        let anchor = anchor.clone();
         let config_state = config_state.clone();
         let fullscreen_auto_hide = fullscreen_auto_hide.clone();
-        let fullscreen_hide_rgn_timer = fullscreen_hide_rgn_timer.clone();
         let enter_fs = enter_fullscreen_hide.clone();
         let exit_fs = exit_fullscreen_hide.clone();
+        let pill_user_hidden = pill_user_hidden.clone();
+        let tray_vis_state = tray_vis_state.clone();
+        let hide_pill_to_tray = hide_pill_to_tray.clone();
+        let restore_pill_visible = restore_pill_visible.clone();
+        let restore_pill_visible_at = restore_pill_visible_at.clone();
         let is_dragging = is_dragging.clone();
         let region_is_collapsed = region_is_collapsed.clone();
         let region_mode = region_mode.clone();
-        let leave_deadline = leave_deadline.clone();
-        let region_shrink_deadline = region_shrink_deadline.clone();
-        let allow_mid_collapse_reenter = allow_mid_collapse_reenter.clone();
-        let wide_shrink_deadline = wide_shrink_deadline.clone();
-        let wave_timer = wave_timer.clone();
-        let wave_phase = wave_phase.clone();
-        let stats_ctrl = stats_ctrl.clone();
-        let clipboard_ctrl = clipboard_ctrl.clone();
-        let collapse_trim_timer = collapse_trim_timer.clone();
         let drag_timer = drag_timer.clone();
         let trigger_screen_record = trigger_screen_record.clone();
         let morph_active_until = morph_active_until.clone();
@@ -5004,11 +5169,13 @@ fn end_active_drag(
         let game_hud_ctrl = game_hud_ctrl.clone();
 
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
-            if is_morph_active(&morph_active_until) {
-                return;
-            }
+            // Drain tray icon click/hover events without auto-restoring the pill;
+            // left/right click strictly opens the tray context menu only.
+            while TrayIconEvent::receiver().try_recv().is_ok() {}
+
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == quit_id {
+                    config::save_config(&config_state.borrow());
                     fps_ctrl.borrow_mut().stop();
                     hotkey_mgr.borrow_mut().unregister_all();
                     game_hud_ctrl.hide();
@@ -5059,13 +5226,15 @@ fn end_active_drag(
                     }
                     if let Some(app) = weak.upgrade() {
                         app.set_auto_hide(next);
-                        if !next {
-                            exit_fs(&app);
-                        } else if app.get_is_notch_visible()
-                            && !is_dragging.get()
-                            && win32::is_fullscreen_app_active(app.window())
-                        {
-                            enter_fs(&app);
+                        if !pill_user_hidden.get() {
+                            if !next {
+                                exit_fs(&app);
+                            } else if app.get_is_notch_visible()
+                                && !is_dragging.get()
+                                && win32::is_fullscreen_app_active(app.window())
+                            {
+                                enter_fs(&app);
+                            }
                         }
                     }
                 } else if event.id == start_with_windows_id {
@@ -5077,13 +5246,11 @@ fn end_active_drag(
                 } else if event.id == reset_pos_id {
                     if let Some(app) = weak.upgrade() {
                         let def = win32::default_anchor(app.window());
-                        anchor.set(def);
                         is_dragging.set(false);
                         win32::set_drag_active(false);
                         drag_timer.stop();
                         app.set_is_dragging(false);
-                        win32::position_window(app.window(), def.0, def.1);
-                        sync_glass_engine(&app, false, true);
+                        restore_pill_visible_at(&app, def.0, def.1);
                         let (tx, ty) =
                             win32::anchor_to_window_top_left(app.window(), def.0, def.1);
                         let mut cfg = config_state.borrow_mut();
@@ -5093,46 +5260,13 @@ fn end_active_drag(
                     }
                 } else if event.id == toggle_vis_id {
                     if let Some(app) = weak.upgrade() {
-                        let next_vis = !app.get_is_notch_visible();
-                        let was_expanded = app.get_is_expanded();
-                        is_dragging.set(false);
-                        win32::set_drag_active(false);
-                        drag_timer.stop();
-                        fullscreen_hide_rgn_timer.stop();
-                        app.set_is_dragging(false);
-                        leave_deadline.set(None);
-                        region_shrink_deadline.set(None);
-                        allow_mid_collapse_reenter.set(false);
-                        wide_shrink_deadline.set(None);
-                        app.set_is_expanded(false);
-                        stop_outside_click_watcher();
-                        app.set_is_notch_visible(next_vis);
-
-                        win32::set_window_visible(app.window(), next_vis);
-                        if !next_vis {
-                            stop_glass_settle_timer();
-                            app.set_fullscreen_hidden(false);
-                            sync_glass_engine(&app, false, false);
-                            if !region_is_collapsed.get() {
-                                win32::set_hit_region_mode(
-                                    app.window(),
-                                    win32::HitRegionMode::CompactPill,
-                                );
-                                region_mode.set(win32::HitRegionMode::CompactPill);
-                                region_is_collapsed.set(true);
-                            }
-                        } else if !fullscreen_auto_hide.get()
-                            || !win32::is_fullscreen_app_active(app.window())
-                        {
-                            exit_fs(&app);
+                        let mut tv = tray_vis_state.get();
+                        let (action, _label) = tv.on_toggle_clicked();
+                        tray_vis_state.set(tv);
+                        match action {
+                            tray::TrayVisibilityAction::ShowPill => restore_pill_visible(&app),
+                            tray::TrayVisibilityAction::HidePill => hide_pill_to_tray(&app),
                         }
-                        if was_expanded {
-                            schedule_collapse_trim(&collapse_trim_timer);
-                        }
-                        sync_wave_timer(&app, &wave_timer, &wave_phase);
-                        stats_ctrl.sync(&app);
-                        clipboard_ctrl.sync_timer(&app);
-                        sync_connect_tab(&app);
                     }
                 }
             }
@@ -5148,6 +5282,9 @@ fn end_active_drag(
     taskbar_ctrl.borrow_mut().restore_all();
     share_ctrl.stop_session(None);
     RESUME_FS_HOOK.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    RESTORE_PILL_HOOK.with(|cell| {
         *cell.borrow_mut() = None;
     });
     win32::unregister_power_setting_notification();

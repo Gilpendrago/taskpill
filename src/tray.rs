@@ -5,8 +5,54 @@ use tray_icon::{
 
 use crate::win32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayVisibilityAction {
+    ShowPill,
+    HidePill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayVisibilityState {
+    pill_hidden: bool,
+}
+
+impl TrayVisibilityState {
+    pub const fn new() -> Self {
+        Self { pill_hidden: false }
+    }
+
+    #[cfg(test)]
+    pub const fn is_hidden(self) -> bool {
+        self.pill_hidden
+    }
+
+    pub const fn menu_label(self) -> &'static str {
+        if self.pill_hidden {
+            "Show Pill"
+        } else {
+            "Hide Pill"
+        }
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.pill_hidden = hidden;
+    }
+
+    /// Transitions on a click of the single stable `toggle_visibility_id` menu item.
+    pub fn on_toggle_clicked(&mut self) -> (TrayVisibilityAction, &'static str) {
+        if self.pill_hidden {
+            self.pill_hidden = false;
+            (TrayVisibilityAction::ShowPill, self.menu_label())
+        } else {
+            self.pill_hidden = true;
+            (TrayVisibilityAction::HidePill, self.menu_label())
+        }
+    }
+}
+
 pub struct TrayState {
     pub _tray_icon: TrayIcon,
+    pub toggle_visibility: MenuItem,
     pub toggle_visibility_id: MenuId,
     pub switch_theme_id: MenuId,
     pub screen_record_id: MenuId,
@@ -21,7 +67,7 @@ pub struct TrayState {
 
 pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn std::error::Error>> {
     let menu = Menu::new();
-    let toggle_visibility = MenuItem::new("Show / Hide Notch", true, None);
+    let toggle_visibility = MenuItem::new("Hide Pill", true, None);
     let switch_theme = MenuItem::new("Switch Theme (Obsidian / Glass)", true, None);
     let screen_record = MenuItem::new("Screen Record", true, None);
     let fullscreen_auto_hide = CheckMenuItem::new(
@@ -40,7 +86,7 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
     let sep1 = PredefinedMenuItem::separator();
     let settings = MenuItem::new("Settings...", true, None);
     let sep2 = PredefinedMenuItem::separator();
-    let quit = MenuItem::new("Quit", true, None);
+    let quit = MenuItem::new("Quit Taskpill", true, None);
 
     let toggle_visibility_id = toggle_visibility.id().clone();
     let switch_theme_id = switch_theme.id().clone();
@@ -62,15 +108,20 @@ pub fn create_tray(fullscreen_auto_hide_init: bool) -> Result<TrayState, Box<dyn
     menu.append(&sep2)?;
     menu.append(&quit)?;
 
-    let icon = generate_notch_icon(32, 32)?;
+    let icon = Icon::from_resource(1, Some((32, 32)))
+        .or_else(|_| Icon::from_resource(1, None))
+        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+        .or_else(|_| generate_notch_icon(32, 32))?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(true)
         .with_tooltip("Taskpill")
         .with_icon(icon)
         .build()?;
 
     Ok(TrayState {
         _tray_icon: tray_icon,
+        toggle_visibility,
         toggle_visibility_id,
         switch_theme_id,
         screen_record_id,
@@ -147,4 +198,51 @@ fn generate_notch_icon(width: u32, height: u32) -> Result<Icon, Box<dyn std::err
     }
 
     Ok(Icon::from_rgba(rgba, width, height)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_menu_state_machine_round_trips_cleanly() {
+        let mut st = TrayVisibilityState::new();
+        assert!(!st.is_hidden());
+        assert_eq!(st.menu_label(), "Hide Pill");
+
+        // Visible -> click -> Hide Pill -> Hidden ("Show Pill")
+        assert_eq!(
+            st.on_toggle_clicked(),
+            (TrayVisibilityAction::HidePill, "Show Pill")
+        );
+        assert!(st.is_hidden());
+        assert_eq!(st.menu_label(), "Show Pill");
+
+        // Hidden -> click -> Show Pill -> Visible ("Hide Pill")
+        assert_eq!(
+            st.on_toggle_clicked(),
+            (TrayVisibilityAction::ShowPill, "Hide Pill")
+        );
+        assert!(!st.is_hidden());
+        assert_eq!(st.menu_label(), "Hide Pill");
+
+        // External hide (header × button) keeps label & next toggle in sync
+        st.set_hidden(true);
+        assert_eq!(st.menu_label(), "Show Pill");
+        assert_eq!(
+            st.on_toggle_clicked(),
+            (TrayVisibilityAction::ShowPill, "Hide Pill")
+        );
+        assert!(!st.is_hidden());
+    }
+
+    #[test]
+    fn stable_menu_item_id_survives_label_updates() {
+        let item = MenuItem::new("Hide Pill", true, None);
+        let original_id = item.id().clone();
+        item.set_text("Show Pill");
+        assert_eq!(item.id(), &original_id);
+        item.set_text("Hide Pill");
+        assert_eq!(item.id(), &original_id);
+    }
 }

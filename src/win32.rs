@@ -54,7 +54,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, MA_ACTIVATE, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
     PostMessageW,
-    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETDESKWALLPAPER, SW_HIDE, SW_RESTORE,
+    RegisterClassW, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_CYSCREEN,
+    SPI_GETDESKWALLPAPER, SW_HIDE, SW_RESTORE,
     SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
     SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY,
@@ -1183,6 +1184,46 @@ pub fn set_window_dark_titlebar(window: &slint::Window) {
             }
         }
     });
+}
+
+/// Loads the embedded main EXE icon resource (`assets/taskpill.ico`, ID 1) via `LoadImageW`
+/// and applies both `ICON_SMALL` and `ICON_BIG` via `WM_SETICON` so the titlebar, taskbar,
+/// and Alt-Tab always display the sharp native icon.
+pub fn apply_app_icon(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IMAGE_ICON, LR_SHARED, LoadImageW, SendMessageW,
+    };
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = hwnd as HWND;
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        let bg_cx = GetSystemMetrics(SM_CXICON).max(32);
+        let bg_cy = GetSystemMetrics(SM_CYICON).max(32);
+
+        let h_small = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, sm_cx, sm_cy, LR_SHARED);
+        if !h_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small as LPARAM);
+        }
+        let h_big = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, bg_cx, bg_cy, LR_SHARED);
+        if !h_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big as LPARAM);
+        }
+    }
+}
+
+pub fn apply_window_app_icon(window: &slint::Window) {
+    if let Some(hwnd) = get_window_hwnd_raw(window) {
+        apply_app_icon(hwnd);
+    }
 }
 
 pub fn bring_window_to_foreground(window: &slint::Window) {
@@ -2552,6 +2593,68 @@ pub fn set_window_visible(window: &slint::Window, visible: bool) {
             }
         }
     });
+}
+
+/// Full Reset-Position-equivalent restore pipeline for tray `Show Pill`, tray left-click,
+/// and `Alt + N` while preserving the user's saved on-screen anchor (clamping only if off-screen):
+/// 1. Ensures `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (clears `WS_EX_APPWINDOW`).
+/// 2. Re-extends DWM `-1` margins.
+/// 3. Shows with `SW_SHOWNOACTIVATE` + `SetWindowPos(HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED)`.
+/// 4. Force-reapplies rounded `SetWindowRgn` (bypassing `HIT_REGION_STATE` cache).
+/// 5. Syncs `SetWindowDisplayAffinity` and requests immediate Slint repaint.
+pub fn restore_pill_window(
+    window: &slint::Window,
+    anchor_x: i32,
+    anchor_y: i32,
+    mode: HitRegionMode,
+    exclude_from_capture: bool,
+) -> (i32, i32) {
+    let (clamped_x, clamped_y) = clamp_and_snap_anchor(window, anchor_x, anchor_y);
+    EXPANDED_FOCUS_ACTIVE.store(false, Ordering::Release);
+
+    window.with_winit_window(|winit_win| {
+        let Some(hwnd) = extract_hwnd(winit_win) else {
+            return;
+        };
+        let scale = winit_win.scale_factor();
+        let px_w = (WINDOW_W * scale).round() as i32;
+        let px_h = (WINDOW_H * scale).round() as i32;
+        let px_x = clamped_x - px_w / 2;
+        let px_y = clamped_y;
+
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize)
+                & !(WS_EX_APPWINDOW as isize);
+            if new_ex_style != ex_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            }
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                px_x,
+                px_y,
+                px_w,
+                px_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW_FLAG | SWP_FRAMECHANGED,
+            );
+            EXCLUDE_CAPTURE_CACHE.store(0, Ordering::Relaxed);
+            set_hwnd_exclude_from_capture(hwnd, exclude_from_capture);
+        }
+    });
+
+    HIT_REGION_STATE.store(0, Ordering::Relaxed);
+    apply_hit_region_force(window, mode, true);
+    window.request_redraw();
+    (clamped_x, clamped_y)
 }
 
 /// Releases unused startup and WinRT DLL pages from the process working set.
