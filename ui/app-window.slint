@@ -1047,6 +1047,7 @@ export component AppWindow inherits Window {
     in-out property <bool> bt-loading-devices: false;
     in-out property <bool> bt-scanning: false;
     in-out property <string> bt-busy-addr: "";
+    in-out property <string> bt-busy-action: "";
     in-out property <string> bt-status-text: "";
     in-out property <int> bt-connected-count: 0;
     in-out property <bool> bt-audio-connected: false;
@@ -7075,7 +7076,7 @@ export component AppWindow inherits Window {
                                                                 : (root.bt-scanning ? "Scanning nearby..."
                                                                     : (root.bt-connected-count > 0
                                                                         ? (root.bt-connected-count + " connected")
-                                                                        : "On Â· Ready"))));
+                                                                        : "On · Ready"))));
                                                     font-size: 11px;
                                                     font-weight: 500;
                                                     color: root.bt-status-text != "" ? root.theme-accent
@@ -7271,12 +7272,30 @@ export component AppWindow inherits Window {
                                                                         overflow: elide;
                                                                     }
 
-                                                                    Text {
-                                                                        text: dev.connected
-                                                                            ? (dev.is-ble ? "Connected Â· BLE" : "Connected")
-                                                                            : (dev.is-ble ? "Paired Â· BLE" : "Paired");
-                                                                        font-size: 10px;
-                                                                        color: dev.connected ? #93C5FD : #94A3B8;
+                                                                    HorizontalLayout {
+                                                                        spacing: 5px;
+                                                                        alignment: start;
+
+                                                                        if dev.connected && !dev-card.is-busy : Rectangle {
+                                                                            width: 5px;
+                                                                            height: 5px;
+                                                                            y: 4px;
+                                                                            border-radius: 2.5px;
+                                                                            background: #34D399;
+                                                                        }
+
+                                                                        Text {
+                                                                            text: dev-card.is-busy
+                                                                                ? (root.bt-busy-action == "disconnect" ? "Disconnecting..."
+                                                                                    : (root.bt-busy-action == "unpair" ? "Removing..." : "Connecting..."))
+                                                                                : (dev.connected
+                                                                                    ? (dev.is-ble ? "Connected · BLE" : "Connected")
+                                                                                    : (dev.is-ble ? "Paired · BLE" : "Paired"));
+                                                                            font-size: 10px;
+                                                                            font-weight: dev.connected ? 600 : 400;
+                                                                            color: dev-card.is-busy ? #93C5FD
+                                                                                : (dev.connected ? #6EE7B7 : #94A3B8);
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -7369,8 +7388,8 @@ export component AppWindow inherits Window {
                                                             border-color: dev-card.unpair-armed ? #F87171CC : #FFFFFF1A;
                                                             animate width, background, border-color { duration: 150ms; }
                                                             unp-ta := TouchArea {
-                                                                enabled: root.is-expanded;
-                                                                mouse-cursor: pointer;
+                                                                enabled: root.is-expanded && !dev-card.is-busy;
+                                                                mouse-cursor: dev-card.is-busy ? default : pointer;
                                                                 changed has-hover => {
                                                                     if (self.has-hover) {
                                                                         root.show-tip(72, dev-card.unpair-armed ? "Click again to Remove" : "Unpair Device", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
@@ -7400,16 +7419,22 @@ export component AppWindow inherits Window {
 
                                                         // Connect / Disconnect
                                                         Rectangle {
-                                                            width: 78px;
+                                                            width: dev-card.is-busy
+                                                                ? (root.bt-busy-action == "disconnect" ? 98px : 86px)
+                                                                : 78px;
                                                             height: 26px;
                                                             y: 4px;
                                                             border-radius: 7px;
-                                                            background: bcd-ta.has-hover ? #3B82F644 : (dev.connected ? #FFFFFF18 : #3B82F62C);
+                                                            opacity: dev-card.is-busy ? 0.72 : 1.0;
+                                                            background: dev-card.is-busy ? #3B82F622
+                                                                : (bcd-ta.has-hover ? #3B82F644 : (dev.connected ? #FFFFFF18 : #3B82F62C));
                                                             border-width: 1px;
-                                                            border-color: dev.connected ? #FFFFFF28 : #60A5FA88;
+                                                            border-color: dev-card.is-busy ? #60A5FA55
+                                                                : (dev.connected ? #FFFFFF28 : #60A5FA88);
+                                                            animate width, opacity, background, border-color { duration: 140ms; }
                                                             bcd-ta := TouchArea {
-                                                                enabled: root.is-expanded;
-                                                                mouse-cursor: pointer;
+                                                                enabled: root.is-expanded && !dev-card.is-busy;
+                                                                mouse-cursor: dev-card.is-busy ? default : pointer;
                                                                 clicked => {
                                                                     if (dev.connected) {
                                                                         root.bt-disconnect-device(dev.address-hex, dev.name, dev.is-ble);
@@ -7419,7 +7444,10 @@ export component AppWindow inherits Window {
                                                                 }
                                                             }
                                                             Text {
-                                                                text: dev.connected ? "Disconnect" : "Connect";
+                                                                text: dev-card.is-busy
+                                                                    ? (root.bt-busy-action == "disconnect" ? "Disconnecting..."
+                                                                        : (root.bt-busy-action == "connect" ? "Connecting..." : (dev.connected ? "Disconnect" : "Connect")))
+                                                                    : (dev.connected ? "Disconnect" : "Connect");
                                                                 font-size: 10.5px;
                                                                 font-weight: 600;
                                                                 color: #FFFFFF;
@@ -7574,7 +7602,8 @@ export component AppWindow inherits Window {
                                         }
 
                                         Text {
-                                            text: root.bt-paired.length > 0 ? (root.bt-paired.length + " paired") : "";
+                                            text: root.bt-loading-devices ? ""
+                                                : (root.bt-paired.length > 0 ? (root.bt-paired.length + " paired") : "");
                                             font-size: 10px;
                                             color: #FFFFFF4E;
                                             vertical-alignment: center;

@@ -553,6 +553,7 @@ fn apply_bt_snapshot(app: &AppWindow, snap: bluetooth::BtSnapshot) {
     }
     app.set_bt_scanning(snap.scanning);
     app.set_bt_busy_addr(SharedString::from(snap.busy_addr));
+    app.set_bt_busy_action(SharedString::from(snap.busy_action));
     app.set_bt_status_text(SharedString::from(snap.status_text));
     app.set_bt_connected_count(snap.connected_count);
     app.set_bt_audio_connected(snap.audio_connected);
@@ -3741,6 +3742,8 @@ fn end_active_drag(
                 app.set_bt_loading_devices(true);
             } else {
                 app.set_bt_loading_devices(false);
+                app.set_bt_busy_addr(SharedString::from(""));
+                app.set_bt_busy_action(SharedString::from(""));
             }
             app.set_bt_radio_busy(true);
             app.set_bt_radio_on(target);
@@ -3768,7 +3771,14 @@ fn end_active_drag(
     }
     {
         let tx = bt_tx.clone();
+        let weak = app.as_weak();
         app.on_bt_connect_device(move |addr_hex, name, is_ble| {
+            if let Some(app) = weak.upgrade() {
+                app.set_bt_busy_addr(addr_hex.clone());
+                app.set_bt_busy_action(SharedString::from("connect"));
+                app.set_bt_status_text(SharedString::from("Connecting..."));
+                app.window().request_redraw();
+            }
             let _ = tx.send(BtCommand::Connect {
                 address: parse_mac_hex(&addr_hex),
                 name: name.to_string(),
@@ -3778,7 +3788,14 @@ fn end_active_drag(
     }
     {
         let tx = bt_tx.clone();
+        let weak = app.as_weak();
         app.on_bt_disconnect_device(move |addr_hex, name, is_ble| {
+            if let Some(app) = weak.upgrade() {
+                app.set_bt_busy_addr(addr_hex.clone());
+                app.set_bt_busy_action(SharedString::from("disconnect"));
+                app.set_bt_status_text(SharedString::from("Disconnecting..."));
+                app.window().request_redraw();
+            }
             let _ = tx.send(BtCommand::Disconnect {
                 address: parse_mac_hex(&addr_hex),
                 name: name.to_string(),
