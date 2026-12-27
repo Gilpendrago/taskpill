@@ -4815,7 +4815,7 @@ dependencies = [
 
 [[package]]
 name = "taskpill"
-version = "1.0.0"
+version = "1.0.3"
 dependencies = [
  "image",
  "local-ip-address",

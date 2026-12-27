@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use slint::{CloseRequestResponse, ComponentHandle, SharedString, Timer, TimerMode};
 
-use crate::{AppWindow, SettingsWindow, config, fps, hotkeys, stats, taskbar, win32};
+use crate::{AppWindow, SettingsWindow, config, fps, hotkeys, stats, taskbar, update, win32};
 
 pub struct SettingsCallbacks {
     pub on_select_theme: Rc<dyn Fn(i32)>,
@@ -34,6 +34,7 @@ pub struct SettingsCallbacks {
     pub on_hotkey_key_pressed: Rc<dyn Fn(i32, bool, bool, bool, String)>,
     pub on_hotkey_clear: Rc<dyn Fn(i32)>,
     pub on_hotkey_reset: Rc<dyn Fn(i32)>,
+    pub on_check_updates: Rc<dyn Fn()>,
     pub on_request_quit: Rc<dyn Fn()>,
 }
 
@@ -45,6 +46,8 @@ pub struct SettingsWindowController {
     ram_timer: Timer,
     config_state: Rc<RefCell<config::AppConfig>>,
     app_weak: slint::Weak<AppWindow>,
+    app_version: String,
+    update_state: RefCell<update::UpdateState>,
     on_close_resume_hotkeys: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -52,12 +55,15 @@ impl SettingsWindowController {
     pub fn new(
         app_weak: slint::Weak<AppWindow>,
         config_state: Rc<RefCell<config::AppConfig>>,
+        app_version: String,
     ) -> Rc<Self> {
         Rc::new(Self {
             handle: RefCell::new(None),
             ram_timer: Timer::default(),
             config_state,
             app_weak,
+            app_version,
+            update_state: RefCell::new(update::UpdateState::Idle),
             on_close_resume_hotkeys: RefCell::new(None),
         })
     }
@@ -284,6 +290,27 @@ impl SettingsWindowController {
             let cb = cbs.on_hotkey_reset.clone();
             win.on_hotkey_reset(move |target| cb(target));
         }
+        {
+            let cb = cbs.on_check_updates.clone();
+            let ctrl_weak = Rc::downgrade(self);
+            win.on_check_for_updates(move || {
+                if let Some(ctrl) = ctrl_weak.upgrade() {
+                    ctrl.apply_update_state(update::UpdateState::Checking);
+                }
+                cb();
+            });
+        }
+        {
+            let ctrl_weak = Rc::downgrade(self);
+            win.on_download_update(move || {
+                if let Some(ctrl) = ctrl_weak.upgrade() {
+                    let state = ctrl.update_state.borrow();
+                    if let Some(url) = state.download_url() {
+                        win32::open_url(url);
+                    }
+                }
+            });
+        }
         win.on_open_github(|| {
             win32::open_url("https://github.com/Gilpendrago/taskpill");
         });
@@ -406,6 +433,13 @@ impl SettingsWindowController {
         }
     }
 
+    pub fn apply_update_state(&self, state: update::UpdateState) {
+        *self.update_state.borrow_mut() = state.clone();
+        if let Some(w) = self.handle.borrow().as_ref() {
+            sync_update_ui(w, &state);
+        }
+    }
+
     pub fn set_hotkey_inline_error_if_open(&self, target: i32, err: &str) {
         if let Some(w) = self.handle.borrow().as_ref() {
             if target == 1 {
@@ -473,8 +507,17 @@ impl SettingsWindowController {
         win.set_hotkey_hud_error(SharedString::from(hud_err));
         win.set_recording_hotkey(0);
 
+        win.set_app_version(SharedString::from(self.app_version.as_str()));
         win.set_notch_ram_text(format_ram_readout());
+        sync_update_ui(win, &self.update_state.borrow());
     }
+}
+
+fn sync_update_ui(win: &SettingsWindow, state: &update::UpdateState) {
+    win.set_update_status_msg(SharedString::from(state.status_text()));
+    win.set_update_status_kind(state.status_kind());
+    win.set_update_available(state.is_available());
+    win.set_update_checking(state.is_checking());
 }
 
 fn fps_status_kind(status: fps::FpsEngineStatus) -> i32 {

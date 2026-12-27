@@ -12,6 +12,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 
 type HInternet = *mut c_void;
@@ -62,6 +64,15 @@ type FnWinHttpSendRequest = unsafe extern "system" fn(
 type FnWinHttpReceiveResponse =
     unsafe extern "system" fn(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
 
+type FnWinHttpQueryHeaders = unsafe extern "system" fn(
+    h_request: HInternet,
+    dw_info_level: u32,
+    pwsz_name: *const u16,
+    lp_buffer: *mut c_void,
+    lpdw_buffer_length: *mut u32,
+    lpdw_index: *mut u32,
+) -> i32;
+
 type FnWinHttpQueryDataAvailable =
     unsafe extern "system" fn(h_request: HInternet, lpdw_number_of_bytes_available: *mut u32) -> i32;
 
@@ -74,13 +85,14 @@ type FnWinHttpReadData = unsafe extern "system" fn(
 
 type FnWinHttpCloseHandle = unsafe extern "system" fn(h_internet: HInternet) -> i32;
 
-struct WinHttpApi {
+pub(crate) struct WinHttpApi {
     open: FnWinHttpOpen,
     set_timeouts: FnWinHttpSetTimeouts,
     connect: FnWinHttpConnect,
     open_request: FnWinHttpOpenRequest,
     send_request: FnWinHttpSendRequest,
     receive_response: FnWinHttpReceiveResponse,
+    query_headers: FnWinHttpQueryHeaders,
     query_data_available: FnWinHttpQueryDataAvailable,
     read_data: FnWinHttpReadData,
     close_handle: FnWinHttpCloseHandle,
@@ -105,7 +117,7 @@ fn url_encode_query(s: &str) -> String {
 }
 
 impl WinHttpApi {
-    fn load() -> Option<Self> {
+    pub(crate) fn load() -> Option<Self> {
         let dll = to_wide_z("winhttp.dll");
         let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
         if hmod.is_null() {
@@ -126,6 +138,7 @@ impl WinHttpApi {
                 open_request: load_fn!("WinHttpOpenRequest", FnWinHttpOpenRequest),
                 send_request: load_fn!("WinHttpSendRequest", FnWinHttpSendRequest),
                 receive_response: load_fn!("WinHttpReceiveResponse", FnWinHttpReceiveResponse),
+                query_headers: load_fn!("WinHttpQueryHeaders", FnWinHttpQueryHeaders),
                 query_data_available: load_fn!(
                     "WinHttpQueryDataAvailable",
                     FnWinHttpQueryDataAvailable
@@ -137,6 +150,18 @@ impl WinHttpApi {
     }
 
     fn https_get(&self, host: &str, path: &str) -> Option<String> {
+        let (_, body) = self.https_get_raw(host, path, "Taskpill/1.0", None, MAX_RESPONSE_BYTES)?;
+        Some(body)
+    }
+
+    pub(crate) fn https_get_raw(
+        &self,
+        host: &str,
+        path: &str,
+        user_agent: &str,
+        extra_headers: Option<&str>,
+        max_bytes: usize,
+    ) -> Option<(u32, String)> {
         struct HandleGuard {
             handle: HInternet,
             close: FnWinHttpCloseHandle,
@@ -151,7 +176,7 @@ impl WinHttpApi {
             }
         }
 
-        let ua = to_wide_z("Taskpill/1.0");
+        let ua = to_wide_z(user_agent);
         let mut h_session = unsafe {
             (self.open)(
                 ua.as_ptr(),
@@ -215,11 +240,32 @@ impl WinHttpApi {
             close: self.close_handle,
         };
 
-        if unsafe { (self.send_request)(request.handle, null(), 0, null(), 0, 0, 0) } == 0 {
+        let headers_w = extra_headers.map(to_wide_z);
+        let (headers_ptr, headers_len) = match headers_w.as_ref() {
+            Some(w) if w.len() > 1 => (w.as_ptr(), (w.len() - 1) as u32),
+            _ => (null(), 0),
+        };
+
+        if unsafe { (self.send_request)(request.handle, headers_ptr, headers_len, null(), 0, 0, 0) }
+            == 0
+        {
             return None;
         }
         if unsafe { (self.receive_response)(request.handle, null_mut()) } == 0 {
             return None;
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = core::mem::size_of::<u32>() as u32;
+        unsafe {
+            let _ = (self.query_headers)(
+                request.handle,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut status_code).cast::<c_void>(),
+                &mut status_size,
+                null_mut(),
+            );
         }
 
         let mut body = Vec::with_capacity(2048);
@@ -231,7 +277,7 @@ impl WinHttpApi {
             if avail == 0 {
                 break;
             }
-            let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
+            let remaining = max_bytes.saturating_sub(body.len());
             if remaining == 0 {
                 break;
             }
@@ -256,7 +302,8 @@ impl WinHttpApi {
             }
         }
 
-        String::from_utf8(body).ok()
+        let text = String::from_utf8(body).ok()?;
+        Some((status_code, text))
     }
 }
 

@@ -20,6 +20,7 @@ mod stats;
 mod status;
 mod taskbar;
 mod tray;
+mod update;
 mod volume;
 mod weather;
 mod wifi;
@@ -1590,8 +1591,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // On-demand external Settings Window controller (0 MB idle RAM when closed)
-    let settings_ctrl =
-        settings_window::SettingsWindowController::new(app.as_weak(), config_state.clone());
+    let app_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let settings_ctrl = settings_window::SettingsWindowController::new(
+        app.as_weak(),
+        config_state.clone(),
+        app_version,
+    );
+    let update_tx = {
+        update::spawn_update_checker(move |state| {
+            let _ = slint::invoke_from_event_loop(move || {
+                SETTINGS_UI_CTX.with(|cell| {
+                    if let Some(ctrl) = cell.borrow().as_ref() {
+                        ctrl.apply_update_state(state);
+                    }
+                });
+            });
+        })
+    };
     let settings_cbs_slot: Rc<RefCell<Option<Rc<settings_window::SettingsCallbacks>>>> =
         Rc::new(RefCell::new(None));
     SETTINGS_UI_CTX.with(|cell| {
@@ -5130,6 +5146,12 @@ fn end_active_drag(
                         hk.hud_error.as_deref().unwrap_or(""),
                         true,
                     );
+                })
+            },
+            on_check_updates: {
+                let tx = update_tx.clone();
+                Rc::new(move || {
+                    let _ = tx.send(update::UpdateCommand::CheckNow);
                 })
             },
             on_request_quit: {

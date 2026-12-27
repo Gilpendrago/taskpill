@@ -1165,6 +1165,21 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_auto_hide_defaults_true_and_respects_explicit_false() {
+        assert!(AppConfig::default().fullscreen_auto_hide);
+        let from_empty = parse_config_json("{}").expect("empty json should parse");
+        assert!(from_empty.fullscreen_auto_hide);
+        let from_missing = parse_config_json(r#"{"theme": "obsidian"}"#).expect("partial json");
+        assert!(from_missing.fullscreen_auto_hide);
+        let from_false =
+            parse_config_json(r#"{"fullscreen_auto_hide": false}"#).expect("explicit false");
+        assert!(!from_false.fullscreen_auto_hide);
+        let from_true =
+            parse_config_json(r#"{"fullscreen_auto_hide": true}"#).expect("explicit true");
+        assert!(from_true.fullscreen_auto_hide);
+    }
+
+    #[test]
     fn round_trip_all_premium_themes() {
         for (id, slug) in [
             (0, "obsidian"),

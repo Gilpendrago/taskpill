@@ -2,7 +2,7 @@
 ; Installs to %LOCALAPPDATA%\Taskpill without administrator privileges.
 
 #define MyAppName "Taskpill"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "Taskpill"
 #define MyAppURL "https://github.com/Gilpendrago/taskpill"
 #define MyAppExeName "taskpill.exe"

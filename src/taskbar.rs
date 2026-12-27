@@ -827,13 +827,17 @@ pub fn install_panic_restore_hook() {
 // Classic Windows 11 Context Menu Tweak (HKCU CLSID InprocServer32)
 // =========================================================================
 
-const CLASSIC_MENU_CLSID_KEY: &str =
-    "Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
-const CLASSIC_MENU_INPROC_KEY: &str =
-    "Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32";
+const CLASSIC_MENU_CLSID_KEYS: &[&str] = &[
+    "Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}",
+    "Software\\Classes\\CLSID\\{51668040-5e31-4023-bbe3-149163bd80f1}",
+];
+const CLASSIC_MENU_INPROC_KEYS: &[&str] = &[
+    "Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32",
+    "Software\\Classes\\CLSID\\{51668040-5e31-4023-bbe3-149163bd80f1}\\InprocServer32",
+];
 
-pub fn is_classic_context_menu_enabled() -> bool {
-    let subkey = to_wide_null(CLASSIC_MENU_INPROC_KEY);
+fn is_classic_inproc_key_set(subkey_str: &str) -> bool {
+    let subkey = to_wide_null(subkey_str);
     let empty_name = to_wide_null("");
     unsafe {
         let mut hkey: HKEY = null_mut();
@@ -855,45 +859,62 @@ pub fn is_classic_context_menu_enabled() -> bool {
     }
 }
 
+pub fn is_classic_context_menu_enabled() -> bool {
+    CLASSIC_MENU_INPROC_KEYS
+        .iter()
+        .all(|k| is_classic_inproc_key_set(k))
+}
+
 pub fn set_classic_context_menu_enabled(enable: bool) -> bool {
     if enable {
-        let subkey = to_wide_null(CLASSIC_MENU_INPROC_KEY);
         let empty_name = to_wide_null("");
         let empty_val = to_wide_null("");
-        unsafe {
-            let mut hkey: HKEY = null_mut();
-            let mut disp: u32 = 0;
-            if RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
-                null(),
-                0,
-                KEY_WRITE,
-                null(),
-                &mut hkey,
-                &mut disp,
-            ) != 0
-            {
-                return false;
-            }
-            let err = RegSetValueExW(
-                hkey,
-                empty_name.as_ptr(),
-                0,
-                REG_SZ,
-                empty_val.as_ptr().cast::<u8>(),
-                (empty_val.len() * size_of::<u16>()) as u32,
-            );
-            let _ = RegCloseKey(hkey);
-            err == 0
+        let mut all_ok = true;
+        for key_str in CLASSIC_MENU_INPROC_KEYS {
+            let subkey = to_wide_null(key_str);
+            let ok = unsafe {
+                let mut hkey: HKEY = null_mut();
+                let mut disp: u32 = 0;
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    null(),
+                    0,
+                    KEY_WRITE,
+                    null(),
+                    &mut hkey,
+                    &mut disp,
+                ) != 0
+                {
+                    false
+                } else {
+                    let err = RegSetValueExW(
+                        hkey,
+                        empty_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        empty_val.as_ptr().cast::<u8>(),
+                        (empty_val.len() * size_of::<u16>()) as u32,
+                    );
+                    let _ = RegCloseKey(hkey);
+                    err == 0
+                }
+            };
+            all_ok &= ok;
         }
+        all_ok
     } else {
-        let clsid = to_wide_null(CLASSIC_MENU_CLSID_KEY);
-        unsafe {
-            let err = RegDeleteTreeW(HKEY_CURRENT_USER, clsid.as_ptr());
-            err == 0 || err == 2
+        let mut all_ok = true;
+        for clsid_str in CLASSIC_MENU_CLSID_KEYS {
+            let clsid = to_wide_null(clsid_str);
+            let ok = unsafe {
+                let err = RegDeleteTreeW(HKEY_CURRENT_USER, clsid.as_ptr());
+                err == 0 || err == 2
+            };
+            all_ok &= ok;
         }
+        all_ok
     }
 }
 

@@ -99,6 +99,7 @@ component SidebarTab inherits Rectangle {
     in property <string> label;
     in property <string> icon-commands;
     in property <bool> active: false;
+    in property <bool> show-badge: false;
     callback clicked();
 
     height: 36px;
@@ -141,11 +142,20 @@ component SidebarTab inherits Rectangle {
         }
 
         Text {
+            horizontal-stretch: 1;
             text: root.label;
             font-size: 12.5px;
             font-weight: root.active ? 600 : 500;
             color: root.active ? #F8FAFC : #CBD5E1;
             vertical-alignment: center;
+        }
+
+        if root.show-badge : Rectangle {
+            width: 7px;
+            height: 7px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3.5px;
+            background: #38BDF8;
         }
     }
 }
@@ -365,8 +375,13 @@ export component SettingsWindow inherits Window {
     in-out property <string> hotkey-hud-error: "";
     in-out property <int> recording-hotkey: 0; // 0: none, 1: overlay, 2: hud
 
-    // About
+    // About & Updates
+    in-out property <string> app-version: "";
     in-out property <string> notch-ram-text: "-- MB";
+    in-out property <string> update-status-msg: "Not checked yet";
+    in-out property <int> update-status-kind: 0; // 0: idle/checking, 1: up to date, 2: available, 3: offline
+    in-out property <bool> update-available: false;
+    in-out property <bool> update-checking: false;
 
     // Callbacks
     callback select-theme(int);
@@ -406,6 +421,8 @@ export component SettingsWindow inherits Window {
     callback hotkey-clear(int);
     callback hotkey-reset(int);
 
+    callback check-for-updates();
+    callback download-update();
     callback open-github();
     callback request-quit();
 
@@ -465,7 +482,7 @@ export component SettingsWindow inherits Window {
                     }
 
                     Rectangle {
-                        width: 42px;
+                        width: 44px;
                         height: 18px;
                         y: 2px;
                         border-radius: 5px;
@@ -474,7 +491,7 @@ export component SettingsWindow inherits Window {
                         border-color: #FFFFFF1A;
 
                         Text {
-                            text: "v1.0.0";
+                            text: root.app-version;
                             font-size: 9.5px;
                             font-weight: 600;
                             color: #94A3B8;
@@ -547,6 +564,7 @@ export component SettingsWindow inherits Window {
                     label: "About";
                     icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
                     active: root.active-page == 5;
+                    show-badge: root.update-available;
                     clicked => {
                         if (root.recording-hotkey != 0) {
                             root.recording-hotkey = 0;
@@ -998,7 +1016,7 @@ export component SettingsWindow inherits Window {
                                 alignment: center;
                                 spacing: 2px;
                                 Text { text: "Classic Windows 11 Right-Click Menu"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
-                                Text { text: "Restore full context menu via HKCU CLSID key (click Restart Explorer to apply)"; font-size: 10.5px; color: #64748B; }
+                                Text { text: "Restore full context menu via HKCU CLSID keys (click Restart Explorer to apply)"; font-size: 10.5px; color: #64748B; }
                             }
                             Rectangle {
                                 width: 108px;
@@ -1718,8 +1736,8 @@ export component SettingsWindow inherits Window {
 
             // PAGE 5: About
             if root.active-page == 5 : VerticalLayout {
-                padding: 24px;
-                spacing: 14px;
+                padding: 20px;
+                spacing: 11px;
 
                 Text {
                     text: "About";
@@ -1729,11 +1747,38 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 126px;
+                    height: 116px;
                     VerticalLayout {
-                        padding: 16px;
+                        padding: 15px;
                         spacing: 7px;
-                        Text { text: "Taskpill"; font-size: 15px; font-weight: 700; color: #F8FAFC; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: "Taskpill";
+                                font-size: 15px;
+                                font-weight: 700;
+                                color: #F8FAFC;
+                                vertical-alignment: center;
+                            }
+                            if root.app-version != "" : Rectangle {
+                                width: 46px;
+                                height: 19px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: #38BDF81A;
+                                border-width: 1px;
+                                border-color: #7DD3FC55;
+                                Text {
+                                    text: root.app-version;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    color: #7DD3FC;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                         Text {
                             text: "Built in Rust + Slint + native Win32 APIs. Zero DLL injection, zero global keyboard/mouse hooks, zero idle overhead when this Settings window is closed.";
                             font-size: 11.5px;
@@ -1750,7 +1795,81 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 58px;
+                    height: 62px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 8px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Updates"; font-size: 12.5px; font-weight: 600; color: #E2E8F0; }
+                            Text {
+                                text: root.update-status-msg;
+                                font-size: 11px;
+                                color: root.update-status-kind == 1 ? #34D399
+                                    : (root.update-status-kind == 2 ? #7DD3FC
+                                    : (root.update-status-kind == 3 ? #FBBF24 : #94A3B8));
+                                overflow: elide;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            if root.update-available : Rectangle {
+                                width: 120px;
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 8px;
+                                background: dl-ta.has-hover ? #38BDF848 : #38BDF82E;
+                                border-width: 1px;
+                                border-color: #7DD3FC88;
+                                dl-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.download-update(); }
+                                }
+                                Text {
+                                    text: "Download Update";
+                                    font-size: 11.2px;
+                                    font-weight: 600;
+                                    color: #E0F2FE;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 122px;
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 8px;
+                                opacity: root.update-checking ? 0.55 : 1.0;
+                                background: upd-ta.has-hover && !root.update-checking ? #FFFFFF20 : #FFFFFF12;
+                                border-width: 1px;
+                                border-color: #FFFFFF24;
+                                upd-ta := TouchArea {
+                                    enabled: !root.update-checking;
+                                    mouse-cursor: root.update-checking ? default : pointer;
+                                    clicked => { root.check-for-updates(); }
+                                }
+                                Text {
+                                    text: "Check for Updates";
+                                    font-size: 11.2px;
+                                    font-weight: 600;
+                                    color: #F1F5F9;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingCard {
+                    height: 52px;
                     HorizontalLayout {
                         padding-left: 16px;
                         padding-right: 16px;
@@ -1761,7 +1880,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingCard {
-                    height: 58px;
+                    height: 54px;
                     HorizontalLayout {
                         padding-left: 16px;
                         padding-right: 16px;
