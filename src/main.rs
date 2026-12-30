@@ -1503,6 +1503,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
+    // Panic-safe taskbar & ETW restore hook so a crash never leaves stuck state
+    taskbar::install_panic_restore_hook();
+    {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            fps::emergency_stop();
+            prev(info);
+        }));
+    }
+
+    // Load config and kick off Transparent Taskbar bootstrap immediately on a background thread
+    // BEFORE initializing Slint, Liquid Glass, Weather, Bluetooth, Media, or Hotkeys.
+    let initial_config = config::load_config();
+    taskbar::spawn_startup_bootstrap(taskbar::TaskbarSettings {
+        autohide_maximized: initial_config.taskbar_autohide_max,
+        style: taskbar::TaskbarStyle::from_slug(&initial_config.taskbar_style),
+        opacity_pct: initial_config.taskbar_opacity,
+    });
+
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attrs| {
@@ -1517,18 +1536,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = AppWindow::new()?;
 
-    // Panic-safe taskbar & ETW restore hook so a crash never leaves stuck state
-    taskbar::install_panic_restore_hook();
-    {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            fps::emergency_stop();
-            prev(info);
-        }));
-    }
-
-    // Load persistent config (%LOCALAPPDATA%\Taskpill\config.json) and apply saved theme before first paint
-    let config_state = Rc::new(RefCell::new(config::load_config()));
+    // Apply saved theme and preferences before first paint
+    let config_state = Rc::new(RefCell::new(initial_config));
     CONFIG_UI_CTX.with(|cell| {
         *cell.borrow_mut() = Some(config_state.clone());
     });
@@ -2683,7 +2692,7 @@ fn end_active_drag(
                         should_exclude_from_capture(&app),
                     );
                     sync_glass_engine(&app, false, true);
-                    sync_taskbar_state(true);
+                    sync_taskbar_state(false);
                 } else {
                     return;
                 }

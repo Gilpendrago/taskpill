@@ -49,14 +49,21 @@ const CLEAR_GRADIENT_COLOR: u32 = 0x0100_0000;
 
 // Shared state constants (must match crates/tb-tap/src/lib.rs byte-for-byte)
 const STATE_MAGIC: u32 = 0x4E54_4231; // "NTB1"
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const MODE_DEFAULT: u32 = 0;
 const MODE_CLEAR: u32 = 1;
 const MODE_BLUR: u32 = 2;
 const MODE_ACRYLIC: u32 = 3;
+const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
 const STATE_MAP_NAME: &str = "Local\\taskpill_tb_tap_state";
 const STATE_EVENT_NAME: &str = "Local\\taskpill_tb_tap_event";
 const TAP_DLL_FILENAME: &str = "taskpill_tb_tap.dll";
+const BOOTSTRAP_WINDOW: Duration = Duration::from_secs(15);
+const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+fn alive_event_name(explorer_pid: u32) -> String {
+    format!("Local\\taskpill_tb_tap_alive_{explorer_pid}")
+}
 
 #[repr(C)]
 struct SharedTbState {
@@ -70,8 +77,13 @@ struct SharedTbState {
     matched_count: AtomicU32,
     applied_mode: AtomicU32,
     last_hr: AtomicI32,
-    reserved: [u32; 6],
+    advised: AtomicU32,
+    rescan_gen: AtomicU32,
+    host_connected: AtomicU32,
+    reserved: [u32; 3],
 }
+
+const _: () = assert!(size_of::<SharedTbState>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -157,6 +169,9 @@ static INJECT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static INJECTED_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 static INJECT_FAILED_PID: AtomicU32 = AtomicU32::new(0);
 static INJECT_ATTEMPTS_FOR_PID: AtomicU32 = AtomicU32::new(0);
+static BOOTSTRAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BOOTSTRAP_CANCEL: AtomicBool = AtomicBool::new(false);
+static BOOTSTRAP_DESIRED: Mutex<Option<(u32, f32)>> = Mutex::new(None);
 static LAST_STATUS_NOTE: Mutex<String> = Mutex::new(String::new());
 
 fn set_status_note(msg: impl Into<String>) {
@@ -222,7 +237,7 @@ fn ensure_ipc_open() -> Option<*mut SharedTbState> {
                 (*view).mode.store(MODE_DEFAULT, Ordering::Release);
                 (*view).applied_mode.store(MODE_DEFAULT, Ordering::Release);
             }
-            (*view).host_pid.store(GetCurrentProcessId(), Ordering::Release);
+            // Note: do NOT overwrite host_pid when simply opening IPC to inspect live TAP state.
         } else {
             windows_sys::Win32::System::Memory::UnmapViewOfFile(view_addr);
             CloseHandle(hmap);
@@ -252,21 +267,79 @@ fn ensure_ipc_open() -> Option<*mut SharedTbState> {
     if ptr.is_null() { None } else { Some(ptr) }
 }
 
-fn write_tap_mode(mode: u32) {
+fn write_tap_mode_with_options(mode: u32, claim_host: bool, request_rescan: bool) {
     let Some(view) = ensure_ipc_open() else {
         return;
     };
     unsafe {
         (*view).magic.store(STATE_MAGIC, Ordering::Release);
         (*view).version.store(STATE_VERSION, Ordering::Release);
-        (*view).host_pid.store(GetCurrentProcessId(), Ordering::Release);
+        if claim_host {
+            (*view).host_pid.store(GetCurrentProcessId(), Ordering::Release);
+            (*view).host_connected.store(1, Ordering::Release);
+        }
         (*view).mode.store(mode, Ordering::Release);
         (*view).generation.fetch_add(1, Ordering::AcqRel);
+        if request_rescan {
+            (*view).rescan_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let ev = IPC_EVENT_HANDLE.load(Ordering::Acquire);
         if !ev.is_null() {
             let _ = SetEvent(ev);
         }
     }
+}
+
+fn request_tap_rescan() {
+    let Some(view) = ensure_ipc_open() else {
+        return;
+    };
+    unsafe {
+        (*view).rescan_gen.fetch_add(1, Ordering::AcqRel);
+        let ev = IPC_EVENT_HANDLE.load(Ordering::Acquire);
+        if !ev.is_null() {
+            let _ = SetEvent(ev);
+        }
+    }
+}
+
+/// Probes kernel alive event `Local\taskpill_tb_tap_alive_<explorer_pid>` AND shared memory
+/// version/advised flags to confirm our live v2 TAP is already attached inside `explorer_pid`.
+pub fn is_live_tap_attached_for_explorer(explorer_pid: u32) -> bool {
+    if explorer_pid == 0 {
+        return false;
+    }
+    let Some(view) = ensure_ipc_open() else {
+        return false;
+    };
+    let name = to_wide_null(&alive_event_name(explorer_pid));
+    let ev = unsafe { OpenEventW(SYNCHRONIZE_ACCESS, 0, name.as_ptr()) };
+    if ev.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(ev) };
+    unsafe {
+        (*view).magic.load(Ordering::Acquire) == STATE_MAGIC
+            && (*view).version.load(Ordering::Acquire) == STATE_VERSION
+            && (*view).explorer_pid.load(Ordering::Acquire) == explorer_pid
+            && (*view).tap_alive.load(Ordering::Acquire) != 0
+            && (*view).advised.load(Ordering::Acquire) != 0
+    }
+}
+
+fn reconnect_to_live_tap(mode: u32) -> bool {
+    let Some(view) = ensure_ipc_open() else {
+        return false;
+    };
+    let (matched, last_hr) = unsafe {
+        (
+            (*view).matched_count.load(Ordering::Acquire),
+            (*view).last_hr.load(Ordering::Acquire),
+        )
+    };
+    let need_rescan = mode != MODE_DEFAULT && (matched == 0 || last_hr == E_UNEXPECTED);
+    write_tap_mode_with_options(mode, true, need_rescan);
+    true
 }
 
 /// Returns `(tap_alive, explorer_pid, matched_count, applied_mode, last_hr)`.
@@ -286,23 +359,29 @@ pub fn read_tap_telemetry() -> (bool, u32, u32, u32, i32) {
     }
 }
 
+fn is_taskbar_xaml_ready(primary_hwnd: HWND) -> bool {
+    if primary_hwnd.is_null() {
+        return false;
+    }
+    let bridge = to_wide_null("Windows.UI.Composition.DesktopWindowContentBridge");
+    unsafe {
+        if !FindWindowExW(primary_hwnd, null_mut(), bridge.as_ptr(), null()).is_null() {
+            return true;
+        }
+        let island = to_wide_null("DesktopWindowXamlSource");
+        !FindWindowExW(primary_hwnd, null_mut(), island.as_ptr(), null()).is_null()
+    }
+}
+
+fn get_primary_tray_hwnd() -> HWND {
+    let primary_class = to_wide_null("Shell_TrayWnd");
+    unsafe { FindWindowW(primary_class.as_ptr(), null()) }
+}
+
 fn tap_dll_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     Some(dir.join(TAP_DLL_FILENAME))
-}
-
-fn get_primary_explorer_pid() -> Option<u32> {
-    let primary_class = to_wide_null("Shell_TrayWnd");
-    unsafe {
-        let hwnd = FindWindowW(primary_class.as_ptr(), null());
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 { None } else { Some(pid) }
-    }
 }
 
 fn is_retryable_diag_hr(hr: i32) -> bool {
@@ -312,92 +391,249 @@ fn is_retryable_diag_hr(hr: i32) -> bool {
             | 0x8007_0005 // E_ACCESSDENIED
             | 0x8000_4005 // E_FAIL
             | 0x8007_0580 // ERROR_INVALID_INDEX
+            | 0x8000_FFFF // E_UNEXPECTED
     )
 }
 
-fn spawn_tap_injection(explorer_pid: u32, desired_mode: u32, opacity_pct: f32) {
-    if INJECT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return;
+fn attach_tap_once(explorer_pid: u32, desired_mode: u32, opacity_pct: f32) -> Result<(), String> {
+    if is_live_tap_attached_for_explorer(explorer_pid) {
+        INJECTED_EXPLORER_PID.store(explorer_pid, Ordering::Release);
+        INJECT_FAILED_PID.store(0, Ordering::Release);
+        INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+        let _ = reconnect_to_live_tap(desired_mode);
+        set_status_note("");
+        return Ok(());
     }
+
     let Some(dll_path) = tap_dll_path() else {
-        INJECT_IN_FLIGHT.store(false, Ordering::Release);
-        set_status_note("Unable to resolve Taskpill executable directory.");
         apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
-        return;
+        return Err("Unable to resolve Taskpill executable directory.".to_string());
     };
     if !dll_path.is_file() {
-        INJECT_IN_FLIGHT.store(false, Ordering::Release);
         INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
-        set_status_note("taskpill_tb_tap.dll not found next to taskpill.exe.");
         apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
-        return;
+        return Err("taskpill_tb_tap.dll not found next to taskpill.exe.".to_string());
     }
     let Some(init_fn) = init_xaml_diag_fn() else {
-        INJECT_IN_FLIGHT.store(false, Ordering::Release);
         INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
-        set_status_note("InitializeXamlDiagnosticsEx unavailable in Windows.UI.Xaml.dll.");
         apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
-        return;
+        return Err("InitializeXamlDiagnosticsEx unavailable in Windows.UI.Xaml.dll.".to_string());
     };
 
     // Ensure shared state already carries our mode + PID before SetSite runs inside explorer.exe
-    write_tap_mode(desired_mode);
+    write_tap_mode_with_options(desired_mode, true, false);
     set_status_note("Attaching XAML taskbar hook...");
 
     let dll_str = dll_path.to_string_lossy().into_owned();
+    let dll_wide = to_wide_null(&dll_str);
+    let empty_wide = to_wide_null("");
+    let clsid = CLSID_TASKPILL_TB_TAP;
+
+    let mut final_hr: i32 = -1;
+    for idx in 1..=8u32 {
+        let endpoint = format!("VisualDiagConnection{idx}");
+        let endpoint_wide = to_wide_null(&endpoint);
+        let hr = unsafe {
+            init_fn(
+                endpoint_wide.as_ptr(),
+                explorer_pid,
+                empty_wide.as_ptr(),
+                dll_wide.as_ptr(),
+                &clsid,
+                empty_wide.as_ptr(),
+            )
+        };
+        final_hr = hr;
+        if hr >= 0 {
+            break;
+        }
+        if !is_retryable_diag_hr(hr) {
+            break;
+        }
+    }
+
+    if final_hr >= 0 {
+        INJECTED_EXPLORER_PID.store(explorer_pid, Ordering::Release);
+        INJECT_FAILED_PID.store(0, Ordering::Release);
+        INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+        set_status_note("");
+        let cur_mode = IPC_STATE_VIEW.load(Ordering::Acquire);
+        if !cur_mode.is_null() {
+            let m = unsafe { (*cur_mode).mode.load(Ordering::Acquire) };
+            let _ = reconnect_to_live_tap(m);
+        }
+        Ok(())
+    } else {
+        Err(format!(
+            "XAML Diagnostics attach failed (0x{:08X}). Taskbar left native.",
+            final_hr as u32
+        ))
+    }
+}
+
+fn spawn_tap_injection(explorer_pid: u32, desired_mode: u32, opacity_pct: f32) {
+    if is_live_tap_attached_for_explorer(explorer_pid) {
+        INJECTED_EXPLORER_PID.store(explorer_pid, Ordering::Release);
+        INJECT_FAILED_PID.store(0, Ordering::Release);
+        INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+        let _ = reconnect_to_live_tap(desired_mode);
+        set_status_note("");
+        return;
+    }
+    if INJECT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
     std::thread::spawn(move || {
-        let dll_wide = to_wide_null(&dll_str);
-        let empty_wide = to_wide_null("");
-        let clsid = CLSID_TASKPILL_TB_TAP;
-
-        let mut final_hr: i32 = -1;
-        for idx in 1..=8u32 {
-            let endpoint = format!("VisualDiagConnection{idx}");
-            let endpoint_wide = to_wide_null(&endpoint);
-            let hr = unsafe {
-                init_fn(
-                    endpoint_wide.as_ptr(),
-                    explorer_pid,
-                    empty_wide.as_ptr(),
-                    dll_wide.as_ptr(),
-                    &clsid,
-                    empty_wide.as_ptr(),
-                )
-            };
-            final_hr = hr;
-            if hr >= 0 {
-                break;
-            }
-            if !is_retryable_diag_hr(hr) {
-                break;
+        match attach_tap_once(explorer_pid, desired_mode, opacity_pct) {
+            Ok(()) => {}
+            Err(msg) => {
+                let attempts = INJECT_ATTEMPTS_FOR_PID.fetch_add(1, Ordering::AcqRel) + 1;
+                if attempts >= 6 {
+                    INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
+                    apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
+                }
+                set_status_note(msg);
             }
         }
-
-        if final_hr >= 0 {
-            INJECTED_EXPLORER_PID.store(explorer_pid, Ordering::Release);
-            INJECT_FAILED_PID.store(0, Ordering::Release);
-            INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
-            set_status_note("");
-            // Re-signal so TAP definitely sees the latest mode once its monitor thread starts
-            let cur_mode = IPC_STATE_VIEW.load(Ordering::Acquire);
-            if !cur_mode.is_null() {
-                let m = unsafe { (*cur_mode).mode.load(Ordering::Acquire) };
-                write_tap_mode(m);
-            }
-        } else {
-            let attempts = INJECT_ATTEMPTS_FOR_PID.fetch_add(1, Ordering::AcqRel) + 1;
-            if attempts >= 4 {
-                INJECT_FAILED_PID.store(explorer_pid, Ordering::Release);
-            }
-            set_status_note(format!(
-                "XAML Diagnostics attach failed (0x{:08X}). Taskbar left native.",
-                final_hr as u32
-            ));
-            apply_taskbar_accent(TaskbarStyle::Default, opacity_pct);
-        }
-
         INJECT_IN_FLIGHT.store(false, Ordering::Release);
     });
+}
+
+fn style_from_mode(mode: u32) -> TaskbarStyle {
+    match mode {
+        MODE_CLEAR => TaskbarStyle::Clear,
+        MODE_BLUR => TaskbarStyle::Blur,
+        MODE_ACRYLIC => TaskbarStyle::Acrylic,
+        _ => TaskbarStyle::Default,
+    }
+}
+
+/// Launches a dedicated fast-path bootstrap thread at the very start of `main()`
+/// (before Slint, Liquid Glass, Weather, Bluetooth, Media, or Hotkeys initialize).
+/// Applies `SetWindowCompositionAttribute` immediately as soon as `Shell_TrayWnd` exists,
+/// reuses an already-live TAP when relaunched without restarting `explorer.exe`,
+/// and polls every `200ms` during the first 15s until attached with `matched_count > 0`.
+pub fn spawn_startup_bootstrap(settings: TaskbarSettings) {
+    if settings.style == TaskbarStyle::Default {
+        return;
+    }
+    BOOTSTRAP_CANCEL.store(false, Ordering::Release);
+    {
+        let mut guard = BOOTSTRAP_DESIRED.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((settings.style.as_mode(), settings.opacity_pct));
+    }
+    if BOOTSTRAP_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("taskpill-tb-boot".to_string())
+        .spawn(move || {
+            let deadline = Instant::now() + BOOTSTRAP_WINDOW;
+            let mut tray_seen_at: Option<Instant> = None;
+            let mut last_wca: Option<(u32, u32, u32)> = None;
+
+            loop {
+                if BOOTSTRAP_CANCEL.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some((desired_mode, opacity_pct)) =
+                    *BOOTSTRAP_DESIRED.lock().unwrap_or_else(|e| e.into_inner())
+                else {
+                    break;
+                };
+                if desired_mode == MODE_DEFAULT {
+                    break;
+                }
+
+                let tray_hwnd = get_primary_tray_hwnd();
+                if !tray_hwnd.is_null() {
+                    let mut exp_pid: u32 = 0;
+                    unsafe {
+                        GetWindowThreadProcessId(tray_hwnd, &mut exp_pid);
+                    }
+                    if exp_pid != 0 {
+                        let first_seen = *tray_seen_at.get_or_insert_with(Instant::now);
+                        let wca_key = (exp_pid, desired_mode, opacity_pct.to_bits());
+                        if last_wca != Some(wca_key) {
+                            apply_taskbar_accent(style_from_mode(desired_mode), opacity_pct);
+                            last_wca = Some(wca_key);
+                        }
+
+                        if is_live_tap_attached_for_explorer(exp_pid) {
+                            INJECTED_EXPLORER_PID.store(exp_pid, Ordering::Release);
+                            INJECT_FAILED_PID.store(0, Ordering::Release);
+                            INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+                            let _ = reconnect_to_live_tap(desired_mode);
+                            set_status_note("");
+
+                            // Confirm the live TAP reports healthy elements with no E_UNEXPECTED
+                            let mut healthy = false;
+                            for _ in 0..5 {
+                                if BOOTSTRAP_CANCEL.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let (alive, _, matched, applied, last_hr) = read_tap_telemetry();
+                                if alive && applied == desired_mode && matched > 0 && last_hr >= 0 {
+                                    healthy = true;
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            if healthy {
+                                break;
+                            }
+                        } else if is_taskbar_xaml_ready(tray_hwnd)
+                            || first_seen.elapsed() >= Duration::from_millis(1200)
+                        {
+                            if !INJECT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+                                let res = attach_tap_once(exp_pid, desired_mode, opacity_pct);
+                                INJECT_IN_FLIGHT.store(false, Ordering::Release);
+                                match res {
+                                    Ok(()) => {
+                                        // Wait briefly for initial tree replay & opacity apply
+                                        let mut healthy = false;
+                                        for _ in 0..8 {
+                                            if BOOTSTRAP_CANCEL.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            let (alive, _, matched, applied, last_hr) =
+                                                read_tap_telemetry();
+                                            if alive
+                                                && applied == desired_mode
+                                                && matched > 0
+                                                && last_hr >= 0
+                                            {
+                                                healthy = true;
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_millis(25));
+                                        }
+                                        if healthy {
+                                            break;
+                                        }
+                                    }
+                                    Err(msg) => {
+                                        set_status_note(msg);
+                                        if INJECT_FAILED_PID.load(Ordering::Acquire) == exp_pid {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(BOOTSTRAP_POLL_INTERVAL);
+            }
+
+            BOOTSTRAP_ACTIVE.store(false, Ordering::Release);
+        });
 }
 
 pub fn set_notch_hwnd(hwnd: isize) {
@@ -677,6 +913,9 @@ pub struct TaskbarController {
     last_effective_style: Option<TaskbarStyle>,
     last_opacity_bits: u32,
     last_inject_attempt: Option<Instant>,
+    last_rescan_attempt: Option<Instant>,
+    last_seen_explorer_pid: u32,
+    fast_poll_until: Instant,
 }
 
 impl TaskbarController {
@@ -686,6 +925,9 @@ impl TaskbarController {
             last_effective_style: None,
             last_opacity_bits: 55.0_f32.to_bits(),
             last_inject_attempt: None,
+            last_rescan_attempt: None,
+            last_seen_explorer_pid: 0,
+            fast_poll_until: Instant::now() + BOOTSTRAP_WINDOW,
         }
     }
 
@@ -700,6 +942,7 @@ impl TaskbarController {
         INJECT_FAILED_PID.store(0, Ordering::Release);
         INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
         self.last_inject_attempt = None;
+        self.last_rescan_attempt = None;
     }
 
     /// Called on settings change, resume/unlock, display change, or every ~250ms strictly while active.
@@ -707,6 +950,12 @@ impl TaskbarController {
         // Never send ABM_SETSTATE or reactivate/re-apply taskbar chrome while a fullscreen game is foreground.
         if !force_reapply && crate::win32::is_foreground_fullscreen_cached() {
             return;
+        }
+
+        // Keep startup bootstrap thread aligned with the latest user choice.
+        {
+            let mut guard = BOOTSTRAP_DESIRED.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((settings.style.as_mode(), settings.opacity_pct));
         }
 
         // 1) Auto-hide taskbar when maximized
@@ -724,7 +973,7 @@ impl TaskbarController {
             self.last_maximized = Some(is_max);
         }
 
-        // 2) XAML Diagnostics TAP + SetWindowCompositionAttribute (one-click exact mode)
+        // 2) XAML Diagnostics TAP + SetWindowCompositionAttribute (reuses live TAP across restarts)
         let eff_style = settings.style;
         let opacity_bits = settings.opacity_pct.to_bits();
         let style_changed = force_reapply
@@ -732,8 +981,9 @@ impl TaskbarController {
             || self.last_opacity_bits != opacity_bits;
 
         if settings.style == TaskbarStyle::Default {
+            BOOTSTRAP_CANCEL.store(true, Ordering::Release);
             if !IPC_STATE_VIEW.load(Ordering::Acquire).is_null() {
-                write_tap_mode(MODE_DEFAULT);
+                write_tap_mode_with_options(MODE_DEFAULT, false, false);
             }
             if style_changed {
                 apply_taskbar_accent(TaskbarStyle::Default, settings.opacity_pct);
@@ -748,39 +998,78 @@ impl TaskbarController {
             self.reset_inject_backoff();
         }
 
-        let Some(explorer_pid) = get_primary_explorer_pid() else {
+        let tray_hwnd = get_primary_tray_hwnd();
+        if tray_hwnd.is_null() {
             return;
-        };
-
-        let (tap_alive, tap_exp_pid, _, _, _) = read_tap_telemetry();
-        let explorer_changed = INJECTED_EXPLORER_PID.load(Ordering::Acquire) != explorer_pid
-            || (tap_alive && tap_exp_pid != 0 && tap_exp_pid != explorer_pid);
-
-        if explorer_changed {
-            // Explorer restarted: clear old state and prepare fresh injection
-            INJECTED_EXPLORER_PID.store(0, Ordering::Release);
-            INJECT_FAILED_PID.store(0, Ordering::Release);
-            INJECT_ATTEMPTS_FOR_PID.store(0, Ordering::Release);
+        }
+        let mut explorer_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(tray_hwnd, &mut explorer_pid);
+        }
+        if explorer_pid == 0 {
+            return;
         }
 
-        let need_inject = !tap_alive || explorer_changed;
-        if need_inject {
+        let explorer_restarted =
+            self.last_seen_explorer_pid != 0 && self.last_seen_explorer_pid != explorer_pid;
+        if explorer_restarted {
+            INJECTED_EXPLORER_PID.store(0, Ordering::Release);
+            self.reset_inject_backoff();
+            self.fast_poll_until = Instant::now() + BOOTSTRAP_WINDOW;
+        }
+        self.last_seen_explorer_pid = explorer_pid;
+
+        // If the dedicated startup bootstrap thread is already handling this PID, just avoid
+        // racing with it (except on explicit user style changes).
+        if BOOTSTRAP_ACTIVE.load(Ordering::Acquire) && !force_reapply {
+            self.last_effective_style = Some(eff_style);
+            self.last_opacity_bits = opacity_bits;
+            return;
+        }
+
+        let tap_live = is_live_tap_attached_for_explorer(explorer_pid);
+        if tap_live {
+            let (_, _, matched, applied, last_hr) = read_tap_telemetry();
+            INJECTED_EXPLORER_PID.store(explorer_pid, Ordering::Release);
+            if style_changed || applied != eff_style.as_mode() {
+                let _ = reconnect_to_live_tap(eff_style.as_mode());
+                apply_taskbar_accent(eff_style, settings.opacity_pct);
+            } else if matched == 0 || last_hr == E_UNEXPECTED {
+                let can_rescan = self
+                    .last_rescan_attempt
+                    .map(|t| t.elapsed() >= Duration::from_millis(2000))
+                    .unwrap_or(true);
+                if can_rescan {
+                    self.last_rescan_attempt = Some(Instant::now());
+                    request_tap_rescan();
+                }
+            }
+        } else {
+            // Apply immediate WCA pass while TAP attaches in parallel.
+            if style_changed || explorer_restarted {
+                apply_taskbar_accent(eff_style, settings.opacity_pct);
+            }
             let failed_for_this_pid = INJECT_FAILED_PID.load(Ordering::Acquire) == explorer_pid;
+            let cooldown = if Instant::now() < self.fast_poll_until {
+                BOOTSTRAP_POLL_INTERVAL
+            } else {
+                Duration::from_millis(2000)
+            };
             let cooldown_elapsed = self
                 .last_inject_attempt
-                .map(|t| t.elapsed() >= Duration::from_millis(2000))
+                .map(|t| t.elapsed() >= cooldown)
                 .unwrap_or(true);
-            if !failed_for_this_pid && !INJECT_IN_FLIGHT.load(Ordering::Acquire) && cooldown_elapsed {
+            let xaml_ready = is_taskbar_xaml_ready(tray_hwnd)
+                || Instant::now() >= self.fast_poll_until
+                || force_reapply;
+            if xaml_ready
+                && !failed_for_this_pid
+                && !INJECT_IN_FLIGHT.load(Ordering::Acquire)
+                && cooldown_elapsed
+            {
                 self.last_inject_attempt = Some(Instant::now());
                 spawn_tap_injection(explorer_pid, eff_style.as_mode(), settings.opacity_pct);
             }
-            // Apply accent only once TAP is alive or attaching; if attach hard-failed, leave taskbar native.
-            if !failed_for_this_pid && style_changed {
-                apply_taskbar_accent(eff_style, settings.opacity_pct);
-            }
-        } else if style_changed {
-            write_tap_mode(eff_style.as_mode());
-            apply_taskbar_accent(eff_style, settings.opacity_pct);
         }
 
         self.last_effective_style = Some(eff_style);
@@ -807,8 +1096,9 @@ impl TaskbarController {
 /// Signals the TAP DLL to restore XAML `Opacity = 1.0`, clears `SetWindowCompositionAttribute`,
 /// and restores the original `SHAppBarMessage` auto-hide state.
 pub fn emergency_restore() {
+    BOOTSTRAP_CANCEL.store(true, Ordering::Release);
     if !IPC_STATE_VIEW.load(Ordering::Acquire).is_null() {
-        write_tap_mode(MODE_DEFAULT);
+        write_tap_mode_with_options(MODE_DEFAULT, false, false);
     }
     restore_autohide_if_captured();
     reset_taskbar_accent_to_default();

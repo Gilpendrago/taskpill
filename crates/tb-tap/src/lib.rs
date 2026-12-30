@@ -5,9 +5,10 @@ use core::mem::{size_of, transmute};
 use core::panic::AssertUnwindSafe;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::catch_unwind;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HANDLE, HMODULE, S_FALSE, S_OK,
@@ -33,15 +34,24 @@ type BSTR = *mut u16;
 type BOOL = i32;
 
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
+const E_UNEXPECTED: HRESULT = 0x8000_FFFFu32 as i32;
+const E_INVALIDARG_U32: u32 = 0x8007_0057;
 const DLL_PROCESS_ATTACH: u32 = 1;
 const INVALID_HANDLE: HANDLE = (-1isize) as HANDLE;
+const READVISE_COOLDOWN: Duration = Duration::from_millis(1500);
+const MAX_READVISE_ATTEMPTS: u32 = 3;
+const MAX_TREE_DEPTH: usize = 128;
 
 // Shared state constants (must match src/taskbar.rs byte-for-byte)
 const STATE_MAGIC: u32 = 0x4E54_4231; // "NTB1"
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const MODE_DEFAULT: u32 = 0;
 const STATE_MAP_NAME: &str = "Local\\taskpill_tb_tap_state";
 const STATE_EVENT_NAME: &str = "Local\\taskpill_tb_tap_event";
+
+fn alive_event_name(explorer_pid: u32) -> String {
+    format!("Local\\taskpill_tb_tap_alive_{explorer_pid}")
+}
 
 #[repr(C)]
 struct SharedTbState {
@@ -55,8 +65,13 @@ struct SharedTbState {
     matched_count: AtomicU32,
     applied_mode: AtomicU32,
     last_hr: AtomicI32,
-    reserved: [u32; 6],
+    advised: AtomicU32,
+    rescan_gen: AtomicU32,
+    host_connected: AtomicU32,
+    reserved: [u32; 3],
 }
+
+const _: () = assert!(size_of::<SharedTbState>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -542,56 +557,173 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 struct NodeMeta {
     parent: InstanceHandle,
     type_name: String,
+    name: String,
 }
 
 #[derive(Default)]
 struct TreeState {
     nodes: HashMap<InstanceHandle, NodeMeta>,
+    children: HashMap<InstanceHandle, Vec<InstanceHandle>>,
     targets: Vec<InstanceHandle>,
 }
 
+fn is_taskbar_frame_node(type_name: &str, name: &str) -> bool {
+    contains_ascii_ci(type_name, "taskbarframe")
+        || contains_ascii_ci(type_name, "taskbarbackground")
+        || contains_ascii_ci(name, "taskbarbackground")
+}
+
+fn is_taskbar_background_node(type_name: &str, name: &str) -> bool {
+    contains_ascii_ci(type_name, "taskbarbackground")
+        || contains_ascii_ci(name, "taskbarbackground")
+}
+
+fn is_shape_type(type_name: &str) -> bool {
+    contains_ascii_ci(type_name, "rectangle")
+        || contains_ascii_ci(type_name, "border")
+        || contains_ascii_ci(type_name, "line")
+}
+
+fn matches_target_given_ancestors(
+    name: &str,
+    type_name: &str,
+    in_taskbar_frame: bool,
+    in_taskbar_background: bool,
+) -> bool {
+    if name.is_empty() || (!in_taskbar_frame && !in_taskbar_background) {
+        return false;
+    }
+    if name == "BackgroundFill" || name == "BackgroundStroke" {
+        return true;
+    }
+    if name == "TopBorder" && is_shape_type(type_name) {
+        return true;
+    }
+    if name == "TaskbarBackground"
+        && (contains_ascii_ci(type_name, "rectangle") || contains_ascii_ci(type_name, "border"))
+    {
+        return true;
+    }
+    // Windows 11 26H2+ fallback strictly inside TaskbarBackground (never Search pill / buttons)
+    in_taskbar_background
+        && is_shape_type(type_name)
+        && (name == "BackgroundElement" || name == "Fill" || name == "Stroke")
+}
+
 impl TreeState {
-    fn has_taskbar_ancestor(&self, handle: InstanceHandle) -> bool {
+    fn ancestor_flags(&self, handle: InstanceHandle) -> (bool, bool) {
+        let mut in_frame = false;
+        let mut in_bg = false;
         let mut cur = handle;
-        let mut depth = 0;
-        while depth < 32 {
+        let mut depth = 0usize;
+        while depth < MAX_TREE_DEPTH {
             let Some(meta) = self.nodes.get(&cur) else {
                 break;
             };
-            if meta.parent == 0 {
+            if meta.parent == 0 || meta.parent == cur {
                 break;
             }
             let Some(parent_meta) = self.nodes.get(&meta.parent) else {
                 break;
             };
-            if contains_ascii_ci(&parent_meta.type_name, "taskbarframe")
-                || contains_ascii_ci(&parent_meta.type_name, "taskbarbackground")
-            {
-                return true;
+            if is_taskbar_background_node(&parent_meta.type_name, &parent_meta.name) {
+                in_bg = true;
+                in_frame = true;
+                break;
+            }
+            if contains_ascii_ci(&parent_meta.type_name, "taskbarframe") {
+                in_frame = true;
             }
             cur = meta.parent;
             depth += 1;
         }
-        false
+        (in_frame, in_bg)
     }
 
     fn is_target_element(&self, handle: InstanceHandle, name: &str, type_name: &str) -> bool {
         if name.is_empty() {
             return false;
         }
-        let is_bg_fill_or_stroke = name == "BackgroundFill" || name == "BackgroundStroke";
-        let is_top_border = name == "TopBorder"
-            && (contains_ascii_ci(type_name, "rectangle")
-                || contains_ascii_ci(type_name, "border")
-                || contains_ascii_ci(type_name, "line"));
-        let is_tb_bg_shape = name == "TaskbarBackground"
-            && (contains_ascii_ci(type_name, "rectangle")
-                || contains_ascii_ci(type_name, "border"));
-        if !(is_bg_fill_or_stroke || is_top_border || is_tb_bg_shape) {
+        let (in_frame, in_bg) = self.ancestor_flags(handle);
+        matches_target_given_ancestors(name, type_name, in_frame, in_bg)
+    }
+
+    fn collect_targets_under(&mut self, root: InstanceHandle) -> bool {
+        let mut added_any = false;
+        let Some(root_meta) = self.nodes.get(&root) else {
             return false;
+        };
+        let (anc_frame, anc_bg) = self.ancestor_flags(root);
+        let root_frame =
+            anc_frame || is_taskbar_frame_node(&root_meta.type_name, &root_meta.name);
+        let root_bg =
+            anc_bg || is_taskbar_background_node(&root_meta.type_name, &root_meta.name);
+
+        let mut stack: Vec<(InstanceHandle, bool, bool)> = Vec::new();
+        let mut visited: HashSet<InstanceHandle> = HashSet::new();
+        visited.insert(root);
+
+        if let Some(kids) = self.children.get(&root) {
+            for &kid in kids {
+                stack.push((kid, root_frame, root_bg));
+            }
         }
-        // Only touch elements rooted inside a Windows 11 taskbar visual tree
-        self.has_taskbar_ancestor(handle)
+
+        while let Some((cur, in_frame, in_bg)) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            let Some(meta) = self.nodes.get(&cur) else {
+                continue;
+            };
+            if matches_target_given_ancestors(&meta.name, &meta.type_name, in_frame, in_bg)
+                && !self.targets.contains(&cur)
+            {
+                self.targets.push(cur);
+                added_any = true;
+            }
+            let next_frame = in_frame || is_taskbar_frame_node(&meta.type_name, &meta.name);
+            let next_bg = in_bg || is_taskbar_background_node(&meta.type_name, &meta.name);
+            if let Some(kids) = self.children.get(&cur) {
+                for &kid in kids {
+                    if !visited.contains(&kid) {
+                        stack.push((kid, next_frame, next_bg));
+                    }
+                }
+            }
+        }
+        added_any
+    }
+
+    fn rescan_all_targets(&mut self) -> u32 {
+        self.targets.clear();
+        let roots: Vec<InstanceHandle> = self
+            .nodes
+            .iter()
+            .filter_map(|(&handle, meta)| {
+                is_taskbar_frame_node(&meta.type_name, &meta.name).then_some(handle)
+            })
+            .collect();
+        for root in roots {
+            let _ = self.collect_targets_under(root);
+        }
+        self.targets.len() as u32
+    }
+
+    fn detach_child(&mut self, parent: InstanceHandle, child: InstanceHandle) {
+        if parent == 0 {
+            return;
+        }
+        let mut remove_entry = false;
+        if let Some(kids) = self.children.get_mut(&parent) {
+            if let Some(pos) = kids.iter().position(|&h| h == child) {
+                kids.swap_remove(pos);
+            }
+            remove_entry = kids.is_empty();
+        }
+        if remove_entry {
+            self.children.remove(&parent);
+        }
     }
 
     fn on_add(
@@ -604,24 +736,52 @@ impl TreeState {
         if handle == 0 {
             return false;
         }
+        if let Some(prev) = self.nodes.get(&handle) {
+            let old_parent = prev.parent;
+            if old_parent != parent {
+                self.detach_child(old_parent, handle);
+            }
+        }
+        let is_container = is_taskbar_frame_node(&type_name, &name);
         self.nodes.insert(
             handle,
             NodeMeta {
                 parent,
                 type_name: type_name.clone(),
+                name: name.clone(),
             },
         );
+        if parent != 0 && parent != handle {
+            let kids = self.children.entry(parent).or_default();
+            if !kids.contains(&handle) {
+                kids.push(handle);
+            }
+        }
+        let mut matched = false;
         if self.is_target_element(handle, &name, &type_name) {
             if !self.targets.contains(&handle) {
                 self.targets.push(handle);
             }
-            return true;
+            matched = true;
         }
-        false
+        // Catch any children that arrived before their TaskbarFrame / TaskbarBackground ancestor
+        if is_container && self.children.contains_key(&handle) {
+            let _ = self.collect_targets_under(handle);
+        }
+        matched
     }
 
     fn on_remove(&mut self, handle: InstanceHandle) {
-        self.nodes.remove(&handle);
+        if let Some(meta) = self.nodes.remove(&handle) {
+            self.detach_child(meta.parent, handle);
+        }
+        self.children.remove(&handle);
+        if let Some(pos) = self.targets.iter().position(|&h| h == handle) {
+            self.targets.swap_remove(pos);
+        }
+    }
+
+    fn remove_target(&mut self, handle: InstanceHandle) {
         if let Some(pos) = self.targets.iter().position(|&h| h == handle) {
             self.targets.swap_remove(pos);
         }
@@ -637,6 +797,7 @@ impl TreeState {
 
     fn clear(&mut self) {
         self.nodes.clear();
+        self.children.clear();
         self.targets.clear();
     }
 }
@@ -722,13 +883,17 @@ struct TaskbarTap {
     disp_queue_ptr: AtomicPtr<c_void>,
 
     advised: AtomicBool,
+    readvising: AtomicBool,
     cleanup_started: AtomicBool,
     desired_mode: AtomicU32,
+    readvise_attempts: AtomicU32,
+    last_readvise_at: Mutex<Option<Instant>>,
 
     // Shared memory & Win32 sync handles
     state_map: AtomicPtr<c_void>,
     state_view: AtomicPtr<SharedTbState>,
     event_handle: AtomicPtr<c_void>,
+    alive_event: AtomicPtr<c_void>,
     shutdown_event: AtomicPtr<c_void>,
 
     tree: Mutex<TreeState>,
@@ -769,11 +934,15 @@ impl TaskbarTap {
             core_disp_ptr: AtomicPtr::new(null_mut()),
             disp_queue_ptr: AtomicPtr::new(null_mut()),
             advised: AtomicBool::new(false),
+            readvising: AtomicBool::new(false),
             cleanup_started: AtomicBool::new(false),
             desired_mode: AtomicU32::new(MODE_DEFAULT),
+            readvise_attempts: AtomicU32::new(0),
+            last_readvise_at: Mutex::new(None),
             state_map: AtomicPtr::new(null_mut()),
             state_view: AtomicPtr::new(null_mut()),
             event_handle: AtomicPtr::new(null_mut()),
+            alive_event: AtomicPtr::new(null_mut()),
             shutdown_event: AtomicPtr::new(null_mut()),
             tree: Mutex::new(TreeState::default()),
         });
@@ -882,10 +1051,15 @@ impl TaskbarTap {
                         (*view).magic.store(STATE_MAGIC, Ordering::Release);
                         (*view).version.store(STATE_VERSION, Ordering::Release);
                         (*view).mode.store(MODE_DEFAULT, Ordering::Release);
+                    } else if (*view).version.load(Ordering::Acquire) != STATE_VERSION {
+                        (*view).version.store(STATE_VERSION, Ordering::Release);
                     }
                     (*view).explorer_pid.store(exp_pid, Ordering::Release);
-                    (*view).tap_alive.store(1, Ordering::Release);
+                    // Do not advertise tap_alive / advised until AdviseVisualTreeChange succeeds!
+                    (*view).tap_alive.store(0, Ordering::Release);
+                    (*view).advised.store(0, Ordering::Release);
                     (*view).matched_count.store(0, Ordering::Release);
+                    (*view).applied_mode.store(MODE_DEFAULT, Ordering::Release);
                 }
             } else {
                 unsafe { CloseHandle(hmap) };
@@ -925,11 +1099,51 @@ impl TaskbarTap {
         }
     }
 
+    unsafe fn publish_alive_state(&self, alive: bool) {
+        let view = self.state_view.load(Ordering::Acquire);
+        if alive {
+            let exp_pid = unsafe { GetCurrentProcessId() };
+            let name = to_wide_null(&alive_event_name(exp_pid));
+            let ev = unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) };
+            if !ev.is_null() {
+                let prev = self.alive_event.swap(ev, Ordering::AcqRel);
+                if !prev.is_null() {
+                    unsafe { CloseHandle(prev) };
+                }
+            }
+            if !view.is_null() {
+                unsafe {
+                    (*view).explorer_pid.store(exp_pid, Ordering::Release);
+                    (*view).advised.store(1, Ordering::Release);
+                    (*view).tap_alive.store(1, Ordering::Release);
+                }
+            }
+        } else {
+            let prev = self.alive_event.swap(null_mut(), Ordering::AcqRel);
+            if !prev.is_null() {
+                unsafe { CloseHandle(prev) };
+            }
+            if !view.is_null() {
+                unsafe {
+                    (*view).advised.store(0, Ordering::Release);
+                    (*view).tap_alive.store(0, Ordering::Release);
+                    (*view).host_connected.store(0, Ordering::Release);
+                }
+            }
+        }
+    }
+
     unsafe fn close_ipc_handles(&self) {
+        let alive_ev = self.alive_event.swap(null_mut(), Ordering::AcqRel);
+        if !alive_ev.is_null() {
+            unsafe { CloseHandle(alive_ev) };
+        }
         let view = self.state_view.swap(null_mut(), Ordering::AcqRel);
         if !view.is_null() {
             unsafe {
+                (*view).advised.store(0, Ordering::Release);
                 (*view).tap_alive.store(0, Ordering::Release);
+                (*view).host_connected.store(0, Ordering::Release);
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: view.cast::<c_void>(),
                 });
@@ -1001,44 +1215,155 @@ impl TaskbarTap {
         put_hr
     }
 
-    unsafe fn apply_mode_on_ui_thread(&self, mode: u32) {
-        let opacity = if mode == MODE_DEFAULT { 1.0 } else { 0.0 };
-        let targets = self
-            .tree
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot_targets();
+    fn can_readvise_now(&self) -> bool {
+        if self.readvise_attempts.load(Ordering::Acquire) >= MAX_READVISE_ATTEMPTS {
+            return false;
+        }
+        let guard = self.last_readvise_at.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(prev) => prev.elapsed() >= READVISE_COOLDOWN,
+            None => true,
+        }
+    }
 
-        let view = self.state_view.load(Ordering::Acquire);
+    unsafe fn readvise_on_ui_thread(this: *mut Self) -> HRESULT {
+        let tap = unsafe { &*this };
+        if tap.readvising.swap(true, Ordering::AcqRel) {
+            return S_OK;
+        }
+        {
+            let mut guard = tap.last_readvise_at.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Instant::now());
+        }
+        tap.readvise_attempts.fetch_add(1, Ordering::AcqRel);
+
+        let vts = tap.vts_ptr.load(Ordering::Acquire);
+        let mut hr_adv = E_FAIL;
+        if !vts.is_null() {
+            let vtbl = unsafe { *(vts as *mut *const IVisualTreeService3Vtbl) };
+            if !vtbl.is_null() {
+                let cb_ptr = unsafe { (&raw mut (*this).callback).cast::<c_void>() };
+                if tap.advised.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = ((*vtbl).unadvise_visual_tree_change)(vts, cb_ptr);
+                    }
+                    tap.advised.store(false, Ordering::Release);
+                }
+                tap.tree.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                tap.advised.store(true, Ordering::Release);
+                hr_adv = unsafe { ((*vtbl).advise_visual_tree_change)(vts, cb_ptr) };
+                if !is_hr_ok(hr_adv) {
+                    tap.advised.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        let view = tap.state_view.load(Ordering::Acquire);
+        if !view.is_null() {
+            unsafe {
+                (*view)
+                    .advised
+                    .store(if is_hr_ok(hr_adv) { 1 } else { 0 }, Ordering::Release);
+            }
+        }
+        if is_hr_ok(hr_adv) {
+            let count = tap
+                .tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rescan_all_targets();
+            if !view.is_null() {
+                unsafe {
+                    (*view).matched_count.store(count, Ordering::Release);
+                }
+            }
+        }
+        tap.readvising.store(false, Ordering::Release);
+        hr_adv
+    }
+
+    unsafe fn apply_mode_on_ui_thread(this: *mut Self, mode: u32, allow_readvise: bool) {
+        let tap = unsafe { &*this };
+        let opacity = if mode == MODE_DEFAULT { 1.0 } else { 0.0 };
+
+        let mut targets = {
+            let mut tree = tap.tree.lock().unwrap_or_else(|e| e.into_inner());
+            if tree.target_count() == 0 {
+                let _ = tree.rescan_all_targets();
+            }
+            tree.snapshot_targets()
+        };
+
+        let mut saw_unexpected = false;
+        let mut stale_handles = Vec::new();
+        let mut last_hr: HRESULT = S_OK;
+        for &h in &targets {
+            let hr = unsafe { tap.set_element_opacity(h, opacity) };
+            if !is_hr_ok(hr) {
+                last_hr = hr;
+                if hr == E_UNEXPECTED || (hr as u32) == E_INVALIDARG_U32 {
+                    stale_handles.push(h);
+                    if hr == E_UNEXPECTED {
+                        saw_unexpected = true;
+                    }
+                }
+            }
+        }
+
+        if !stale_handles.is_empty() {
+            let mut tree = tap.tree.lock().unwrap_or_else(|e| e.into_inner());
+            for h in stale_handles {
+                tree.remove_target(h);
+            }
+            targets = tree.snapshot_targets();
+        }
+
+        if allow_readvise
+            && mode != MODE_DEFAULT
+            && (targets.is_empty() || saw_unexpected)
+            && tap.can_readvise_now()
+        {
+            let hr_adv = unsafe { Self::readvise_on_ui_thread(this) };
+            if is_hr_ok(hr_adv) {
+                targets = {
+                    let mut tree = tap.tree.lock().unwrap_or_else(|e| e.into_inner());
+                    if tree.target_count() == 0 {
+                        let _ = tree.rescan_all_targets();
+                    }
+                    tree.snapshot_targets()
+                };
+                last_hr = S_OK;
+                for &h in &targets {
+                    let hr = unsafe { tap.set_element_opacity(h, opacity) };
+                    if !is_hr_ok(hr) {
+                        last_hr = hr;
+                    }
+                }
+            } else {
+                last_hr = hr_adv;
+            }
+        } else if !targets.is_empty() && !saw_unexpected && is_hr_ok(last_hr) {
+            tap.readvise_attempts.store(0, Ordering::Release);
+        }
+
+        let view = tap.state_view.load(Ordering::Acquire);
         if !view.is_null() {
             unsafe {
                 (*view)
                     .matched_count
                     .store(targets.len() as u32, Ordering::Release);
-            }
-        }
-
-        let mut last_hr: HRESULT = S_OK;
-        for h in targets {
-            let hr = unsafe { self.set_element_opacity(h, opacity) };
-            if !is_hr_ok(hr) {
-                last_hr = hr;
+                (*view).applied_mode.store(mode, Ordering::Release);
             }
         }
         unsafe {
-            self.set_last_hr(last_hr);
-        }
-        if !view.is_null() {
-            unsafe {
-                (*view).applied_mode.store(mode, Ordering::Release);
-            }
+            tap.set_last_hr(last_hr);
         }
     }
 
     unsafe fn restore_and_unadvise_on_ui_thread(this: *mut Self) {
         let tap = unsafe { &*this };
         unsafe {
-            tap.apply_mode_on_ui_thread(MODE_DEFAULT);
+            Self::apply_mode_on_ui_thread(this, MODE_DEFAULT, false);
             reset_taskbar_accent_in_explorer();
         }
 
@@ -1061,15 +1386,21 @@ impl TaskbarTap {
             unsafe {
                 (*view).matched_count.store(0, Ordering::Release);
                 (*view).applied_mode.store(MODE_DEFAULT, Ordering::Release);
-                (*view).tap_alive.store(0, Ordering::Release);
             }
         }
         unsafe {
+            tap.publish_alive_state(false);
             tap.release_com_ptrs();
         }
     }
 
-    unsafe fn dispatch_to_ui(this: *mut Self, is_shutdown: bool, mode: u32, done_ev: HANDLE) -> bool {
+    unsafe fn dispatch_to_ui(
+        this: *mut Self,
+        is_shutdown: bool,
+        mode: u32,
+        allow_readvise: bool,
+        done_ev: HANDLE,
+    ) -> bool {
         let tap = unsafe { &*this };
         let core_disp = tap.core_disp_ptr.load(Ordering::Acquire);
         if !core_disp.is_null() {
@@ -1081,7 +1412,7 @@ impl TaskbarTap {
                     if is_shutdown {
                         unsafe { Self::restore_and_unadvise_on_ui_thread(this) };
                     } else {
-                        unsafe { tap.apply_mode_on_ui_thread(mode) };
+                        unsafe { Self::apply_mode_on_ui_thread(this, mode, allow_readvise) };
                     }
                     if !done_ev.is_null() {
                         unsafe { SetEvent(done_ev) };
@@ -1089,7 +1420,8 @@ impl TaskbarTap {
                     return true;
                 }
 
-                let handler = DispatchTask::new_raw(this, is_shutdown, mode, done_ev);
+                let handler =
+                    DispatchTask::new_raw(this, is_shutdown, mode, allow_readvise, done_ev);
                 let mut async_op: *mut c_void = null_mut();
                 let hr = unsafe { ((*vtbl).run_async)(core_disp, 0, handler.cast::<c_void>(), &mut async_op) };
                 unsafe { com_release(handler.cast::<c_void>()) };
@@ -1106,7 +1438,8 @@ impl TaskbarTap {
         if !dq.is_null() {
             let vtbl = unsafe { *(dq as *mut *const IDispatcherQueueVtbl) };
             if !vtbl.is_null() {
-                let handler = DispatchTask::new_raw(this, is_shutdown, mode, done_ev);
+                let handler =
+                    DispatchTask::new_raw(this, is_shutdown, mode, allow_readvise, done_ev);
                 let mut enqueued: u8 = 0;
                 let hr = unsafe { ((*vtbl).try_enqueue)(dq, handler.cast::<c_void>(), &mut enqueued) };
                 unsafe { com_release(handler.cast::<c_void>()) };
@@ -1131,6 +1464,7 @@ struct DispatchTask {
     owner: *mut TaskbarTap,
     is_shutdown: bool,
     mode: u32,
+    allow_readvise: bool,
     done_ev: HANDLE,
 }
 
@@ -1142,7 +1476,13 @@ static DISPATCH_VTBL: IDispatchedHandlerVtbl = IDispatchedHandlerVtbl {
 };
 
 impl DispatchTask {
-    fn new_raw(owner: *mut TaskbarTap, is_shutdown: bool, mode: u32, done_ev: HANDLE) -> *mut Self {
+    fn new_raw(
+        owner: *mut TaskbarTap,
+        is_shutdown: bool,
+        mode: u32,
+        allow_readvise: bool,
+        done_ev: HANDLE,
+    ) -> *mut Self {
         DLL_REF_COUNT.fetch_add(1, Ordering::AcqRel);
         unsafe { TaskbarTap::add_ref(owner) };
         Box::into_raw(Box::new(Self {
@@ -1151,6 +1491,7 @@ impl DispatchTask {
             owner,
             is_shutdown,
             mode,
+            allow_readvise,
             done_ev,
         }))
     }
@@ -1228,7 +1569,7 @@ unsafe extern "system" fn dispatch_invoke(this: *mut c_void) -> HRESULT {
             if task.is_shutdown {
                 TaskbarTap::restore_and_unadvise_on_ui_thread(owner);
             } else if !(*owner).cleanup_started.load(Ordering::Acquire) {
-                (*owner).apply_mode_on_ui_thread(task.mode);
+                TaskbarTap::apply_mode_on_ui_thread(owner, task.mode, task.allow_readvise);
             }
         }
         if !task.done_ev.is_null() {
@@ -1267,27 +1608,47 @@ unsafe extern "system" fn monitor_thread_proc(param: *mut c_void) -> u32 {
         };
 
         let mut last_gen: Option<u32> = None;
+        let mut last_rescan_gen: Option<u32> = None;
         let state_ev = tap.event_handle.load(Ordering::Acquire);
         let shut_ev = tap.shutdown_event.load(Ordering::Acquire);
 
-        // If host_pid was already gone before OpenProcess ran, restore immediately.
+        // If the launching host PID already vanished before OpenProcess ran, restore right away
+        // while keeping the live TAP advised for future taskpill.exe launches.
         if host_pid != 0 && host_proc.is_null() {
             let err = windows_sys::Win32::Foundation::GetLastError();
             if err == windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER {
-                if !tap.cleanup_started.swap(true, Ordering::AcqRel) {
+                let view = tap.state_view.load(Ordering::Acquire);
+                let mut should_restore = true;
+                if !view.is_null() {
+                    if let Err(new_pid) = (*view).host_pid.compare_exchange(
+                        host_pid,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        if new_pid != 0 && new_pid != host_pid {
+                            should_restore = false;
+                        }
+                    }
+                    if should_restore {
+                        (*view).host_connected.store(0, Ordering::Release);
+                        (*view).mode.store(MODE_DEFAULT, Ordering::Release);
+                    }
+                }
+                host_pid = 0;
+                if should_restore {
+                    tap.desired_mode.store(MODE_DEFAULT, Ordering::Release);
                     let done = CreateEventW(null(), 1, 0, null());
-                    if TaskbarTap::dispatch_to_ui(owner, true, MODE_DEFAULT, done) && !done.is_null()
+                    if TaskbarTap::dispatch_to_ui(owner, false, MODE_DEFAULT, false, done)
+                        && !done.is_null()
                     {
                         let _ = WaitForSingleObject(done, 1000);
                     }
                     if !done.is_null() {
                         CloseHandle(done);
                     }
+                    reset_taskbar_accent_in_explorer();
                 }
-                CoUninitialize();
-                TaskbarTap::release(owner);
-                DLL_REF_COUNT.fetch_sub(1, Ordering::AcqRel);
-                return;
             }
         }
 
@@ -1296,8 +1657,9 @@ unsafe extern "system" fn monitor_thread_proc(param: *mut c_void) -> u32 {
                 break;
             }
 
-            // Refresh host_proc handle if host_pid was written right after SetSite
+            // Refresh host_proc handle if a new taskpill.exe PID reconnected
             let view = tap.state_view.load(Ordering::Acquire);
+            let mut wait_timeout_ms: u32 = INFINITE;
             if !view.is_null() {
                 let latest_pid = (*view).host_pid.load(Ordering::Acquire);
                 if latest_pid != 0 && latest_pid != host_pid {
@@ -1306,17 +1668,44 @@ unsafe extern "system" fn monitor_thread_proc(param: *mut c_void) -> u32 {
                     }
                     host_pid = latest_pid;
                     host_proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, host_pid);
+                    (*view).host_connected.store(
+                        if host_proc.is_null() { 0 } else { 1 },
+                        Ordering::Release,
+                    );
+                    tap.readvise_attempts.store(0, Ordering::Release);
+                } else if latest_pid == 0 && !host_proc.is_null() {
+                    CloseHandle(host_proc);
+                    host_proc = null_mut();
+                    host_pid = 0;
+                    (*view).host_connected.store(0, Ordering::Release);
                 }
-            }
 
-            // Apply initial or updated mode if generation changed
-            if !view.is_null() {
                 let cur_gen = (*view).generation.load(Ordering::Acquire);
+                let cur_rescan = (*view).rescan_gen.load(Ordering::Acquire);
                 let cur_mode = (*view).mode.load(Ordering::Acquire);
-                if last_gen != Some(cur_gen) {
-                    last_gen = Some(cur_gen);
+                let matched = (*view).matched_count.load(Ordering::Acquire);
+                let last_hr = (*view).last_hr.load(Ordering::Acquire);
+
+                let gen_changed = last_gen != Some(cur_gen);
+                let rescan_changed = last_rescan_gen != Some(cur_rescan) && cur_rescan != 0;
+                if gen_changed || rescan_changed {
+                    tap.readvise_attempts.store(0, Ordering::Release);
                     tap.desired_mode.store(cur_mode, Ordering::Release);
-                    let _ = TaskbarTap::dispatch_to_ui(owner, false, cur_mode, null_mut());
+                    let dispatched =
+                        TaskbarTap::dispatch_to_ui(owner, false, cur_mode, true, null_mut());
+                    if dispatched {
+                        last_gen = Some(cur_gen);
+                        last_rescan_gen = Some(cur_rescan);
+                    } else {
+                        // Dispatcher not yet captured (e.g. before first visual-tree callback)
+                        wait_timeout_ms = 100;
+                    }
+                } else if cur_mode != MODE_DEFAULT
+                    && (matched == 0 || last_hr == E_UNEXPECTED)
+                    && tap.readvise_attempts.load(Ordering::Acquire) < MAX_READVISE_ATTEMPTS
+                {
+                    let _ = TaskbarTap::dispatch_to_ui(owner, false, cur_mode, true, null_mut());
+                    wait_timeout_ms = 1500;
                 }
             }
 
@@ -1346,25 +1735,64 @@ unsafe extern "system" fn monitor_thread_proc(param: *mut c_void) -> u32 {
                 break;
             }
 
-            // Wait indefinitely (0% CPU when idle)
-            let wait_res = WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE);
+            // Wait indefinitely when healthy (0% CPU); bounded only while self-healing
+            let wait_res = WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_timeout_ms);
+            if wait_res == windows_sys::Win32::Foundation::WAIT_TIMEOUT {
+                continue;
+            }
             let signaled = wait_res.wrapping_sub(WAIT_OBJECT_0);
 
             if Some(signaled) == idx_shut {
                 break;
             } else if Some(signaled) == idx_host {
-                // Host taskpill.exe exited or crashed: restore taskbar Opacity = 1.0 immediately!
-                if !tap.cleanup_started.swap(true, Ordering::AcqRel) {
+                // Host taskpill.exe exited or crashed: restore taskbar Opacity = 1.0 & native accent,
+                // while KEEPING this live TAP advised so the next launch reconnects with 0 errors!
+                let view = tap.state_view.load(Ordering::Acquire);
+                let mut should_restore = true;
+                if !view.is_null() {
+                    match (*view).host_pid.compare_exchange(
+                        host_pid,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            (*view).host_connected.store(0, Ordering::Release);
+                            (*view).mode.store(MODE_DEFAULT, Ordering::Release);
+                        }
+                        Err(new_pid) if new_pid != 0 && new_pid != host_pid => {
+                            // A fresh taskpill.exe already claimed the TAP before we woke up
+                            should_restore = false;
+                        }
+                        Err(_) => {
+                            (*view).host_connected.store(0, Ordering::Release);
+                            (*view).mode.store(MODE_DEFAULT, Ordering::Release);
+                        }
+                    }
+                }
+                if !host_proc.is_null() {
+                    CloseHandle(host_proc);
+                    host_proc = null_mut();
+                }
+                host_pid = 0;
+
+                if should_restore {
+                    tap.desired_mode.store(MODE_DEFAULT, Ordering::Release);
+                    if !view.is_null() {
+                        last_gen = Some((*view).generation.load(Ordering::Acquire));
+                    }
                     let done = CreateEventW(null(), 1, 0, null());
-                    if TaskbarTap::dispatch_to_ui(owner, true, MODE_DEFAULT, done) && !done.is_null()
+                    if TaskbarTap::dispatch_to_ui(owner, false, MODE_DEFAULT, false, done)
+                        && !done.is_null()
                     {
                         let _ = WaitForSingleObject(done, 1000);
                     }
                     if !done.is_null() {
                         CloseHandle(done);
                     }
+                    reset_taskbar_accent_in_explorer();
                 }
-                break;
+                continue;
             } else if Some(signaled) == idx_ev {
                 continue;
             } else {
@@ -1467,10 +1895,11 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         if p_unk_site.is_null() {
             let shut = tap.shutdown_event.load(Ordering::Acquire);
             if !tap.cleanup_started.swap(true, Ordering::AcqRel) {
+                tap.publish_alive_state(false);
                 if !shut.is_null() {
                     SetEvent(shut);
                 }
-                if !TaskbarTap::dispatch_to_ui(owner, true, MODE_DEFAULT, null_mut()) {
+                if !TaskbarTap::dispatch_to_ui(owner, true, MODE_DEFAULT, false, null_mut()) {
                     // Fallback when no UI dispatcher is available: break COM cycle cleanly.
                     tap.release_com_ptrs();
                 }
@@ -1482,6 +1911,8 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
 
         // Reset prior state if SetSite is called again
         tap.cleanup_started.store(false, Ordering::Release);
+        tap.readvise_attempts.store(0, Ordering::Release);
+        tap.publish_alive_state(false);
         tap.release_com_ptrs();
 
         com_add_ref(p_unk_site);
@@ -1493,6 +1924,7 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         let (hr_vts, vts) = com_query_interface(p_unk_site, &IID_IVISUAL_TREE_SERVICE3);
         if !is_hr_ok(hr_vts) || vts.is_null() {
             tap.set_last_hr(hr_vts);
+            tap.publish_alive_state(false);
             tap.release_com_ptrs();
             return hr_vts;
         }
@@ -1501,6 +1933,7 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         let (hr_diag, diag) = com_query_interface(p_unk_site, &IID_IXAML_DIAGNOSTICS);
         if !is_hr_ok(hr_diag) || diag.is_null() {
             tap.set_last_hr(hr_diag);
+            tap.publish_alive_state(false);
             tap.release_com_ptrs();
             return hr_diag;
         }
@@ -1525,6 +1958,8 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         let vts_vtbl = *(vts as *mut *const IVisualTreeService3Vtbl);
         if vts_vtbl.is_null() {
             tap.set_last_hr(E_FAIL);
+            tap.publish_alive_state(false);
+            tap.release_com_ptrs();
             return E_FAIL;
         }
         let cb_ptr = (&raw mut (*owner).callback).cast::<c_void>();
@@ -1533,9 +1968,23 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         tap.set_last_hr(hr_adv);
         if !is_hr_ok(hr_adv) {
             tap.advised.store(false, Ordering::Release);
+            tap.publish_alive_state(false);
             tap.release_com_ptrs();
             return hr_adv;
         }
+
+        // Run a recursive rescan right after advise so any out-of-order children are matched
+        let count = tap
+            .tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rescan_all_targets();
+        let view = tap.state_view.load(Ordering::Acquire);
+        if !view.is_null() {
+            (*view).matched_count.store(count, Ordering::Release);
+        }
+        // Only advertise tap_alive + per-PID alive event once AdviseVisualTreeChange succeeded
+        tap.publish_alive_state(true);
 
         // Spawn tiny background monitor thread (0% CPU; blocks on event + host PID)
         let args = Box::into_raw(Box::new(MonitorArgs { owner, host_pid }));
@@ -1831,5 +2280,94 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
         S_OK
     } else {
         S_FALSE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_deep_and_out_of_order_taskbar_elements() {
+        let mut tree = TreeState::default();
+        // Child arrives before its deeply nested TaskbarFrame / TaskbarBackground parents
+        assert!(!tree.on_add(
+            50,
+            100,
+            "Windows.UI.Xaml.Shapes.Rectangle".to_string(),
+            "BackgroundFill".to_string(),
+        ));
+        assert!(!tree.on_add(
+            50,
+            101,
+            "Windows.UI.Xaml.Shapes.Rectangle".to_string(),
+            "BackgroundStroke".to_string(),
+        ));
+        // Build a 40-level wrapper chain (> old depth limit of 32)
+        let mut prev = 1u64;
+        for id in 2..=49u64 {
+            tree.on_add(
+                prev,
+                id,
+                "Windows.UI.Xaml.Controls.Grid".to_string(),
+                String::new(),
+            );
+            prev = id;
+        }
+        tree.on_add(
+            49,
+            50,
+            "Windows.UI.Xaml.Controls.Grid".to_string(),
+            "RootGrid".to_string(),
+        );
+        // Finally attach the TaskbarFrame root at 1 -> recursive rescan catches 100 & 101
+        tree.on_add(
+            0,
+            1,
+            "Taskbar.TaskbarFrame".to_string(),
+            String::new(),
+        );
+        let targets = tree.snapshot_targets();
+        assert!(targets.contains(&100));
+        assert!(targets.contains(&101));
+        assert_eq!(targets.len(), 2);
+
+        // Clean removal drops target and node metadata
+        tree.on_remove(100);
+        assert_eq!(tree.target_count(), 1);
+    }
+
+    #[test]
+    fn ignores_non_taskbar_background_elements_and_keeps_search_pill_safe() {
+        let mut tree = TreeState::default();
+        tree.on_add(0, 1, "Taskbar.TaskbarFrame".to_string(), String::new());
+        // Search pill child named BackgroundElement directly under TaskbarFrame must NOT match
+        assert!(!tree.on_add(
+            1,
+            2,
+            "Windows.UI.Xaml.Shapes.Rectangle".to_string(),
+            "BackgroundElement".to_string(),
+        ));
+        // BackgroundElement strictly inside TaskbarBackground DOES match
+        tree.on_add(
+            1,
+            10,
+            "Taskbar.TaskbarBackground".to_string(),
+            String::new(),
+        );
+        assert!(tree.on_add(
+            10,
+            11,
+            "Windows.UI.Xaml.Shapes.Rectangle".to_string(),
+            "BackgroundElement".to_string(),
+        ));
+        // BackgroundFill outside any TaskbarFrame must NOT match
+        assert!(!tree.on_add(
+            999,
+            1000,
+            "Windows.UI.Xaml.Shapes.Rectangle".to_string(),
+            "BackgroundFill".to_string(),
+        ));
+        assert_eq!(tree.snapshot_targets(), vec![11]);
     }
 }
